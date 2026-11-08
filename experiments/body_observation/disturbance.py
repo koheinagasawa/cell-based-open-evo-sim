@@ -455,7 +455,7 @@ def _check_intervention(evidence, condition, protocol):
     return len(force_events)
 
 
-def _responses(out, evidence, protocol, *, command_replay=False):
+def _response_series(evidence, protocol):
     selected = next(
         e for e in evidence["normal"]["events"] if e["event"] == "disturbance_target"
     )
@@ -479,6 +479,11 @@ def _responses(out, evidence, protocol, *, command_replay=False):
         series[condition]["length"] = np.linalg.norm(
             series[condition]["relative"], axis=1
         )
+    return series, pair
+
+
+def _responses(out, evidence, protocol, *, command_replay=False):
+    series, pair = _response_series(evidence, protocol)
     arrays = {
         "time": np.array(
             [

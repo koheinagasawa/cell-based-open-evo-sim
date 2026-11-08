@@ -535,7 +535,11 @@ def _read_records(path):
 
 
 def read_candidate_evidence(
-    result: CandidateResult, genotype: dict, config: ObservationConfig
+    result: CandidateResult,
+    genotype: dict,
+    config: ObservationConfig,
+    *,
+    allow_not_applicable: bool = False,
 ) -> dict:
     out = result.out_dir
 
@@ -547,6 +551,15 @@ def read_candidate_evidence(
     saved_config, status = read("config.json"), read("status.json")
     saved_result = read("result.json")
     read("metadata.json")
+    partial = (
+        allow_not_applicable
+        and result.status == "failed"
+        and result.reason == "not_applicable"
+        and 0 <= result.completed_control_intervals < config.control_steps
+    )
+    expected_steps = (
+        result.completed_control_intervals if partial else config.control_steps
+    )
     if (
         saved_config["genotype"] != genotype
         or saved_config["seed"] != result.seed
@@ -554,10 +567,11 @@ def read_candidate_evidence(
         or saved_config["physics_dt"] != result.physics_dt
         or saved_config["control_steps"] != config.control_steps
         or saved_result != result.to_dict()
-        or status["status"] != "completed"
-        or status["completed_control_intervals"] != config.control_steps
-        or result.completed_control_intervals != config.control_steps
-        or len(frames) != config.control_steps + 1
+        or status["status"] != ("failed" if partial else "completed")
+        or status["reason"] != result.reason
+        or status["completed_control_intervals"] != expected_steps
+        or result.completed_control_intervals != expected_steps
+        or len(frames) != expected_steps + 1
     ):
         raise ObservationMismatch("incoherent rollout artifacts")
     expected = {name: [] for name in _METRICS}
