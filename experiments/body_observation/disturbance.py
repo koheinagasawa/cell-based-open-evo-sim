@@ -19,6 +19,7 @@ from simulation.cppn import CPPNGenome
 from simulation.minimal_organism import MinimalOrganismWorld
 
 CONDITIONS = ("normal", "drive_off", "force", "force_drive_off")
+REPLAY_CONDITIONS = ("normal", "command_replay", "force", "force_command_replay")
 
 
 @dataclass(frozen=True)
@@ -191,12 +192,172 @@ def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def make_command_reference(
+    evidence: dict, genotype: dict, protocol: DisturbanceConfig, *, source: str
+) -> dict:
+    frames = evidence["frames"]
+    if len(frames) != protocol.observation.control_steps + 1:
+        raise DisturbanceFailure("incomplete reference frames", "comparison")
+    intervals = []
+    for interval, (before, after) in enumerate(zip(frames, frames[1:])):
+        ids = [cell["id"] for cell in before["cells"]]
+        after_cells = {cell["id"]: cell for cell in after["cells"]}
+        if (
+            before["time"] != interval
+            or after["time"] != interval + 1
+            or len(set(ids)) != len(ids)
+            or not set(ids).issubset(after_cells)
+        ):
+            raise DisturbanceFailure("invalid reference Cell sequence", "comparison")
+        intervals.append(
+            {
+                "control_interval": interval,
+                "cell_ids": ids,
+                "commands": {
+                    cell_id: after_cells[cell_id]["applied_contraction"]
+                    for cell_id in ids
+                },
+            }
+        )
+    return {
+        "schema_version": 1,
+        "source": source,
+        "source_candidate_id": "normal:normal",
+        "protocol": asdict(protocol),
+        "genotype": genotype,
+        "intervals": intervals,
+        "semantics": "interval-start Cells; commands held during physics before births",
+    }
+
+
+class CommandReplayWorld(DisturbanceWorld):
+    def __init__(self, genome, *, reference_path: Path, **kwargs):
+        reference = _read_json(reference_path)
+        super().__init__(genome, **kwargs)
+        if not isinstance(reference, dict):
+            raise runner.ObservationNotApplicable("invalid command reference document")
+        rows = reference.get("intervals")
+        if (
+            reference.get("schema_version") != 1
+            or reference.get("protocol") != asdict(self.protocol)
+            or reference.get("genotype") != genome.to_dict()
+            or self.seed != 0
+            or self.stop_drive
+            or not isinstance(rows, list)
+            or len(rows) != self.protocol.observation.control_steps
+        ):
+            raise runner.ObservationNotApplicable("invalid command reference contract")
+        self._reference_commands = []
+        for interval, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise runner.ObservationNotApplicable(
+                    f"invalid command reference row at interval {interval}"
+                )
+            ids, commands = row.get("cell_ids"), row.get("commands")
+            if (
+                row.get("control_interval") != interval
+                or isinstance(row.get("control_interval"), bool)
+                or not isinstance(ids, list)
+                or not all(isinstance(cell_id, str) and cell_id for cell_id in ids)
+                or len(set(ids)) != len(ids)
+                or not isinstance(commands, dict)
+                or set(commands) != set(ids)
+                or any(
+                    not isinstance(value, Real)
+                    or isinstance(value, bool)
+                    or not np.isfinite(value)
+                    or not -1 <= value <= 1
+                    for value in commands.values()
+                )
+            ):
+                raise runner.ObservationNotApplicable(
+                    f"invalid command reference at interval {interval}"
+                )
+            self._reference_commands.append(dict(commands))
+        self._reference_commands = tuple(self._reference_commands)
+
+    def step(self, *, deadline: float | None = None):
+        if (
+            self.protocol.start_interval
+            <= self.time
+            < self.protocol.observation.control_steps
+        ):
+            expected = self._reference_commands[self.time]
+            if set(expected) != {cell.id for cell in self.cells}:
+                self.events.append(
+                    {
+                        "event": "command_replay",
+                        "status": "not_applicable",
+                        "control_interval": self.time,
+                        "expected_cell_ids": list(expected),
+                        "actual_cell_ids": [cell.id for cell in self.cells],
+                    }
+                )
+                raise runner.ObservationNotApplicable(
+                    f"reference Cell mismatch at interval {self.time}"
+                )
+        super().step(deadline=deadline)
+
+    def _control_commands(self) -> dict[str, float]:
+        if self.time < self.protocol.start_interval:
+            return super()._control_commands()
+        commands = dict(self._reference_commands[self.time])
+        self.events.append(
+            {
+                "event": "command_replay",
+                "status": "held",
+                "control_interval": self.time,
+                "time": self.time * 0.1,
+                "commands": dict(commands),
+            }
+        )
+        return commands
+
+
+def _check_command_replay(evidence, reference, protocol):
+    events = [e for e in evidence["events"] if e["event"] == "command_replay"]
+    intervals = reference["intervals"][protocol.start_interval :]
+    if [e["control_interval"] for e in events] != [
+        row["control_interval"] for row in intervals
+    ]:
+        raise DisturbanceFailure("command replay interval mismatch", "comparison")
+    for row, event in zip(intervals, events):
+        before = evidence["frames"][row["control_interval"]]
+        after = evidence["frames"][row["control_interval"] + 1]
+        after_cells = {cell["id"]: cell for cell in after["cells"]}
+        if (
+            [cell["id"] for cell in before["cells"]] != row["cell_ids"]
+            or event["status"] != "held"
+            or event["commands"] != row["commands"]
+            or any(
+                after_cells[cell_id]["applied_contraction"] != value
+                for cell_id, value in row["commands"].items()
+            )
+            or any(
+                cell["applied_contraction"] != 0
+                for cell in after["cells"]
+                if cell["id"] not in row["commands"]
+            )
+        ):
+            raise DisturbanceFailure(
+                "command replay application mismatch", "comparison"
+            )
+
+
+def _without_replay_history(evidence):
+    return {
+        **evidence,
+        "events": [e for e in evidence["events"] if e["event"] != "command_replay"],
+    }
+
+
 def _metadata(
     out: Path,
     protocol: DisturbanceConfig,
     *,
     candidate: runner.CandidateResult | None = None,
     condition: str | None = None,
+    command_reference: Path | None = None,
 ):
     runner._provenance(out, protocol.observation, candidate=candidate)
     data = _read_json(out / "metadata.json")
@@ -216,11 +377,22 @@ def _metadata(
         condition=condition,
         seeds=[0],
         runs=["normal", "replay"],
-        conditions=list(CONDITIONS) if condition is None else [condition],
+        conditions=(
+            list(REPLAY_CONDITIONS if command_reference is not None else CONDITIONS)
+            if condition is None
+            else [condition]
+        ),
         initialization={
             "method": "initial_genome(0); independent seed-cell redevelopment"
         },
     )
+    if command_reference is not None:
+        content = command_reference.read_bytes()
+        data["command_reference"] = {
+            "source": _read_json(command_reference)["source"],
+            "path": str(command_reference),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
     runner._write_json(out / "metadata.json", data)
 
 
@@ -283,7 +455,7 @@ def _check_intervention(evidence, condition, protocol):
     return len(force_events)
 
 
-def _responses(out, evidence, protocol):
+def _responses(out, evidence, protocol, *, command_replay=False):
     selected = next(
         e for e in evidence["normal"]["events"] if e["event"] == "disturbance_target"
     )
@@ -291,7 +463,7 @@ def _responses(out, evidence, protocol):
     series = {}
     for condition, record in evidence.items():
         frames = record["frames"][protocol.start_interval :]
-        values = {"relative": [], "state": [], "requested": []}
+        values = {"relative": [], "state": [], "requested": [], "applied": []}
         for frame in frames:
             cells = {cell["id"]: cell for cell in frame["cells"]}
             first, second = (cells[cell_id] for cell_id in pair)
@@ -299,6 +471,9 @@ def _responses(out, evidence, protocol):
             values["state"].append([first["state"], second["state"]])
             values["requested"].append(
                 [first["requested_contraction"], second["requested_contraction"]]
+            )
+            values["applied"].append(
+                [first["applied_contraction"], second["applied_contraction"]]
             )
         series[condition] = {name: np.asarray(rows) for name, rows in values.items()}
         series[condition]["length"] = np.linalg.norm(
@@ -312,9 +487,10 @@ def _responses(out, evidence, protocol):
             ]
         ),
     }
+    control = "command_replay" if command_replay else "drive_off"
     for prefix, loaded, baseline in (
         ("active", "force", "normal"),
-        ("drive_off", "force_drive_off", "drive_off"),
+        (control, f"force_{control}", control),
     ):
         arrays[f"{prefix}_length_response"] = (
             series[loaded]["length"] - series[baseline]["length"]
@@ -330,6 +506,15 @@ def _responses(out, evidence, protocol):
         arrays[f"{prefix}_requested_command_max_abs_difference"] = np.max(
             np.abs(series[loaded]["requested"] - series[baseline]["requested"]), axis=1
         )
+        if command_replay:
+            arrays[f"{prefix}_applied_command_max_abs_difference"] = np.max(
+                np.abs(series[loaded]["applied"] - series[baseline]["applied"]), axis=1
+            )
+    if command_replay:
+        for suffix in ("length_response", "relative_x_response", "relative_y_response"):
+            arrays[f"active_minus_replay_{suffix}"] = (
+                arrays[f"active_{suffix}"] - arrays[f"command_replay_{suffix}"]
+            )
     if any(not np.isfinite(values).all() for values in arrays.values()):
         raise DisturbanceFailure("nonfinite response evidence", "comparison")
     write_metrics_csv_npz(
@@ -352,7 +537,7 @@ def _responses(out, evidence, protocol):
             "Requested-command difference",
         ),
     ):
-        for prefix in ("active", "drive_off"):
+        for prefix in ("active", control):
             axis.plot(arrays["time"], arrays[f"{prefix}_{suffix}"], label=prefix)
         axis.axvspan(
             protocol.start_interval * 0.1,
@@ -362,34 +547,47 @@ def _responses(out, evidence, protocol):
         axis.set(xlabel="Simulation time", ylabel=label)
         axis.legend()
     figure.savefig(out / "response.png", dpi=140)
-    return {
+    summary = {
         "target_cell_ids": pair,
         "active_peak_absolute_length_response": float(
             np.max(np.abs(arrays["active_length_response"]))
         ),
-        "drive_off_peak_absolute_length_response": float(
-            np.max(np.abs(arrays["drive_off_length_response"]))
+        f"{control}_peak_absolute_length_response": float(
+            np.max(np.abs(arrays[f"{control}_length_response"]))
         ),
         "active_final_length_response": float(arrays["active_length_response"][-1]),
-        "drive_off_final_length_response": float(
-            arrays["drive_off_length_response"][-1]
+        f"{control}_final_length_response": float(
+            arrays[f"{control}_length_response"][-1]
         ),
         "active_peak_requested_command_difference": float(
             np.max(arrays["active_requested_command_max_abs_difference"])
         ),
-        "drive_off_peak_requested_command_difference": float(
-            np.max(arrays["drive_off_requested_command_max_abs_difference"])
+        f"{control}_peak_requested_command_difference": float(
+            np.max(arrays[f"{control}_requested_command_max_abs_difference"])
         ),
         "interpretation": "descriptive response, not a score or evidence of adaptation",
     }
+    if command_replay:
+        summary["peak_absolute_active_minus_replay_length_response"] = float(
+            np.max(np.abs(arrays["active_minus_replay_length_response"]))
+        )
+        summary["final_active_minus_replay_length_response"] = float(
+            arrays["active_minus_replay_length_response"][-1]
+        )
+    return summary
 
 
 def run_disturbance(
-    out_dir: str | Path, *, config: DisturbanceConfig | None = None
+    out_dir: str | Path,
+    *,
+    config: DisturbanceConfig | None = None,
+    command_replay: bool = False,
 ) -> Path:
     protocol = DisturbanceConfig() if config is None else config
     if not isinstance(protocol, DisturbanceConfig):
         raise ValueError("config must be a DisturbanceConfig")
+    if not isinstance(command_replay, bool):
+        raise ValueError("command_replay must be boolean")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     runs = [
@@ -399,7 +597,7 @@ def run_disturbance(
             "path": str(Path(condition) / repeat),
             "status": "not_run",
         }
-        for condition in CONDITIONS
+        for condition in (REPLAY_CONDITIONS if command_replay else CONDITIONS)
         for repeat in ("normal", "replay")
     ]
     status = {"status": "running", "runs": runs, "failure": None}
@@ -412,6 +610,8 @@ def run_disturbance(
     runner._write_json(out / "status.json", status)
     stage, active = "artifact", None
     evidence = {}
+    reference = None
+    reference_path = out / "command_reference.json"
     try:
         stage = "initialization"
         genotype = runner.initial_genome(0).to_dict()
@@ -421,7 +621,11 @@ def run_disturbance(
             {
                 "schema_version": 1,
                 "definition_version": 1,
-                "experiment": "body_tensile_disturbance",
+                "experiment": (
+                    "body_tensile_command_replay"
+                    if command_replay
+                    else "body_tensile_disturbance"
+                ),
                 "protocol": asdict(protocol),
                 "genotype": genotype,
                 "initialization_seed": 0,
@@ -439,6 +643,20 @@ def run_disturbance(
             stage = "artifact"
             runner._write_json(out / "status.json", status)
             stage = "execution"
+            factory = partial(
+                DisturbanceWorld,
+                protocol=protocol,
+                force_on=condition.startswith("force"),
+                stop_drive="drive_off" in condition,
+            )
+            if "command_replay" in condition:
+                factory = partial(
+                    CommandReplayWorld,
+                    protocol=protocol,
+                    force_on=condition.startswith("force"),
+                    stop_drive=False,
+                    reference_path=reference_path,
+                )
             record = runner._run_trial(
                 genotype,
                 0,
@@ -447,12 +665,7 @@ def run_disturbance(
                 directory,
                 protocol.observation,
                 candidate_id=f"{condition}:{active['repeat']}",
-                world_factory=partial(
-                    DisturbanceWorld,
-                    protocol=protocol,
-                    force_on=condition.startswith("force"),
-                    stop_drive="drive_off" in condition,
-                ),
+                world_factory=factory,
             )
             active["execution_status"] = record["status"]
             result = runner._candidate_result(record, directory)
@@ -465,9 +678,16 @@ def run_disturbance(
                     "initial_drive_off": False,
                     "drive_off_after_start": "drive_off" in condition,
                     "force_on": condition.startswith("force"),
+                    "command_replay_after_start": "command_replay" in condition,
                 },
             )
-            _metadata(directory, protocol, candidate=result, condition=condition)
+            _metadata(
+                directory,
+                protocol,
+                candidate=result,
+                condition=condition,
+                command_reference=reference_path if reference is not None else None,
+            )
             runner._write_json(directory / "result.json", result.to_dict())
             if result.status != "completed":
                 reason = result.reason
@@ -487,6 +707,29 @@ def run_disturbance(
                 raise DisturbanceFailure(str(exc), "comparison") from exc
             stage = "comparison"
             count = _check_intervention(current, condition, protocol)
+            if (
+                command_replay
+                and condition == "normal"
+                and active["repeat"] == "normal"
+            ):
+                reference = make_command_reference(
+                    current, genotype, protocol, source=str(Path("normal") / "normal")
+                )
+                stage = "artifact"
+                runner._write_json(reference_path, reference)
+                _metadata(out, protocol, command_reference=reference_path)
+                stage = "comparison"
+            if "command_replay" in condition:
+                if reference is None:
+                    raise DisturbanceFailure("missing command reference", "comparison")
+                _check_command_replay(current, reference, protocol)
+                if condition == "command_replay":
+                    matches = _without_replay_history(current) == evidence["normal"]
+                    comparison["reference_matches_without_force"] = matches
+                    if not matches:
+                        raise DisturbanceFailure(
+                            "no-force reference replay mismatch", "comparison"
+                        )
             baseline = evidence["normal"] if evidence else current
             matches = current["frames"][: protocol.start_interval + 1] == baseline[
                 "frames"
@@ -518,7 +761,9 @@ def run_disturbance(
             stage = "artifact"
             runner._write_json(out / "comparison.json", comparison)
             runner._write_json(out / "status.json", status)
-        comparison["response"] = _responses(out, evidence, protocol)
+        comparison["response"] = _responses(
+            out, evidence, protocol, command_replay=command_replay
+        )
         runner._write_json(out / "comparison.json", comparison)
         status["status"] = "completed"
         runner._write_json(out / "status.json", status)
@@ -566,8 +811,9 @@ def run_disturbance(
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--command-replay", action="store_true")
     args = parser.parse_args(argv)
-    run_disturbance(args.out)
+    run_disturbance(args.out, command_replay=args.command_replay)
 
 
 if __name__ == "__main__":

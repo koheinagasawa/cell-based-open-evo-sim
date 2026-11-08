@@ -354,14 +354,17 @@ class MinimalOrganismWorld(World):
                 raise ValueError(f"invalid minimal-organism cell: {cell.id}")
         self.physics_solver.inspect(self.cells)
 
+    def _control_commands(self) -> dict[str, float]:
+        return {
+            c.id: 0.0 if self.drive_off else float(c.output_slots["contraction"])
+            for c in self.cells
+        }
+
     def _step_physics(self):
         self._phase = "physics"
         self._check_deadline()
         if not self._commands_ready:
-            self._applied_commands = {
-                c.id: 0.0 if self.drive_off else float(c.output_slots["contraction"])
-                for c in self.cells
-            }
+            self._applied_commands = self._control_commands()
             self._commands_ready = True
             self._interval_diagnostics = dict.fromkeys(self._interval_diagnostics, 0.0)
         if self._external_forces:
