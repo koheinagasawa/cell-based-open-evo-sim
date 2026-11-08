@@ -100,6 +100,26 @@ def test_seed_initialization_and_shared_rules():
         seed.profile = 1
 
 
+def test_external_force_is_held_for_substeps_and_removed_next_interval():
+    world = MinimalOrganismWorld(genome(gate=0))
+    cell = world.cells[0]
+    reference = Cell((0, 0), genome=None, id=cell.id, mass=1)
+    solver = InertialPhysicsSolver()
+    force = {cell.id: (1, 0)}
+    world.step(external_forces=force)
+    for _ in range(10):
+        solver.step([reference], external_forces=force)
+    np.testing.assert_array_equal(cell.position, reference.position)
+    np.testing.assert_array_equal(cell.velocity, reference.velocity)
+    assert world.time == 1 and world.physics_steps == 10
+    world.step()
+    for _ in range(10):
+        solver.step([reference])
+    np.testing.assert_array_equal(cell.position, reference.position)
+    np.testing.assert_array_equal(cell.velocity, reference.velocity)
+    assert world.time == 2 and world.physics_steps == 20
+
+
 def test_births_share_parameters_but_reset_and_separate_cell_state(test_output_dir):
     world = MinimalOrganismWorld(genome(contraction=5), drive_off=True)
     trace = [world.snapshot()]

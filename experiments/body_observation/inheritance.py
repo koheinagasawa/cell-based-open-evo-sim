@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import subprocess
@@ -63,69 +62,10 @@ def _metadata(out: Path, config: runner.ObservationConfig) -> None:
 def _evidence(
     result: runner.CandidateResult, genotype: dict, config: runner.ObservationConfig
 ) -> dict:
-    out = result.out_dir
-    frames = runner._read_records(out / "frames.jsonl")
-    events = runner._read_records(out / "events.jsonl")
-    saved_config = _read_json(out / "config.json")
-    status = _read_json(out / "status.json")
-    saved_result = _read_json(out / "result.json")
-    _read_json(out / "metadata.json")
-    if (
-        saved_config["genotype"] != genotype
-        or saved_config["seed"] != 0
-        or saved_config["drive_off"] is not False
-        or saved_config["physics_dt"] != 0.01
-        or saved_config["control_steps"] != config.control_steps
-        or saved_result != result.to_dict()
-        or status["status"] != "completed"
-        or status["completed_control_intervals"] != config.control_steps
-        or result.completed_control_intervals != config.control_steps
-        or len(frames) != config.control_steps + 1
-    ):
-        raise InheritanceFailure("incoherent rollout artifacts", "comparison")
-    expected = {name: [] for name in runner._METRICS}
-    for interval, frame in enumerate(frames):
-        if frame["time"] != interval or frame["seed"] != 0:
-            raise InheritanceFailure("incoherent frame sequence", "comparison")
-        cells = frame["cells"]
-        centroid = np.mean([cell["position"] for cell in cells], axis=0)
-        values = {
-            "time": frame["simulation_time"],
-            "cells": len(cells),
-            "growth_budget": sum(cell["energy"] for cell in cells),
-            **frame["physics_diagnostics"],
-            "centroid_x": float(centroid[0]),
-            "centroid_y": float(centroid[1]),
-        }
-        for name in expected:
-            expected[name].append(values[name])
-    with np.load(out / "metrics.npz", allow_pickle=False) as archive:
-        metrics = {name: archive[name].tolist() for name in archive.files}
-    if metrics.keys() != expected.keys() or metrics != expected:
-        raise InheritanceFailure("metrics do not match saved frames", "comparison")
-    with (out / "metrics.csv").open(newline="", encoding="utf-8") as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames != list(runner._METRICS):
-            raise InheritanceFailure("invalid metrics CSV header", "comparison")
-        rows = list(reader)
-    csv_metrics = {
-        name: [float(row[name]) for row in rows] for name in runner._METRICS
-    }
-    if csv_metrics != metrics or any(
-        not np.isfinite(values).all() for values in metrics.values()
-    ):
-        raise InheritanceFailure("invalid or inconsistent metrics CSV", "comparison")
-    semantic_result = {
-        key: value
-        for key, value in saved_result.items()
-        if key not in ("candidate_id", "out_dir", "elapsed_seconds")
-    }
-    return {
-        "frames": frames,
-        "events": events,
-        "metrics": metrics,
-        "result": semantic_result,
-    }
+    try:
+        return runner.read_candidate_evidence(result, genotype, config)
+    except runner.ObservationMismatch as exc:
+        raise InheritanceFailure(str(exc), "comparison") from exc
 
 
 def _differences(parent: dict, child: dict) -> dict:

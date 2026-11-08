@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 
@@ -17,6 +18,7 @@ from simulation.physics.inertial import (
     InertialPhysicsSolver,
     PhysicalBond,
     PhysicsFailure,
+    validate_external_forces,
 )
 from simulation.policies import ConstantMaintenance
 from simulation.world import World
@@ -160,6 +162,7 @@ class MinimalOrganismWorld(World):
         self.drive_off = drive_off
         self._applied_commands: dict[str, float] = {}
         self._commands_ready = False
+        self._external_forces: dict[str, np.ndarray] = {}
         self._deadline: float | None = None
         self._interval_diagnostics = {
             "max_speed": 0.0,
@@ -361,7 +364,13 @@ class MinimalOrganismWorld(World):
             }
             self._commands_ready = True
             self._interval_diagnostics = dict.fromkeys(self._interval_diagnostics, 0.0)
-        diagnostic = self.physics_solver.step(self.cells, self._applied_commands)
+        if self._external_forces:
+            diagnostic = self.physics_solver.step(
+                self.cells, self._applied_commands,
+                external_forces=self._external_forces,
+            )
+        else:
+            diagnostic = self.physics_solver.step(self.cells, self._applied_commands)
         for name in self._interval_diagnostics:
             self._interval_diagnostics[name] = max(
                 self._interval_diagnostics[name], getattr(diagnostic, name)
@@ -372,7 +381,12 @@ class MinimalOrganismWorld(World):
         if self._deadline is not None and time.monotonic() > self._deadline:
             raise TimeoutError("minimal-organism rollout deadline exceeded")
 
-    def step(self, *, deadline: float | None = None):
+    def step(
+        self,
+        *,
+        deadline: float | None = None,
+        external_forces: Mapping[str, Sequence[float]] | None = None,
+    ):
         if deadline is not None and (
             not isinstance(deadline, Real)
             or isinstance(deadline, bool)
@@ -385,6 +399,9 @@ class MinimalOrganismWorld(World):
             raise RuntimeError(
                 "the 1000-control-interval observation limit was reached"
             )
+        self._external_forces = validate_external_forces(
+            external_forces, (cell.id for cell in self.cells)
+        )
         start = self.time
         self._deadline = deadline
         self._phase = "control"

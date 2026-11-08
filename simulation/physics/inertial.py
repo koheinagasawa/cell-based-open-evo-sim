@@ -110,6 +110,35 @@ class PhysicsDiagnostics:
     max_bond_length: float = 0.0
 
 
+def validate_external_forces(
+    external_forces: Mapping[str, Sequence[float]] | None,
+    cell_ids: Iterable[str],
+) -> dict[str, np.ndarray]:
+    if external_forces is None:
+        return {}
+    if not isinstance(external_forces, Mapping):
+        raise ValueError("external forces must be a cell-ID mapping")
+    ids = set(cell_ids)
+    result = {}
+    for cell_id, value in external_forces.items():
+        if cell_id not in ids:
+            raise ValueError(f"external force references unknown cell: {cell_id}")
+        vector = np.asarray(value)
+        if (
+            vector.shape != (2,)
+            or vector.dtype.kind not in "iuf"
+            or any(isinstance(component, (bool, np.bool_)) for component in value)
+            or not np.isfinite(vector).all()
+        ):
+            raise ValueError(f"invalid external force for {cell_id}")
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                result[cell_id] = vector.astype(float, copy=True)
+        except FloatingPointError as exc:
+            raise ValueError(f"external force exceeds float range for {cell_id}") from exc
+    return result
+
+
 class InertialPhysicsSolver:
     """Update all velocities, then positions, from one common force snapshot.
 
@@ -230,9 +259,12 @@ class InertialPhysicsSolver:
         self,
         particles: Sequence[Particle],
         commands: Mapping[str, float] | None = None,
+        *,
+        external_forces: Mapping[str, Sequence[float]] | None = None,
     ) -> PhysicsDiagnostics:
         ordered, ids, positions, velocities, index = self._read(particles)
         before = self._inspect(ordered, ids, positions, velocities, index, "before")
+        external = validate_external_forces(external_forces, ids)
         commands = {} if commands is None else commands
         for cell_id, value in commands.items():
             if cell_id not in index:
@@ -268,6 +300,8 @@ class InertialPhysicsSolver:
                     )
                     forces[i] += force
                     forces[j] -= force
+                for cell_id, force in external.items():
+                    forces[index[cell_id]] += force
                 masses = np.array([p.mass for p in ordered], dtype=float)
                 new_velocity = velocities + forces / masses[:, None] * config.dt
                 new_position = positions + new_velocity * config.dt

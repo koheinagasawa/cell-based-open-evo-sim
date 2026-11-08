@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from numbers import Integral, Real
 from pathlib import Path
@@ -36,6 +38,14 @@ _METRICS = (
     "centroid_x",
     "centroid_y",
 )
+
+
+class ObservationNotApplicable(ValueError):
+    """An observation condition has no applicable target, not a zero response."""
+
+
+class ObservationMismatch(ValueError):
+    """Required observation artifacts or their semantic values disagree."""
 
 
 @dataclass(frozen=True)
@@ -248,6 +258,7 @@ def _run_trial(
     stop_on_first_birth: bool = False,
     overall_deadline: float | None = None,
     candidate_id: str | None = None,
+    world_factory: Callable[..., MinimalOrganismWorld] | None = None,
 ) -> dict:
     out.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
@@ -321,7 +332,8 @@ def _run_trial(
                 metrics[name].append(values[name])
 
         try:
-            world = MinimalOrganismWorld(
+            factory = MinimalOrganismWorld if world_factory is None else world_factory
+            world = factory(
                 CPPNGenome.from_dict(genotype),
                 seed=seed,
                 physics_dt=dt,
@@ -359,7 +371,9 @@ def _run_trial(
             status.update(
                 status="failed",
                 reason=(
-                    exc.reason
+                    "not_applicable"
+                    if isinstance(exc, ObservationNotApplicable)
+                    else exc.reason
                     if isinstance(exc, PhysicsFailure)
                     else (
                         "timeout"
@@ -427,6 +441,30 @@ def _run_trial(
     return status
 
 
+def _candidate_result(record: dict, out: Path) -> CandidateResult:
+    if record["status"] not in ("completed", "failed"):
+        raise ValueError("candidate execution returned an invalid status")
+    return CandidateResult(
+        candidate_id=record["candidate_id"],
+        seed=record["seed"],
+        drive_off=record["drive_off"],
+        physics_dt=record["physics_dt"],
+        status="completed" if record["status"] == "completed" else "failed",
+        reason=record["reason"],
+        completed_control_intervals=record["completed_control_intervals"],
+        births=record["births"],
+        final_cells=record["final_cells"],
+        max_cells=record["max_cells"],
+        growth_budget=record["growth_budget"],
+        physics_diagnostics=(
+            PhysicsDiagnostics(**record["physics_diagnostics"])
+            if record["physics_diagnostics"] is not None else None
+        ),
+        out_dir=out,
+        elapsed_seconds=record["elapsed_seconds"],
+    )
+
+
 def run_candidate(
     candidate_id: str,
     genotype: CPPNGenome,
@@ -472,28 +510,7 @@ def run_candidate(
         config,
         candidate_id=candidate_id,
     )
-    if record["status"] not in ("completed", "failed"):
-        raise ValueError("candidate execution returned an invalid status")
-    result = CandidateResult(
-        candidate_id=candidate_id,
-        seed=int(seed),
-        drive_off=drive_off,
-        physics_dt=float(physics_dt),
-        status="completed" if record["status"] == "completed" else "failed",
-        reason=record["reason"],
-        completed_control_intervals=record["completed_control_intervals"],
-        births=record["births"],
-        final_cells=record["final_cells"],
-        max_cells=record["max_cells"],
-        growth_budget=record["growth_budget"],
-        physics_diagnostics=(
-            PhysicsDiagnostics(**record["physics_diagnostics"])
-            if record["physics_diagnostics"] is not None
-            else None
-        ),
-        out_dir=out,
-        elapsed_seconds=record["elapsed_seconds"],
-    )
+    result = _candidate_result(record, out)
     try:
         _provenance(out, config, candidate=result)
         _write_json(out / "result.json", result.to_dict())
@@ -515,6 +532,73 @@ def run_candidate(
 
 def _read_records(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def read_candidate_evidence(
+    result: CandidateResult, genotype: dict, config: ObservationConfig
+) -> dict:
+    out = result.out_dir
+
+    def read(name):
+        return json.loads((out / name).read_text(encoding="utf-8"))
+
+    frames = _read_records(out / "frames.jsonl")
+    events = _read_records(out / "events.jsonl")
+    saved_config, status = read("config.json"), read("status.json")
+    saved_result = read("result.json")
+    read("metadata.json")
+    if (
+        saved_config["genotype"] != genotype
+        or saved_config["seed"] != result.seed
+        or saved_config["drive_off"] != result.drive_off
+        or saved_config["physics_dt"] != result.physics_dt
+        or saved_config["control_steps"] != config.control_steps
+        or saved_result != result.to_dict()
+        or status["status"] != "completed"
+        or status["completed_control_intervals"] != config.control_steps
+        or result.completed_control_intervals != config.control_steps
+        or len(frames) != config.control_steps + 1
+    ):
+        raise ObservationMismatch("incoherent rollout artifacts")
+    expected = {name: [] for name in _METRICS}
+    for interval, frame in enumerate(frames):
+        if frame["time"] != interval or frame["seed"] != result.seed:
+            raise ObservationMismatch("incoherent frame sequence")
+        cells = frame["cells"]
+        centroid = np.mean([cell["position"] for cell in cells], axis=0)
+        values = {
+            "time": frame["simulation_time"],
+            "cells": len(cells),
+            "growth_budget": sum(cell["energy"] for cell in cells),
+            **frame["physics_diagnostics"],
+            "centroid_x": float(centroid[0]),
+            "centroid_y": float(centroid[1]),
+        }
+        for name in expected:
+            expected[name].append(values[name])
+    with np.load(out / "metrics.npz", allow_pickle=False) as archive:
+        metrics = {name: archive[name].tolist() for name in archive.files}
+    if metrics.keys() != expected.keys() or metrics != expected:
+        raise ObservationMismatch("metrics do not match saved frames")
+    with (out / "metrics.csv").open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames != list(_METRICS):
+            raise ObservationMismatch("invalid metrics CSV header")
+        rows = list(reader)
+    csv_metrics = {name: [float(row[name]) for row in rows] for name in _METRICS}
+    if csv_metrics != metrics or any(
+        not np.isfinite(values).all() for values in metrics.values()
+    ):
+        raise ObservationMismatch("invalid or inconsistent metrics CSV")
+    return {
+        "frames": frames,
+        "events": events,
+        "metrics": metrics,
+        "result": {
+            key: value for key, value in saved_result.items()
+            if key not in ("candidate_id", "out_dir", "elapsed_seconds")
+        },
+    }
 
 
 def _compare(out: Path, seed: int, condition: str) -> dict:

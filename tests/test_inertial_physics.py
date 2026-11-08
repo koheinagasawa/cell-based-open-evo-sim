@@ -75,6 +75,68 @@ def test_semi_implicit_euler_uses_new_velocity():
     assert result.max_speed == 1
 
 
+def test_external_force_is_integrated_with_mass_and_drag():
+    cell = particle("a", (0, 0), (1, 0))
+    cell.mass = 2
+    InertialPhysicsSolver().step([cell], external_forces={"a": (3, 0)})
+    np.testing.assert_array_equal(cell.velocity, [1.01, 0])
+    np.testing.assert_array_equal(cell.position, [0.0101, 0])
+
+
+def test_equal_opposite_external_forces_are_order_independent():
+    def trial(reverse):
+        cells = [particle("a", (-0.5, 0)), particle("b", (0.5, 0))]
+        forces = {"a": (-1, 0), "b": (1, 0)}
+        if reverse:
+            cells.reverse()
+            forces = dict(reversed(list(forces.items())))
+        solver = InertialPhysicsSolver([PhysicalBond("a", "b")])
+        for _ in range(100):
+            solver.step(cells, external_forces=forces)
+        return {cell.id: (cell.position, cell.velocity) for cell in cells}
+
+    first, second = trial(False), trial(True)
+    for cell_id in first:
+        np.testing.assert_array_equal(first[cell_id], second[cell_id])
+    np.testing.assert_allclose(first["a"][0] + first["b"][0], [0, 0], atol=0)
+    np.testing.assert_allclose(first["a"][1] + first["b"][1], [0, 0], atol=0)
+    assert first["b"][0][0] - first["a"][0][0] > 1
+
+
+@pytest.mark.parametrize(
+    "forces",
+    [
+        {"missing": (0, 0)}, {"a": (1,)}, {"a": (1, 2, 3)},
+        {"a": (np.nan, 0)}, {"a": (np.inf, 0)},
+        {"a": (True, False)}, {"a": (True, 0)}, {"a": ("1", "0")}, [("a", (0, 0))],
+    ],
+)
+def test_invalid_external_forces_do_not_update_particles(forces):
+    cell = particle("a", (0, 0))
+    with pytest.raises(ValueError, match="external"):
+        InertialPhysicsSolver().step([cell], external_forces=forces)
+    np.testing.assert_array_equal(cell.position, [0, 0])
+    np.testing.assert_array_equal(cell.velocity, [0, 0])
+
+
+def test_external_force_does_not_bypass_safety_or_commit_rejected_state():
+    cell = particle("a", (0, 0))
+    with pytest.raises(PhysicsFailure, match="speed_limit"):
+        InertialPhysicsSolver().step([cell], external_forces={"a": (2000, 0)})
+    np.testing.assert_array_equal(cell.position, [0, 0])
+    np.testing.assert_array_equal(cell.velocity, [0, 0])
+
+
+@pytest.mark.parametrize("forces", [None, {}, {"a": (0, 0)}])
+def test_absent_or_zero_external_force_preserves_existing_update(forces):
+    first = particle("a", (0, 0), (1, 0))
+    second = particle("a", (0, 0), (1, 0))
+    solver = InertialPhysicsSolver()
+    assert solver.step([first]) == solver.step([second], external_forces=forces)
+    np.testing.assert_array_equal(first.position, second.position)
+    np.testing.assert_array_equal(first.velocity, second.velocity)
+
+
 def test_neutral_physical_bond_does_not_depend_on_message_edges():
     def trial(message_edges):
         a = particle("a", (-0.6, 0))
