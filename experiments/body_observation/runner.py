@@ -540,8 +540,9 @@ def read_candidate_evidence(
     config: ObservationConfig,
     *,
     allow_not_applicable: bool = False,
+    artifact_dir: Path | None = None,
 ) -> dict:
-    out = result.out_dir
+    out = result.out_dir if artifact_dir is None else artifact_dir
 
     def read(name):
         return json.loads((out / name).read_text(encoding="utf-8"))
