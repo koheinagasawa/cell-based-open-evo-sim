@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -400,10 +401,165 @@ def _save_summary(out, series_records):
     figure.clear()
 
 
-def run_selection(out_dir, *, config=None):
+def _artifact_hashes(directory):
+    hashes = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            raise SelectionFailure(
+                "checkpoint artifacts must not be symlinks", "checkpoint"
+            )
+        if path.is_file() and path != directory / "checkpoint.json":
+            hashes[str(path.relative_to(directory))] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+    return hashes
+
+
+def _boundary(directory, root):
+    series = _read(directory / "series.json")
+    record = series["rounds"][-1]
+    winners = [
+        row
+        for row in record["candidates"]
+        if row["candidate_id"] == record["selected_id"] and row["status"] == "eligible"
+    ]
+    if len(winners) != 1 or record["round"] != len(series["rounds"]):
+        raise SelectionFailure("invalid checkpoint selection boundary", "checkpoint")
+    return {
+        "path": str(directory.relative_to(root)),
+        "completed_rounds": record["round"],
+        "parent_id": winners[0]["candidate_id"],
+        "genotype": winners[0]["genotype"],
+        "mutation_rng": record["mutation_rng_after"],
+        "selection_rng": record["selection_rng_after"],
+    }
+
+
+def _publish_checkpoint(out, directories):
+    checkpoint = {
+        "schema_version": 1,
+        "series": [_boundary(directory, out) for directory in directories],
+        "files": _artifact_hashes(out),
+    }
+    temporary = out / ".checkpoint.json.tmp"
+    runner._write_json(temporary, checkpoint)
+    temporary.replace(out / "checkpoint.json")
+
+
+def _resume_config(source):
+    saved = _read(source / "config.json")["selection"]
+    protocol = dict(saved["protocol"])
+    protocol["observation"] = runner.ObservationConfig(**protocol["observation"])
+    return SelectionConfig(
+        **{
+            **saved,
+            "seeds": tuple(saved["seeds"]),
+            "protocol": disturbance.DisturbanceConfig(**protocol),
+        }
+    )
+
+
+def _restore_checkpoint(source, out, config, entries):
+    checkpoint = _read(source / "checkpoint.json")
+    if (
+        type(checkpoint["schema_version"]) is not int
+        or checkpoint["schema_version"] != 1
+        or checkpoint["files"] != _artifact_hashes(source)
+    ):
+        raise SelectionFailure("checkpoint artifact integrity mismatch", "checkpoint")
+    saved_status = _read(source / "status.json")
+    stop = saved_status.get("paused_after_round")
+    if (
+        saved_status["status"] != "paused"
+        or saved_status["failure"] is not None
+        or type(stop) is not int
+        or not 1 <= stop < config.rounds
+    ):
+        raise SelectionFailure(
+            "checkpoint requires a normal boundary pause", "checkpoint"
+        )
+    if _digest(_read(source / "config.json")) != _digest(_read(out / "config.json")):
+        raise SelectionFailure("checkpoint configuration mismatch", "checkpoint")
+    current_metadata = _read(out / "metadata.json")
+    previous_metadata = _read(source / "metadata.json")
+    identity_fields = ("revision", "workspace_diff", "source_snapshot", "versions")
+    if any(current_metadata[key] != previous_metadata[key] for key in identity_fields):
+        raise SelectionFailure("checkpoint compatibility mismatch", "checkpoint")
+    directories = [
+        source / condition / f"seed_{seed}" / repeat
+        for condition in CONDITIONS
+        for seed in config.seeds
+        for repeat in REPEATS[: config.repeats]
+    ]
+    boundaries = [_boundary(directory, source) for directory in directories]
+    if checkpoint["series"] != boundaries or any(
+        item["completed_rounds"] != stop for item in boundaries
+    ):
+        raise SelectionFailure("checkpoint boundary state mismatch", "checkpoint")
+    expected_entries = []
+    for entry in entries:
+        expected = dict(entry)
+        if entry["round"] <= stop:
+            evaluation = _read(source / entry["path"] / "evaluation.json")
+            if evaluation["status"] not in ("eligible", "ineligible"):
+                raise SelectionFailure(
+                    "checkpoint contains unfinished evaluation", "checkpoint"
+                )
+            expected["status"] = evaluation["status"]
+        elif (source / entry["path"]).exists():
+            raise SelectionFailure(
+                "checkpoint contains an unfinished round", "checkpoint"
+            )
+        expected_entries.append(expected)
+    if saved_status["candidates"] != expected_entries:
+        raise SelectionFailure("checkpoint candidate status mismatch", "checkpoint")
+
+    shutil.copytree(source, out, dirs_exist_ok=True)
+    if checkpoint["files"] != _artifact_hashes(out):
+        raise SelectionFailure("checkpoint copy integrity mismatch", "checkpoint")
+    (out / "metadata.json").replace(out / "source_metadata.json")
+    (out / "checkpoint.json").replace(out / "source_checkpoint.json")
+    runner._write_json(out / "metadata.json", current_metadata)
+    runner._write_json(
+        out / "resume.json",
+        {
+            "source": str(source.resolve()),
+            "source_checkpoint_sha256": _digest(checkpoint),
+            "completed_rounds": stop,
+        },
+    )
+    for entry, saved in zip(entries, expected_entries):
+        entry.update(saved)
+        if entry["round"] <= stop:
+            for name in ("normal", "force"):
+                directory = out / entry["path"] / name
+                result = _read(directory / "result.json")
+                result["out_dir"] = str(directory)
+                runner._write_json(directory / "result.json", result)
+    return {item["path"]: item for item in boundaries}
+
+
+def run_selection(out_dir, *, config=None, stop_after_round=None, resume_from=None):
+    source = None if resume_from is None else Path(resume_from)
+    if source is not None:
+        if config is not None or stop_after_round is not None:
+            raise ValueError(
+                "resume cannot override configuration or request another pause"
+            )
+        if (
+            source.resolve() == Path(out_dir).resolve()
+            or source.resolve() in Path(out_dir).resolve().parents
+        ):
+            raise ValueError("resume output must be outside the source directory")
+        config = _resume_config(source)
     config = SelectionConfig() if config is None else config
     if not isinstance(config, SelectionConfig):
         raise ValueError("config must be a SelectionConfig")
+    if stop_after_round is not None and (
+        type(stop_after_round) is not int or not 1 <= stop_after_round < config.rounds
+    ):
+        raise ValueError("stop_after_round must precede the final selection round")
+    last_round = config.rounds if stop_after_round is None else stop_after_round
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     roles = ("parent", *(f"child_{i + 1}" for i in range(config.children)))
@@ -432,6 +588,7 @@ def run_selection(out_dir, *, config=None):
     cursor = 0
     active = None
     stage = "artifact"
+    directories = []
     try:
         runner._write_json(
             out / "config.json",
@@ -449,6 +606,10 @@ def run_selection(out_dir, *, config=None):
             },
         )
         _metadata(out, config.protocol)
+        boundaries = (
+            {} if source is None else _restore_checkpoint(source, out, config, entries)
+        )
+        runner._write_json(out / "status.json", status)
         for condition in CONDITIONS:
             for seed in config.seeds:
                 for repeat in REPEATS[: config.repeats]:
@@ -462,7 +623,7 @@ def run_selection(out_dir, *, config=None):
                     mutation_rng = np.random.Generator(np.random.PCG64(mutation_seed))
                     selection_rng = np.random.Generator(np.random.PCG64(selection_seed))
                     directory = out / condition / f"seed_{seed}" / repeat
-                    directory.mkdir(parents=True, exist_ok=False)
+                    directories.append(directory)
                     series = {
                         "condition": condition,
                         "seed": int(seed),
@@ -474,8 +635,20 @@ def run_selection(out_dir, *, config=None):
                         },
                         "rounds": [],
                     }
-                    runner._write_json(directory / "series.json", series)
-                    for generation in range(1, config.rounds + 1):
+                    boundary = boundaries.get(str(directory.relative_to(out)))
+                    first_round = 1
+                    if boundary is None:
+                        directory.mkdir(parents=True, exist_ok=False)
+                        runner._write_json(directory / "series.json", series)
+                    else:
+                        series = _read(directory / "series.json")
+                        parent = CPPNGenome.from_dict(boundary["genotype"])
+                        source_id = boundary["parent_id"]
+                        mutation_rng.bit_generator.state = boundary["mutation_rng"]
+                        selection_rng.bit_generator.state = boundary["selection_rng"]
+                        first_round = boundary["completed_rounds"] + 1
+                        cursor += boundary["completed_rounds"] * len(roles)
+                    for generation in range(first_round, last_round + 1):
                         stage = "generation"
                         parent_before = parent.to_dict()
                         children = []
@@ -548,6 +721,7 @@ def run_selection(out_dir, *, config=None):
                         source_id = winner["candidate_id"]
                         stage = "artifact"
                         runner._write_json(directory / "series.json", series)
+                    cursor += (config.rounds - last_round) * len(roles)
                     if repeat == "normal":
                         primary.append(series)
                     else:
@@ -565,8 +739,12 @@ def run_selection(out_dir, *, config=None):
         stage = "artifact"
         _save_summary(out, primary)
         runner._write_json(out / "comparison.json", comparison)
-        status["status"] = "completed"
+        status["status"] = "completed" if stop_after_round is None else "paused"
+        if stop_after_round is not None:
+            status["paused_after_round"] = stop_after_round
         runner._write_json(out / "status.json", status)
+        if stop_after_round is not None:
+            _publish_checkpoint(out, directories)
     except (
         SelectionFailure,
         disturbance.DisturbanceFailure,
@@ -588,8 +766,13 @@ def run_selection(out_dir, *, config=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--stop-after-round", type=int)
+    operation.add_argument("--resume-from", type=Path)
     args = parser.parse_args(argv)
-    run_selection(args.out)
+    run_selection(
+        args.out, stop_after_round=args.stop_after_round, resume_from=args.resume_from
+    )
 
 
 if __name__ == "__main__":

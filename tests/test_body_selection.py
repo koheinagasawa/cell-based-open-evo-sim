@@ -1,4 +1,6 @@
+import hashlib
 import json
+import shutil
 
 import numpy as np
 import pytest
@@ -340,3 +342,223 @@ def test_unmatched_preload_state_is_not_a_valid_score(test_output_dir, monkeypat
             candidate_id="mismatch",
         )
     assert not (out / "evaluation.json").exists()
+
+
+def file_hashes(directory):
+    return {
+        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_checkpoint_resume_matches_continuous_without_repeating_rollouts(
+    test_output_dir, monkeypatch
+):
+    config = short_config()
+    continuous = test_output_dir / "continuous"
+    paused = test_output_dir / "paused"
+    resumed = test_output_dir / "resumed"
+    original = runner._run_trial
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs["candidate_id"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_run_trial", capture)
+    selection.run_selection(continuous, config=config)
+    assert len(calls) == 48
+    selection.run_selection(paused, config=config, stop_after_round=1)
+    assert len(calls) == 72
+    status = read_json(paused / "status.json")
+    assert status["status"] == "paused" and status["failure"] is None
+    assert sum(row["status"] == "not_run" for row in status["candidates"]) == 12
+    assert (paused / "checkpoint.json").is_file()
+    before = file_hashes(paused)
+    selection.run_selection(resumed, resume_from=paused)
+    assert len(calls) == 96
+    assert all(":r2:" in name for name in calls[72:])
+    assert file_hashes(paused) == before
+    assert read_json(resumed / "status.json")["status"] == "completed"
+    assert read_json(resumed / "resume.json")["source"] == str(paused.resolve())
+    assert read_json(resumed / "source_metadata.json") == read_json(
+        paused / "metadata.json"
+    )
+    for source in continuous.glob("*/*/*/series.json"):
+        assert read_json(source) == read_json(resumed / source.relative_to(continuous))
+    assert read_json(continuous / "comparison.json") == read_json(
+        resumed / "comparison.json"
+    )
+    np.testing.assert_array_equal(
+        np.genfromtxt(continuous / "selection.csv", delimiter=",", names=True),
+        np.genfromtxt(resumed / "selection.csv", delimiter=",", names=True),
+    )
+    # The copied prefix must remain readable without its original directory.
+    paused.rename(test_output_dir / "moved_source")
+    for entry in read_json(resumed / "status.json")["candidates"]:
+        for condition in ("normal", "force"):
+            directory = resumed / entry["path"] / condition
+            saved = read_json(directory / "result.json")
+            assert saved["out_dir"] == str(directory)
+            result = runner._candidate_result(
+                read_json(directory / "status.json"), directory
+            )
+            evidence = runner.read_candidate_evidence(
+                result,
+                read_json(directory / "config.json")["genotype"],
+                config.protocol.observation,
+                allow_not_applicable=True,
+            )
+            evaluation = read_json(directory.parent / "evaluation.json")
+            assert (
+                selection._digest(evidence) == evaluation["evidence_sha256"][condition]
+            )
+
+
+@pytest.fixture(scope="module")
+def paused_selection(run_output_root):
+    directory = run_output_root / "checkpoint_rejection_source"
+    selection.run_selection(
+        directory,
+        config=selection.SelectionConfig(
+            children=1,
+            rounds=2,
+            seeds=(0,),
+            repeats=1,
+            protocol=short_config().protocol,
+        ),
+        stop_after_round=1,
+    )
+    return directory
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["missing", "corrupt", "schema", "rng", "artifact", "config", "failed", "running"],
+)
+def test_checkpoint_rejects_incomplete_or_changed_records(
+    test_output_dir, paused_selection, monkeypatch, damage
+):
+    source = test_output_dir / "source"
+    shutil.copytree(paused_selection, source)
+    checkpoint = source / "checkpoint.json"
+    if damage == "missing":
+        checkpoint.unlink()
+    elif damage == "corrupt":
+        checkpoint.write_text("{", encoding="utf-8")
+    elif damage == "schema":
+        saved = read_json(checkpoint)
+        saved["schema_version"] = True
+        runner._write_json(checkpoint, saved)
+    elif damage == "rng":
+        saved = read_json(checkpoint)
+        saved["series"][0]["mutation_rng"]["state"]["state"] += 1
+        runner._write_json(checkpoint, saved)
+    elif damage == "artifact":
+        next(source.rglob("frames.jsonl")).unlink()
+    elif damage == "config":
+        saved = read_json(source / "config.json")
+        saved["selection"]["rounds"] = 1
+        runner._write_json(source / "config.json", saved)
+    else:
+        saved = read_json(source / "status.json")
+        saved["status"] = damage
+        runner._write_json(source / "status.json", saved)
+    before = file_hashes(source)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid checkpoint must not execute a rollout")
+
+    monkeypatch.setattr(runner, "_run_trial", unexpected)
+    with pytest.raises((selection.SelectionFailure, ValueError, OSError)):
+        selection.run_selection(test_output_dir / "rejected", resume_from=source)
+    assert file_hashes(source) == before
+
+
+@pytest.mark.parametrize(
+    "field", ["revision", "workspace_diff", "versions", "source_snapshot"]
+)
+def test_checkpoint_rejects_current_environment_changes(
+    test_output_dir, paused_selection, monkeypatch, field
+):
+    original = selection._metadata
+
+    def changed(out, protocol, **kwargs):
+        original(out, protocol, **kwargs)
+        data = read_json(out / "metadata.json")
+        data[field] = "changed"
+        runner._write_json(out / "metadata.json", data)
+
+    monkeypatch.setattr(selection, "_metadata", changed)
+    with pytest.raises(selection.SelectionFailure, match="compatibility"):
+        selection.run_selection(
+            test_output_dir / "rejected", resume_from=paused_selection
+        )
+
+
+def test_checkpoint_is_not_published_when_atomic_replace_fails(
+    test_output_dir, monkeypatch
+):
+    from pathlib import Path
+
+    original = Path.replace
+
+    def fail_checkpoint(self, target):
+        if Path(target).name == "checkpoint.json":
+            raise OSError("checkpoint publication failed")
+        return original(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_checkpoint)
+    with pytest.raises(OSError, match="publication"):
+        selection.run_selection(
+            test_output_dir / "paused",
+            config=selection.SelectionConfig(
+                children=1,
+                rounds=2,
+                seeds=(0,),
+                repeats=1,
+                protocol=short_config().protocol,
+            ),
+            stop_after_round=1,
+        )
+    assert not (test_output_dir / "paused" / "checkpoint.json").exists()
+    assert read_json(test_output_dir / "paused" / "status.json")["status"] == "failed"
+
+
+def test_checkpoint_copy_failure_preserves_source_and_records_failure(
+    test_output_dir, paused_selection, monkeypatch
+):
+    before = file_hashes(paused_selection)
+
+    def fail(*args, **kwargs):
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(selection.shutil, "copytree", fail)
+    out = test_output_dir / "failed_copy"
+    with pytest.raises(OSError, match="copy failed"):
+        selection.run_selection(out, resume_from=paused_selection)
+    assert file_hashes(paused_selection) == before
+    status = read_json(out / "status.json")
+    assert status["status"] == "failed"
+    assert status["failure"]["stage"] == "artifact"
+    assert not (out / "checkpoint.json").exists()
+
+
+def test_checkpoint_resume_cannot_overwrite_source_or_change_budget(
+    test_output_dir, paused_selection
+):
+    before = file_hashes(paused_selection)
+    with pytest.raises(ValueError, match="outside"):
+        selection.run_selection(
+            paused_selection / "nested", resume_from=paused_selection
+        )
+    with pytest.raises(ValueError, match="override"):
+        selection.run_selection(
+            test_output_dir / "changed",
+            resume_from=paused_selection,
+            config=short_config(),
+        )
+    with pytest.raises(FileExistsError):
+        selection.run_selection(test_output_dir, resume_from=paused_selection)
+    assert file_hashes(paused_selection) == before
