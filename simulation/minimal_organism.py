@@ -43,7 +43,12 @@ class MinimalOrganismInterpreter(SlotBasedInterpreter):
 
 
 class _BodyAgent(Agent):
-    def __init__(self, genome: CPPNGenome, birth_profile: int | None) -> None:
+    def __init__(
+        self,
+        genome: CPPNGenome,
+        birth_profile: int | None,
+        profile_one_contraction_slot: int,
+    ) -> None:
         if birth_profile is not None and (
             not isinstance(birth_profile, Integral)
             or isinstance(birth_profile, bool)
@@ -55,6 +60,20 @@ class _BodyAgent(Agent):
             allow_profile_one=birth_profile is not None
         )
         profiles = {0: mapping} if birth_profile is None else {0: mapping, 1: mapping}
+        if (
+            not isinstance(profile_one_contraction_slot, Integral)
+            or isinstance(profile_one_contraction_slot, bool)
+            or profile_one_contraction_slot not in (0, 7)
+        ):
+            raise ValueError("profile_one_contraction_slot must be 0 or 7")
+        if profile_one_contraction_slot == 0:
+            if birth_profile is None:
+                raise ValueError(
+                    "remapping Profile 1 requires an explicit birth_profile"
+                )
+            alternate = MinimalOrganismInterpreter(allow_profile_one=True)
+            alternate.slot_defs["contraction"] = 0
+            profiles[1] = alternate
         super().__init__(
             genome, ProfiledInterpreter(profiles, default_profile=0), id="agent-000000"
         )
@@ -154,6 +173,7 @@ class MinimalOrganismWorld(World):
         physics_dt: float = 0.01,
         drive_off: bool = False,
         birth_profile: int | None = None,
+        profile_one_contraction_slot: int = 7,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -172,7 +192,7 @@ class MinimalOrganismWorld(World):
             or physics_dt not in (0.01, 0.005)
         ):
             raise ValueError("physics_dt must be 0.01 or 0.005")
-        self.agent = _BodyAgent(genome, birth_profile)
+        self.agent = _BodyAgent(genome, birth_profile, profile_one_contraction_slot)
         self._record_birth_profile = birth_profile is not None
         self.events: list[dict] = []
         self.pending_births: list[_BirthReservation] = []

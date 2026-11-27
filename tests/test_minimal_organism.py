@@ -131,6 +131,59 @@ def test_invalid_birth_profile_rule_is_rejected(value):
         MinimalOrganismWorld(genome(), birth_profile=value)
 
 
+def test_redeveloped_agents_inherit_only_the_profile_one_contraction_assignment():
+    parent = MinimalOrganismWorld(genome(contraction=-0.5), birth_profile=1)
+
+    def descendant(source, slot):
+        return MinimalOrganismWorld(
+            source.agent.genome.copy(),
+            birth_profile=source.agent.birth_profile,
+            profile_one_contraction_slot=slot,
+        )
+
+    original = parent.agent.interpreter.profiles[1].slot_defs["contraction"]
+    copied = descendant(parent, original)
+    changed = descendant(parent, 0)
+    inherited = descendant(
+        changed, changed.agent.interpreter.profiles[1].slot_defs["contraction"]
+    )
+    for world, expected in (
+        (parent, -0.5),
+        (copied, -0.5),
+        (changed, 1),
+        (inherited, 1),
+    ):
+        world.step()
+        world.step()
+        seed, child = world.cells[:2]
+        assert (seed.profile, child.profile) == (0, 1)
+        assert seed.output_slots["contraction"] == -0.5
+        assert child.output_slots["contraction"] == expected
+        np.testing.assert_array_equal(child.state, child.raw_output[:4])
+        np.testing.assert_array_equal(child.output_slots["bud"], child.raw_output[4:7])
+        meta = world.agent.interpreter.to_metadata()["profiles"]
+        assert meta["0"]["slot_defs"]["contraction"]["index"] == 7
+        assert meta["1"]["slot_defs"]["contraction"]["index"] == (
+            0 if expected == 1 else 7
+        )
+    np.testing.assert_array_equal(
+        changed.cells[1].raw_output, copied.cells[1].raw_output
+    )
+
+
+@pytest.mark.parametrize("slot", [1, 8, False, 0.0])
+def test_invalid_profile_one_contraction_slot_is_rejected(slot):
+    with pytest.raises(ValueError, match="contraction_slot"):
+        MinimalOrganismWorld(
+            genome(), birth_profile=1, profile_one_contraction_slot=slot
+        )
+
+
+def test_remapping_cannot_silently_enable_profile_one_in_a_legacy_world():
+    with pytest.raises(ValueError, match="birth_profile"):
+        MinimalOrganismWorld(genome(), profile_one_contraction_slot=0)
+
+
 def test_external_force_is_held_for_substeps_and_removed_next_interval():
     world = MinimalOrganismWorld(genome(gate=0))
     cell = world.cells[0]

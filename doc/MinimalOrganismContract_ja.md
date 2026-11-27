@@ -2198,6 +2198,26 @@ timeout・保存失敗・再実行不一致は理由を残して比較を中断�
 python -m experiments.body_observation.birth_profile --out outputs\p4_04_birth_profile_new
 ```
 
+### Interpreter の収縮スロット割当（P4-05・初回実験は実行済み）
+
+同じ CPPN と出生規則（種 Cell は Profile 0、出芽した Cell は Profile 1）の下で、子孫 Agent に渡す Interpreter の割当差が再発生後の指令に現れるかを調べる。親と無変異コピーは既存の割当を維持し、変更した子孫だけで **Profile 1 の収縮指令の読み先を `raw[7]` から `raw[0]` に変える**（添字は0始まり）。スロットを交換するのではなく、`raw[0]` は従来どおり次 State の第1要素にも使う。Profile 0 の写像、出芽の割当、収縮指令のクリップは変えない。
+
+**予算:** P4-04 で出生後の更新を観測できた `initial_genome(0)`・rollout seed 0 を使う。親（Profile 1 の読み先7）、コピー子孫（7）、割当だけ変更した子孫（0）の各条件で、種 Cell から別 World で6制御区間、独立に2回ずつ、計6 rollout。通常駆動・外乱なし、物理刻み0.01、各64 Cell・300秒上限とする。再実行は再現確認であり別標本ではない。
+
+**判定:** 親子の割当の継承元・変更前後を保存し、各 Cell の ID・Profile・Raw Vector・収縮指令と対応づける。実際に制御更新された各 Cell について、採用された読み先の値を `[-1, 1]` にクリップした値と記録された要求指令を照合する。Profile 0 の読み先は全条件で7とする。まだ Raw Vector がない出生時点の既定指令は評価に数えない。
+
+さらに Profile 1 の各更新で、**同じ Raw Vector** の要素7と0をそれぞれクリップして比較する。これが読み先変更の直接の指令差であり、条件間で異なる時刻・身体状態・Raw Vector から得た指令の差とは区別する。出生後の更新がなければ未確認、更新はあってもすべて同値なら「割当差あり・指令差なし」と記録する。別の読み先や seed を探さず、期間も延長しない。独立再実行では割当履歴・出生イベント・フレーム・照合結果の一致を確認する。運動の改善や用途の進化は判定対象外とする。
+
+**実装範囲:** `MinimalOrganismWorld(..., birth_profile=1, profile_one_contraction_slot=0)` で Profile 1 の収縮の読み先だけを変更する。読み先を省略すると従来どおり7。実際の割当は Agent の Interpreter にあり、子孫を種 Cell から作るときに親の `profiles[1].slot_defs["contraction"]` を渡して継承する。既存の `to_metadata()` は両 Profile の実効スロットを記録する。この機構テストと6 rollout の実験は区別する。
+
+**初回結果:** `outputs\p4_05_contraction_slot_20261127` に全6 rollout を保存した。子 Cell の最初の制御更新（フレーム2）で親と変更子孫の Raw Vector は同一だったが、要求指令は親・コピーでは −0.958364（要素7）、変更子孫では +0.102522（要素0）だった。各試行の Profile 1 の更新5回すべてで、同一ベクトルから算出した両指令が異なり、実際の要求指令は採用した読み先と一致した。Profile 0 では全条件で要素7に一致した。
+
+3条件すべてで割当履歴・出生イベント・全フレーム・照合結果が独立再実行と一致した。`comparison.json` に同一ベクトルでの指令比較、各試行の `lineage.json` に割当の継承元と変更前後、`frames.jsonl` に元のベクトルと要求指令がある。指令差を確認した機構実験であり、適応や運動性能の向上は評価していない。再現時は新しい出力先を指定する。
+
+```powershell
+python -m experiments.body_observation.birth_profile --contraction-slot --out outputs\p4_05_contraction_slot_new
+```
+
 ## CPPN 評価器の実装範囲（P1-01）
 
 **設計判断（承認済み、P1-01）:** 当時の18入力・9出力は実験条件であり、評価器の固定定数にはしない。
