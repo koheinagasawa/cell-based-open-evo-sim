@@ -10,20 +10,36 @@ import platform
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from itertools import product
 from numbers import Integral, Real
+from operator import attrgetter
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 
 from experiments.common.metrics import write_metrics_csv_npz
+from experiments.cppn_diagnostic.structure import (
+    MAX_CONNECTIONS,
+    MAX_HIDDEN,
+    OPERATION_PROBABILITIES,
+    mutate_structure,
+    structure_key,
+)
 from simulation.cppn import ConnectionGene, CPPNGenome, MutationConfig, NodeGene
 
-Condition = Literal["selection", "random_selection", "no_mutation"]
-_CONDITIONS = ("selection", "random_selection", "no_mutation")
+Condition = Literal[
+    "selection",
+    "random_selection",
+    "no_mutation",
+    "structure_grouped",
+    "structure_global",
+]
+_STRUCTURAL = ("structure_grouped", "structure_global")
+_CONDITIONS = ("selection", "random_selection", "no_mutation", *_STRUCTURAL)
 _INPUTS = tuple(product((-1.0, -0.5, 0.0, 0.5, 1.0), repeat=2))
 _TARGETS = tuple(x * y for x, y in _INPUTS)
 _METRIC_NAMES = ("generation", "evaluations", "min_error", "median_error")
@@ -79,6 +95,26 @@ class _Candidate:
     error: float
 
 
+def _select_parent_pool(
+    population: Sequence[_Candidate], limit: int, *, grouped: bool
+) -> list[_Candidate]:
+    if not 1 <= limit <= len(population):
+        raise ValueError("parent pool size must be between 1 and the population size")
+    by_score = attrgetter("error", "slot")
+    ordered = sorted(population, key=by_score)
+    if not grouped:
+        return ordered[:limit]
+
+    counts = Counter()
+    ranks = []
+    for index, candidate in enumerate(ordered):
+        group = structure_key(candidate.genome)
+        counts[group] += 1
+        ranks.append((counts[group], index))
+    selected = [ordered[index] for _, index in sorted(ranks)[:limit]]
+    return sorted(selected, key=by_score)
+
+
 def _rng(words: Sequence[int]) -> np.random.Generator:
     return np.random.Generator(np.random.PCG64(np.random.SeedSequence(words)))
 
@@ -131,6 +167,7 @@ def _provenance(deadline: float) -> dict[str, object]:
     root = Path(__file__).resolve().parents[2]
     source_paths = (
         Path("experiments") / "cppn_diagnostic" / "runner.py",
+        Path("experiments") / "cppn_diagnostic" / "structure.py",
         Path("simulation") / "cppn.py",
         Path("experiments") / "common" / "metrics.py",
     )
@@ -214,6 +251,8 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
     _write_json(out / "status.json", status)
     completed = 0
     metrics: list[tuple[int, int, float, float]] = []
+    structural = config.condition in _STRUCTURAL
+    parent_pools = []
     effective_mutation = config.mutation
     if config.condition == "no_mutation":
         effective_mutation = replace(
@@ -228,10 +267,26 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
             out / "config.json",
             {
                 "schema_version": 1,
-                "experiment": "cppn_product_diagnostic",
+                "experiment": (
+                    "cppn_structural_selection"
+                    if structural
+                    else "cppn_product_diagnostic"
+                ),
                 "definition_version": 1,
                 "config": asdict(config),
                 "effective_mutation": asdict(effective_mutation),
+                **(
+                    {
+                        "structural_mutation": {
+                            "probabilities": OPERATION_PROBABILITIES,
+                            "max_hidden": MAX_HIDDEN,
+                            "max_connections": MAX_CONNECTIONS,
+                            "added_weight_uniform": [-1.0, 1.0],
+                        }
+                    }
+                    if structural
+                    else {}
+                ),
                 "inputs": _INPUTS,
                 "targets": _TARGETS,
                 "rng": {
@@ -241,6 +296,7 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
                         "initialization": 0,
                         "parent_selection": 1,
                         "mutation": 2,
+                        **({"structure": 3} if structural else {}),
                     },
                 },
                 "planned_evaluations": planned,
@@ -251,12 +307,22 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
         previous: list[_Candidate] = []
         with (out / "candidates.jsonl").open("x", encoding="utf-8") as stream:
             for generation in range(config.generations + 1):
-                if config.condition == "random_selection":
+                if generation == 0 or config.condition == "random_selection":
                     pool = previous
                 else:
-                    pool = sorted(previous, key=lambda item: (item.error, item.slot))[
-                        : config.selected_parents
-                    ]
+                    pool = _select_parent_pool(
+                        previous,
+                        config.selected_parents,
+                        grouped=config.condition == "structure_grouped",
+                    )
+                if structural and generation:
+                    parent_pools.append(
+                        {
+                            "parent_generation": generation - 1,
+                            "candidate_ids": [parent.candidate_id for parent in pool],
+                        }
+                    )
+                    _write_json(out / "parent_pools.json", parent_pools)
                 current: list[_Candidate] = []
                 for slot in range(config.population_size):
                     context: dict[str, object] = {
@@ -273,6 +339,9 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
                         "parent_selection": None,
                         "mutation": None,
                     }
+                    structural_change = None
+                    if structural:
+                        seeds["structure"] = None
                     if generation == 0:
                         seeds["initialization"] = [*words, 0]
                         genome = _initial_genome(_rng([*words, 0]))
@@ -285,6 +354,11 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
                         genome, changes = parent.genome.mutate(
                             effective_mutation, _rng([*words, 2])
                         )
+                        if structural:
+                            seeds["structure"] = [*words, 3]
+                            genome, structural_change = mutate_structure(
+                                genome, _rng([*words, 3])
+                            )
                     error = evaluate_genome(genome)
                     record = {
                         **context,
@@ -293,6 +367,11 @@ def run_diagnostic(config: DiagnosticConfig, out_dir: str | Path) -> Path:
                         "mutations": [asdict(change) for change in changes],
                         "error": error,
                     }
+                    if structural:
+                        record.update(
+                            structure_key=structure_key(genome),
+                            structural_mutation=structural_change,
+                        )
                     stream.write(json.dumps(record, allow_nan=False) + "\n")
                     stream.flush()
                     current.append(
@@ -351,21 +430,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--condition", choices=_CONDITIONS, required=True)
     parser.add_argument("--population-size", type=int, default=defaults.population_size)
-    parser.add_argument("--generations", type=int, default=defaults.generations)
+    parser.add_argument("--generations", type=int)
     parser.add_argument(
         "--selected-parents", type=int, default=defaults.selected_parents
     )
-    parser.add_argument(
-        "--timeout-seconds", type=float, default=defaults.timeout_seconds
-    )
+    parser.add_argument("--timeout-seconds", type=float)
     args = parser.parse_args(argv)
+    if args.condition in _STRUCTURAL:
+        defaults = replace(defaults, generations=8, timeout_seconds=120.0)
     config = DiagnosticConfig(
         seed=args.seed,
         condition=args.condition,
         population_size=args.population_size,
-        generations=args.generations,
+        generations=(
+            defaults.generations if args.generations is None else args.generations
+        ),
         selected_parents=args.selected_parents,
-        timeout_seconds=args.timeout_seconds,
+        timeout_seconds=(
+            defaults.timeout_seconds
+            if args.timeout_seconds is None
+            else args.timeout_seconds
+        ),
     )
     print(run_diagnostic(config, args.out_dir))
 

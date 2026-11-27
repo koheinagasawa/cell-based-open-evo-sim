@@ -3,7 +3,7 @@ import hashlib
 import json
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import numpy as np
 import pytest
@@ -14,7 +14,8 @@ from experiments.cppn_diagnostic.runner import (
     evaluate_genome,
     run_diagnostic,
 )
-from simulation.cppn import CPPNGenome, MutationConfig, NodeGene
+from experiments.cppn_diagnostic.structure import structure_key
+from simulation.cppn import CPPNGenome, ConnectionGene, MutationConfig, NodeGene
 
 
 def read_json(path):
@@ -42,6 +43,49 @@ def rng_from_words(words):
     return np.random.Generator(np.random.PCG64(np.random.SeedSequence(words)))
 
 
+def test_structure_key_ignores_hidden_labels_and_parameters_but_fixes_io_slots():
+    def graph(a, b, output, spare, activation, value):
+        return CPPNGenome(
+            2,
+            2,
+            tuple(NodeGene(i, activation, value) for i in (a, b, output, spare)),
+            tuple(
+                ConnectionGene(s, t, value)
+                for s, t in ((0, a), (a, b), (b, output), (1, spare))
+            ),
+            (output, spare),
+        )
+
+    g = graph(4, 7, 6, 2, "identity", 1)
+    key = structure_key(g)
+    assert key == structure_key(graph(50, 3, 9, 12, "sin", 0))
+    assert key != structure_key(replace(g, output_ids=tuple(reversed(g.output_ids))))
+    swapped = tuple(
+        replace(e, source=1 - e.source) if e.source < 2 else e for e in g.connections
+    )
+    assert key != structure_key(replace(g, connections=swapped))
+    reversed_hidden = tuple(
+        ConnectionGene(7, 4, 1) if e.source == 4 else e for e in g.connections
+    )
+    assert key != structure_key(replace(g, connections=reversed_hidden))
+    assert key != structure_key(replace(g, nodes=(*g.nodes, NodeGene(10, "identity"))))
+
+
+def test_structure_key_respects_hidden_permutation_budget():
+    def isolated(hidden_count):
+        return CPPNGenome(
+            2,
+            1,
+            tuple(NodeGene(i, "identity") for i in range(2, 3 + hidden_count)),
+            (),
+            (2,),
+        )
+
+    assert structure_key(isolated(0)) != structure_key(isolated(6))
+    with pytest.raises(ValueError, match="hidden"):
+        structure_key(isolated(7))
+
+
 def test_approved_defaults_are_explicit_and_bounded():
     config = DiagnosticConfig()
     assert config.population_size == 16
@@ -49,6 +93,40 @@ def test_approved_defaults_are_explicit_and_bounded():
     assert config.selected_parents == 4
     assert config.timeout_seconds == 60.0
     assert config.mutation == MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)
+
+
+@pytest.mark.parametrize(
+    ("slots", "limit", "grouped", "expected"),
+    [
+        ((0, 1, 2, 3, 4, 5), 5, True, [0, 1, 3, 5, 4]),
+        ((0, 1, 2, 3, 4, 5), 2, True, [0, 3]),
+        ((0, 1, 2, 3, 4, 5), 5, False, [0, 1, 2, 3, 5]),
+        ((0, 1, 2), 2, True, [0, 1]),
+    ],
+)
+def test_parent_pool_allocates_by_group_rank_then_orders_for_sampling(
+    slots, limit, grouped, expected
+):
+    # A has slots 0/1/2, B has 3/4, C has 5. B and C tie for best in group.
+    inputs = ((), (), (), (0,), (0,), (1,))
+    errors = (0.1, 0.2, 0.3, 0.4, 0.5, 0.4)
+    population = [
+        runner._Candidate(
+            f"g0:i{i}",
+            i,
+            CPPNGenome(
+                2,
+                1,
+                (NodeGene(2, "identity"),),
+                tuple(ConnectionGene(s, 2, 1) for s in inputs[i]),
+                (2,),
+            ),
+            errors[i],
+        )
+        for i in reversed(slots)
+    ]
+    pool = runner._select_parent_pool(population, limit, grouped=grouped)
+    assert [parent.slot for parent in pool] == expected
 
 
 @pytest.mark.parametrize(
@@ -211,6 +289,87 @@ def test_conditions_start_from_identical_independent_initial_genotypes(test_outp
         run_diagnostic(replace(small_config(condition=condition), generations=0), out)
         initial.append([row["genotype"] for row in read_candidates(out)])
     assert initial[0] == initial[1] == initial[2]
+
+
+@pytest.mark.parametrize("condition", ["structure_grouped", "structure_global"])
+def test_structural_generation_loop_records_pool_draws_and_topology(
+    test_output_dir, condition
+):
+    config = DiagnosticConfig(
+        condition=condition, population_size=8, generations=3, selected_parents=3
+    )
+    out = run_diagnostic(config, test_output_dir / condition)
+    rows = read_candidates(out)
+    by_id = {row["candidate_id"]: row for row in rows}
+    pools = read_json(out / "parent_pools.json")
+    assert len(pools) == 3
+    operations = set()
+    for row in rows:
+        genome = CPPNGenome.from_dict(row["genotype"])
+        assert row["structure_key"] == json.loads(json.dumps(structure_key(genome)))
+        g = row["generation"]
+        if not g:
+            assert row["structural_mutation"] is None
+            continue
+        prev = [r for r in rows if r["generation"] == g - 1]
+        ordered = sorted(prev, key=lambda r: (r["error"], r["slot"]))
+        if condition == "structure_grouped":
+            ranked = sorted(
+                ordered,
+                key=lambda r: sum(
+                    s["structure_key"] == r["structure_key"]
+                    for s in ordered[: ordered.index(r)]
+                ),
+            )
+        else:
+            ranked = ordered
+        ids = [r["candidate_id"] for r in ordered if r in ranked[:3]]
+        assert pools[g - 1] == {"parent_generation": g - 1, "candidate_ids": ids}
+        assert (
+            row["parent_id"]
+            == ids[rng_from_words(row["rng_seeds"]["parent_selection"]).integers(3)]
+        )
+        parent = CPPNGenome.from_dict(by_id[row["parent_id"]]["genotype"])
+        child, _ = parent.mutate(
+            config.mutation, rng_from_words(row["rng_seeds"]["mutation"])
+        )
+        rng = rng_from_words([0, g, row["slot"], 3])
+        draw = rng.random()
+        op = "none" if draw < 0.8 else "split" if draw < 0.9 else "add"
+        operations.add(op)
+        assert row["structural_mutation"]["operation"] == op
+        change = None
+        if op == "split":
+            child, event = child.split_connection(rng)
+            change = asdict(event)
+        elif op == "add":
+            child, edge = child.add_connection(rng, weight=rng.uniform(-1, 1))
+            change = asdict(edge)
+        assert row["structural_mutation"]["change"] == change
+        assert child == genome
+    assert operations == {"none", "split", "add"}
+
+
+@pytest.mark.parametrize(
+    ("seed", "hidden", "edges", "reason"),
+    [
+        (5, 6, 0, "hidden_limit"),
+        (4, 4, 16, "connection_limit"),
+        (4, 0, 2, "no_legal_connection"),
+    ],
+)
+def test_blocked_structural_draw_keeps_parameter_mutated_child(
+    seed, hidden, edges, reason
+):
+    from experiments.cppn_diagnostic.structure import mutate_structure
+
+    nodes = tuple(NodeGene(i, "identity") for i in range(2, 3 + hidden))
+    possible = [ConnectionGene(i, n.id, 1.0) for n in nodes for i in range(n.id)]
+    genome = CPPNGenome(2, 1, nodes, tuple(possible[:edges]), (2,))
+    child, record = mutate_structure(genome, np.random.default_rng(seed))
+    assert child == genome
+    assert record["reason"] == reason
+    assert record["before"] == {"hidden": hidden, "connections": edges}
 
 
 def test_equal_errors_use_numeric_slot_order_for_parent_pool(

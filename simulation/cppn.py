@@ -63,6 +63,10 @@ class ConnectionGene:
     weight: float
 
 
+class NoLegalConnectionError(ValueError):
+    """All allowed directed edges are already present."""
+
+
 @dataclass(frozen=True)
 class ConnectionSplitRecord:
     removed: ConnectionGene
@@ -372,7 +376,7 @@ class CPPNGenome:
             and not (source >= self.input_size and target in ancestors[source])
         ]
         if not candidates:
-            raise ValueError("no legal connection to add")
+            raise NoLegalConnectionError("no legal connection to add")
         source, target = candidates[int(rng.integers(len(candidates)))]
         added = ConnectionGene(source, target, weight)
         return replace(self, connections=(*self.connections, added)), added
