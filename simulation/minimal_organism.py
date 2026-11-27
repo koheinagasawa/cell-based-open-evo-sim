@@ -25,12 +25,13 @@ from simulation.world import World
 
 
 class MinimalOrganismInterpreter(SlotBasedInterpreter):
-    def __init__(self) -> None:
+    def __init__(self, *, allow_profile_one: bool = False) -> None:
         super().__init__({"state": slice(0, 4), "bud": slice(4, 7), "contraction": 7})
+        self._allowed_profiles = (0, 1) if allow_profile_one else (0,)
 
     def interpret(self, output, profile=0) -> dict:
-        if profile != 0:
-            raise ValueError("the minimal organism requires profile 0")
+        if profile not in self._allowed_profiles:
+            raise ValueError(f"unsupported minimal-organism profile: {profile}")
         if isinstance(output, dict):
             raise ValueError("expected an 8-element Raw Vector, not keyed outputs")
         vector = np.asarray(output, dtype=float)
@@ -39,6 +40,28 @@ class MinimalOrganismInterpreter(SlotBasedInterpreter):
         slots = super().interpret(vector, profile)
         slots["contraction"] = float(np.clip(slots["contraction"], -1, 1))
         return slots
+
+
+class _BodyAgent(Agent):
+    def __init__(self, genome: CPPNGenome, birth_profile: int | None) -> None:
+        if birth_profile is not None and (
+            not isinstance(birth_profile, Integral)
+            or isinstance(birth_profile, bool)
+            or birth_profile not in (0, 1)
+        ):
+            raise ValueError("birth_profile must be 0 or 1")
+        self._birth_profile = 0 if birth_profile is None else int(birth_profile)
+        mapping = MinimalOrganismInterpreter(
+            allow_profile_one=birth_profile is not None
+        )
+        profiles = {0: mapping} if birth_profile is None else {0: mapping, 1: mapping}
+        super().__init__(
+            genome, ProfiledInterpreter(profiles, default_profile=0), id="agent-000000"
+        )
+
+    @property
+    def birth_profile(self) -> int:
+        return self._birth_profile
 
 
 class _BodyCell(Cell):
@@ -60,7 +83,7 @@ class _BodyCell(Cell):
             id=f"cell-{birth_order:06d}",
             agent_id=world.agent.id,
             interpreter=world.agent.interpreter,
-            profile=0,
+            profile=0 if birth_order == 0 else world.agent.birth_profile,
             state_size=4,
             max_neighbors=0,
             include_num_neighbors=False,
@@ -87,9 +110,9 @@ class _BodyCell(Cell):
     def profile(self, value) -> None:
         if hasattr(self, "_fixed_profile"):
             raise AttributeError("Profile is fixed at Cell birth")
-        if value != 0:
-            raise ValueError("the minimal organism requires profile 0")
-        self._fixed_profile = 0
+        if value not in self._world.agent.interpreter.profiles:
+            raise ValueError(f"unsupported minimal-organism profile: {value}")
+        self._fixed_profile = value
 
     def sense(self, neighbors):
         return self._world.inputs_for(self.id)
@@ -130,6 +153,7 @@ class MinimalOrganismWorld(World):
         seed: int = 0,
         physics_dt: float = 0.01,
         drive_off: bool = False,
+        birth_profile: int | None = None,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -148,10 +172,8 @@ class MinimalOrganismWorld(World):
             or physics_dt not in (0.01, 0.005)
         ):
             raise ValueError("physics_dt must be 0.01 or 0.005")
-        interpreter = ProfiledInterpreter(
-            {0: MinimalOrganismInterpreter()}, default_profile=0
-        )
-        self.agent = Agent(genome, interpreter, id="agent-000000")
+        self.agent = _BodyAgent(genome, birth_profile)
+        self._record_birth_profile = birth_profile is not None
         self.events: list[dict] = []
         self.pending_births: list[_BirthReservation] = []
         self.physics_steps = 0
@@ -326,6 +348,7 @@ class MinimalOrganismWorld(World):
             spent_cost=1,
             parent_energy=energy,
             child_energy=energy,
+            **({"child_profile": child.profile} if self._record_birth_profile else {}),
         )
 
     def _validate_body(self) -> None:
@@ -343,7 +366,8 @@ class MinimalOrganismWorld(World):
                 cell.genome is not self.agent.genome
                 or cell.interpreter is not self.agent.interpreter
                 or cell.agent_id != self.agent.id
-                or cell.profile != 0
+                or cell.profile
+                != (0 if cell.birth_order == 0 else self.agent.birth_profile)
                 or cell.state.shape != (4,)
                 or not np.isfinite(cell.state).all()
                 or not np.isfinite(cell.energy)

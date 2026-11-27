@@ -100,6 +100,37 @@ def test_seed_initialization_and_shared_rules():
         seed.profile = 1
 
 
+def test_birth_profile_rule_is_inherited_but_cells_redevelop_from_profile_zero():
+    parent = MinimalOrganismWorld(genome(), birth_profile=1)
+    parent.step()
+    copied = MinimalOrganismWorld(
+        parent.agent.genome.copy(), birth_profile=parent.agent.birth_profile
+    )
+    changed = MinimalOrganismWorld(parent.agent.genome.copy(), birth_profile=0)
+    for world, expected in ((copied, 1), (changed, 0)):
+        assert len(world.cells) == 1
+        seed = world.cells[0]
+        assert seed.profile == 0 and seed.age == 0
+        world.step()
+        newborn = world.cells[1]
+        assert newborn.profile == expected and newborn.age == 0
+        (event,) = births(world, "born")
+        assert (event["child_id"], event["child_profile"]) == (newborn.id, expected)
+        world.step()
+        assert seed.profile == 0 and newborn.profile == expected and newborn.age == 1
+        with pytest.raises(AttributeError):
+            newborn.profile = 1 - expected
+    np.testing.assert_array_equal(copied.cells[1].state, changed.cells[1].state)
+    assert parent.cells[1].profile == parent.agent.birth_profile == 1
+    assert parent.cells[1].age == 0
+
+
+@pytest.mark.parametrize("value", [-1, 2, True, 1.0, "1"])
+def test_invalid_birth_profile_rule_is_rejected(value):
+    with pytest.raises(ValueError, match="birth_profile"):
+        MinimalOrganismWorld(genome(), birth_profile=value)
+
+
 def test_external_force_is_held_for_substeps_and_removed_next_interval():
     world = MinimalOrganismWorld(genome(gate=0))
     cell = world.cells[0]
