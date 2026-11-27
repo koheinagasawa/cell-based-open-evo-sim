@@ -1,8 +1,8 @@
-"""Immutable feedforward CPPNs with direct evaluation and fixed-graph mutation."""
+"""Immutable feedforward CPPNs with direct evaluation and explicit mutations."""
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from numbers import Integral, Real
 from typing import Literal
@@ -61,6 +61,14 @@ class ConnectionGene:
     source: int
     target: int
     weight: float
+
+
+@dataclass(frozen=True)
+class ConnectionSplitRecord:
+    removed: ConnectionGene
+    node: NodeGene
+    incoming: ConnectionGene
+    outgoing: ConnectionGene
 
 
 @dataclass(frozen=True)
@@ -309,6 +317,65 @@ class CPPNGenome:
             connections=self.connections,
             output_ids=self.output_ids,
         )
+
+    def split_connection(
+        self, rng: np.random.Generator
+    ) -> tuple["CPPNGenome", ConnectionSplitRecord]:
+        """Split one uniformly sampled edge in canonical order, leaving the parent intact."""
+        if not isinstance(rng, np.random.Generator):
+            raise ValueError("rng must be an explicit numpy.random.Generator")
+        if not self.connections:
+            raise ValueError("cannot split a graph with no connections")
+        index = int(rng.integers(len(self.connections)))
+        removed = self.connections[index]
+        node = NodeGene(self.nodes[-1].id + 1, "identity")
+        incoming = ConnectionGene(removed.source, node.id, 1.0)
+        outgoing = ConnectionGene(node.id, removed.target, removed.weight)
+        child = type(self)(
+            input_size=self.input_size,
+            output_size=self.output_size,
+            nodes=(*self.nodes, node),
+            connections=(
+                *self.connections[:index],
+                *self.connections[index + 1 :],
+                incoming,
+                outgoing,
+            ),
+            output_ids=self.output_ids,
+        )
+        return child, ConnectionSplitRecord(removed, node, incoming, outgoing)
+
+    def add_connection(
+        self, rng: np.random.Generator, *, weight: float
+    ) -> tuple["CPPNGenome", ConnectionGene]:
+        """Uniformly add one absent acyclic edge; return the child and added gene."""
+        if not isinstance(rng, np.random.Generator):
+            raise ValueError("rng must be an explicit numpy.random.Generator")
+        weight = _finite_real(weight, "weight")
+        ancestors: dict[int, set[int]] = {}
+        for node, incoming in zip(self._order, self._incoming):
+            upstream = set()
+            for edge in incoming:
+                if edge.source >= self.input_size:
+                    upstream.add(edge.source)
+                    upstream.update(ancestors[edge.source])
+            ancestors[node.id] = upstream
+
+        existing = {(edge.source, edge.target) for edge in self.connections}
+        node_ids = [node.id for node in self.nodes]
+        candidates = [
+            (source, target)
+            for source in (*range(self.input_size), *node_ids)
+            for target in node_ids
+            if source != target
+            and (source, target) not in existing
+            and not (source >= self.input_size and target in ancestors[source])
+        ]
+        if not candidates:
+            raise ValueError("no legal connection to add")
+        source, target = candidates[int(rng.integers(len(candidates)))]
+        added = ConnectionGene(source, target, weight)
+        return replace(self, connections=(*self.connections, added)), added
 
     def mutate(
         self, config: MutationConfig, rng: np.random.Generator

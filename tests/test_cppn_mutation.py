@@ -1,5 +1,5 @@
 import json
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 
 import numpy as np
 import pytest
@@ -43,6 +43,113 @@ def make_config(**overrides):
     }
     values.update(overrides)
     return MutationConfig(**values)
+
+
+@pytest.mark.parametrize("seed", [1, 5])
+def test_split_connection_replays_graph_and_history_after_json_round_trip(seed):
+    parent = make_parent()
+    original = parent.to_dict()
+    rng = np.random.default_rng(seed)
+    rng.random()  # Replay from an in-progress stream, not its seed.
+    replay = np.random.default_rng(0)
+    replay.bit_generator.state = json.loads(json.dumps(rng.bit_generator.state))
+    reference = np.random.default_rng(seed)
+    reference.random()
+    edge = parent.connections[reference.integers(len(parent.connections))]
+
+    child, change = parent.split_connection(rng)
+    inserted = NodeGene(6, "identity", 0.0)
+    incoming = ConnectionGene(edge.source, inserted.id, 1.0)
+    outgoing = ConnectionGene(inserted.id, edge.target, edge.weight)
+    expected = replace(
+        parent,
+        nodes=(*parent.nodes, inserted),
+        connections=(*(e for e in parent.connections if e != edge), incoming, outgoing),
+    )
+    assert parent.to_dict() == original
+    assert child == expected
+    history = json.loads(json.dumps(asdict(change)))
+    assert history == {
+        "removed": asdict(edge),
+        "node": asdict(inserted),
+        "incoming": asdict(incoming),
+        "outgoing": asdict(outgoing),
+    }
+    restored = CPPNGenome.from_dict(json.loads(json.dumps(child.to_dict())))
+    assert restored == child
+    for inputs in [(1.5, -0.5), (-0.25, 0.75)]:
+        np.testing.assert_allclose(
+            child.activate(inputs), parent.activate(inputs), rtol=1e-14, atol=1e-15
+        )
+        np.testing.assert_array_equal(restored.activate(inputs), child.activate(inputs))
+
+    reordered = replace(parent, connections=tuple(reversed(parent.connections)))
+    assert reordered.split_connection(replay) == (child, change)
+    assert (
+        replay.bit_generator.state
+        == rng.bit_generator.state
+        == reference.bit_generator.state
+    )
+
+
+def test_split_connection_rejects_missing_rng_or_edge():
+    with pytest.raises(ValueError, match="rng"):
+        make_parent().split_connection(None)
+    with pytest.raises(ValueError, match="no connections"):
+        replace(make_parent(), connections=()).split_connection(
+            np.random.default_rng(0)
+        )
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_add_connection_samples_legal_pairs_and_replays_saved_change(seed):
+    parent = CPPNGenome(
+        1,
+        2,
+        tuple(NodeGene(i, "identity") for i in (7, 2, 5)),
+        (
+            ConnectionGene(0, 7, 2),
+            ConnectionGene(7, 2, 1),
+            ConnectionGene(0, 2, 1),
+            ConnectionGene(2, 5, 1),
+        ),
+        (7, 5),
+    )
+    original = parent.to_dict()
+    # The only missing forward edges are 0->5 and 7->5; 5->7 closes a long cycle.
+    source = (0, 7)[np.random.default_rng(seed).integers(2)]
+    rng = np.random.default_rng(seed)
+    child, edge = parent.add_connection(rng, weight=-0.5)
+    assert json.loads(json.dumps(asdict(edge))) == {
+        "source": source,
+        "target": 5,
+        "weight": -0.5,
+    }
+    assert parent.to_dict() == original
+    assert child == replace(parent, connections=(*parent.connections, edge))
+    np.testing.assert_array_equal(child.activate([2]), [4, 5 if source == 0 else 4])
+    restored = CPPNGenome.from_dict(json.loads(json.dumps(child.to_dict())))
+    assert restored == child
+    np.testing.assert_array_equal(restored.activate([2]), child.activate([2]))
+    replay = np.random.default_rng(seed)
+    assert CPPNGenome.from_dict(original).add_connection(replay, weight=-0.5) == (
+        child,
+        edge,
+    )
+    assert rng.bit_generator.state == replay.bit_generator.state
+
+
+def test_add_connection_rejects_exhausted_graph_and_invalid_arguments():
+    parent = CPPNGenome(
+        1, 1, (NodeGene(1, "identity"),), (ConnectionGene(0, 1, 1),), (1,)
+    )
+    rng = np.random.default_rng(7)
+    with pytest.raises(ValueError, match="no legal connection"):
+        parent.add_connection(rng, weight=0)
+    with pytest.raises(ValueError, match="weight"):
+        parent.add_connection(rng, weight=np.inf)
+    with pytest.raises(ValueError, match="rng"):
+        parent.add_connection(None, weight=1)
 
 
 @pytest.mark.parametrize(
