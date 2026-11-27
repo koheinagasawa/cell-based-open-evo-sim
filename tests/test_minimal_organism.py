@@ -184,6 +184,54 @@ def test_remapping_cannot_silently_enable_profile_one_in_a_legacy_world():
         MinimalOrganismWorld(genome(), profile_one_contraction_slot=0)
 
 
+def test_state_write_intervention_preserves_raw_and_actions_then_changes_feedback():
+    g = genome(contraction=-0.5)
+    # Nonzero values in the other State slots expose accidental whole-State resets.
+    g = CPPNGenome(
+        18,
+        8,
+        tuple(
+            NodeGene(n.id, n.activation, n.bias + (0.25 if 19 <= n.id <= 21 else 0))
+            for n in g.nodes
+        ),
+        g.connections,
+        g.output_ids,
+    )
+    settings = dict(birth_profile=1, profile_one_contraction_slot=0)
+    baseline = MinimalOrganismWorld(g, **settings)
+    blocked = MinimalOrganismWorld(g.copy(), **settings, block_profile_one_state0=True)
+    for world in (baseline, blocked):
+        world.step()
+        world.step()
+    seed, child = blocked.cells[:2]
+    reference = baseline.cells[1]
+    assert (seed.profile, child.profile) == (0, 1)
+    np.testing.assert_array_equal(seed.state, baseline.cells[0].state)
+    np.testing.assert_array_equal(child.raw_output, reference.raw_output)
+    assert reference.state[0] == child.raw_output[0] == 1
+    assert child.state[0] == child.output_slots["state"][0] == 0
+    np.testing.assert_array_equal(child.state[1:], reference.state[1:])
+    assert (
+        child.output_slots["contraction"] == reference.output_slots["contraction"] == 1
+    )
+    np.testing.assert_array_equal(
+        child.output_slots["bud"], reference.output_slots["bud"]
+    )
+    for world in (baseline, blocked):
+        world.step()
+    assert child.raw_output[0] == 1 and reference.raw_output[0] == 2
+    assert child.state[0] == 0
+    assert (
+        blocked.agent.interpreter.to_metadata()
+        == baseline.agent.interpreter.to_metadata()
+    )
+
+
+def test_state_write_intervention_rejects_non_boolean_flag():
+    with pytest.raises(ValueError, match="block_profile_one_state0"):
+        MinimalOrganismWorld(genome(), block_profile_one_state0="false")
+
+
 def test_external_force_is_held_for_substeps_and_removed_next_interval():
     world = MinimalOrganismWorld(genome(gate=0))
     cell = world.cells[0]

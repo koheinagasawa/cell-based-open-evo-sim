@@ -139,6 +139,10 @@ class _BodyCell(Cell):
     def act(self, inputs):
         raw = self.genome.activate(inputs, rng=self.rng)
         slots = self.interpreter.interpret(raw, profile=self.profile)
+        if self._world.block_profile_one_state0 and self.profile == 1:
+            # The State slice aliases raw; do not change the generated vector.
+            slots["state"] = slots["state"].copy()
+            slots["state"][0] = 0.0
         self.raw_output = raw.copy()
         self.output_slots = slots
         self.next_state = slots["state"].copy()
@@ -174,6 +178,7 @@ class MinimalOrganismWorld(World):
         drive_off: bool = False,
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
+        block_profile_one_state0: bool = False,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -186,6 +191,9 @@ class MinimalOrganismWorld(World):
             raise ValueError("seed must be a nonnegative integer")
         if not isinstance(drive_off, bool):
             raise ValueError("drive_off must be a boolean")
+        if not isinstance(block_profile_one_state0, bool):
+            raise ValueError("block_profile_one_state0 must be a boolean")
+        self.block_profile_one_state0 = block_profile_one_state0
         if (
             not isinstance(physics_dt, Real)
             or isinstance(physics_dt, bool)

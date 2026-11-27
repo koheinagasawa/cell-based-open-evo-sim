@@ -1,5 +1,37 @@
 import pytest
 
+
+def test_dual_use_contrast_separates_direct_and_later_differences():
+    from experiments.body_observation.dual_use import contrast
+
+    def frame(t, raw, state, length):
+        seed = {"id": "a", "profile": 0, "position": [0, 0], "raw_output": None}
+        child = {
+            "id": "b",
+            "profile": 1,
+            "position": [length, 0],
+            "raw_output": [raw] * 8,
+            "state": [state] * 4,
+            "requested_contraction": raw,
+            "applied_contraction": raw,
+        }
+        return {"time": t, "cells": [seed, child], "bonds": [["a", "b"]]}
+
+    a = [frame(2, 0.5, 0.5, 1), frame(3, 0.75, 0.75, 1.5)]
+    b = [frame(2, 0.5, 0, 1), frame(3, 0.25, 0, 1)]
+    result = contrast(a, b)
+    assert result["direct"][0]["state0_difference"] == -0.5
+    assert result["later_raw"]["first_difference"] == 3
+    assert result["bond_length"]["max_absolute_difference"] == 0.5
+    b[1]["bonds"] = []
+    result = contrast(a, b)
+    assert result["bond_length"]["max_absolute_difference"] == 0
+    assert result["structure_differences"][0]["frame"] == 3
+    b[0]["cells"][1]["raw_output"][0] = -1
+    with pytest.raises(ValueError, match="first.*Raw Vector"):
+        contrast(a, b)
+
+
 from experiments.body_observation.birth_profile import verify_profiles
 
 
