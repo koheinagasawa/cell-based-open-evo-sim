@@ -34,14 +34,14 @@ class SelectionConfig:
     )
 
     def __post_init__(self):
-        for name in ("children", "rounds", "repeats"):
+        for name, maximum in (("children", 2), ("rounds", 4), ("repeats", 2)):
             value = getattr(self, name)
             if (
                 not isinstance(value, Integral)
                 or isinstance(value, bool)
-                or not 1 <= value <= 2
+                or not 1 <= value <= maximum
             ):
-                raise ValueError(f"{name} must be an integer in [1, 2]")
+                raise ValueError(f"{name} must be an integer in [1, {maximum}]")
         if (
             not isinstance(self.seeds, tuple)
             or not 1 <= len(self.seeds) <= 3
@@ -602,7 +602,9 @@ def run_selection(out_dir, *, config=None, stop_after_round=None, resume_from=No
                 "rollout_seed": 0,
                 "conditions": list(CONDITIONS),
                 "planned_rollouts": len(entries) * 2,
-                "contract_conditions": config == SelectionConfig(),
+                "contract_conditions": config in (
+                    SelectionConfig(), SelectionConfig(rounds=4)
+                ),
             },
         )
         _metadata(out, config.protocol)
@@ -766,12 +768,23 @@ def run_selection(out_dir, *, config=None, stop_after_round=None, resume_from=No
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        choices=range(1, 5),
+        help="selection rounds for a new run (default: 2; main experiment: 4)",
+    )
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--stop-after-round", type=int)
     operation.add_argument("--resume-from", type=Path)
     args = parser.parse_args(argv)
+    if args.resume_from is not None and args.rounds is not None:
+        parser.error("--resume-from uses the saved round count; omit --rounds")
     run_selection(
-        args.out, stop_after_round=args.stop_after_round, resume_from=args.resume_from
+        args.out,
+        config=None if args.rounds is None else SelectionConfig(rounds=args.rounds),
+        stop_after_round=args.stop_after_round,
+        resume_from=args.resume_from,
     )
 
 

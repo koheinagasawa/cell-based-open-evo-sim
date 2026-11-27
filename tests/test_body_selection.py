@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -83,14 +84,14 @@ def test_all_ineligible_is_explicit_interruption_not_zero_score():
 
 def test_bounded_series_records_lineage_replays_and_plot_data(test_output_dir):
     out = test_output_dir / "selection"
-    config = short_config()
+    config = replace(short_config(), rounds=4)
     selection.run_selection(out, config=config)
     saved = read_json(out / "config.json")
-    assert saved["planned_rollouts"] == 48
+    assert saved["planned_rollouts"] == 96
     assert saved["contract_conditions"] is False
     status = read_json(out / "status.json")
     assert status["status"] == "completed"
-    assert len(status["candidates"]) == 24
+    assert len(status["candidates"]) == 48
     assert all(
         row["status"] in ("eligible", "ineligible") for row in status["candidates"]
     )
@@ -103,7 +104,7 @@ def test_bounded_series_records_lineage_replays_and_plot_data(test_output_dir):
         second = read_json(out / condition / "seed_0" / "replay" / "series.json")
         assert first == second
         assert first["founder"] == founder
-        assert len(first["rounds"]) == 2
+        assert [record["round"] for record in first["rounds"]] == [1, 2, 3, 4]
         previous = first["founder_id"]
         for round_record in first["rounds"]:
             rows = round_record["candidates"]
@@ -129,7 +130,7 @@ def test_bounded_series_records_lineage_replays_and_plot_data(test_output_dir):
             if row["candidate_id"] == first["rounds"][0]["selected_id"]
         )
     with np.load(out / "selection.npz", allow_pickle=False) as archive:
-        assert len(archive["round"]) == 6
+        assert len(archive["round"]) == 12
         assert np.isfinite(archive["selected_score"]).all()
     csv = np.genfromtxt(out / "selection.csv", delimiter=",", names=True)
     with np.load(out / "selection.npz", allow_pickle=False) as archive:
@@ -237,7 +238,7 @@ def test_replay_checks_cell_state_not_just_scores(test_output_dir, monkeypatch):
     [
         {"children": 0},
         {"children": True},
-        {"rounds": 3},
+        {"rounds": 5},
         {"seeds": (0, 0)},
         {"seeds": (True,)},
         {"seeds": ()},
@@ -265,6 +266,21 @@ def test_default_budget_is_exactly_216_rollouts():
         * (config.children + 1)
         * 2
     ) == 216
+
+
+def test_four_round_cli_uses_main_budget_without_running_rollouts(tmp_path, monkeypatch):
+    out = tmp_path / "selection"
+
+    def inspect_budget(*args, **kwargs):
+        raise ValueError("stop before first rollout")
+
+    monkeypatch.setattr(selection, "_metadata", inspect_budget)
+    with pytest.raises(ValueError, match="stop before first rollout"):
+        selection.main(["--out", str(out), "--rounds", "4"])
+    saved = read_json(out / "config.json")
+    assert saved["selection"]["rounds"] == 4
+    assert saved["planned_rollouts"] == 432
+    assert saved["contract_conditions"] is True
 
 
 def test_all_ineligible_stops_series_without_mutation_retries(
