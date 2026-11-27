@@ -26,6 +26,58 @@ def test_protocol_defaults_match_approved_contract():
     assert protocol.observation == runner.ObservationConfig()
 
 
+def test_profile_factorial_compares_matched_load_pairs_and_replays(test_output_dir):
+    from experiments.body_observation.profile_tensile import run
+
+    out = test_output_dir / "factorial"
+    run(out, protocol=config())
+    report = read_json(out / "comparison.json")
+    assert report["status"] == "completed"
+    assert len(report["pairs"]) == 8
+    for condition in ("baseline", "profile_only", "slot_only", "combined"):
+        directory = out / condition / "initial"
+        normal, force = [
+            runner._read_records(directory / name / "frames.jsonl")
+            for name in ("normal", "force")
+        ]
+
+        def distance(frame):
+            a, b = frame["cells"][:2]
+            return np.linalg.norm(np.subtract(a["position"], b["position"]))
+
+        expected = [distance(b) - distance(a) for a, b in zip(normal[2:], force[2:])]
+        with np.load(directory / "responses.npz") as data:
+            np.testing.assert_allclose(
+                data["length_response"], expected, rtol=0, atol=1e-15
+            )
+        assert report["pairs"][condition + "/initial"][
+            "peak_response"
+        ] == pytest.approx(max(map(abs, expected)))
+    for name in ("profile_only", "slot_only"):
+        contrast = report["contrasts"][name + "-baseline"]
+        assert contrast["max_response_series_difference"] == 0
+        assert contrast["commands"]["force"]["max_common_difference"] == 0
+    for reference in ("baseline", "profile_only", "slot_only"):
+        assert (
+            report["contrasts"]["combined-" + reference]["commands"]["normal"][
+                "max_common_difference"
+            ]
+            > 0
+        )
+
+
+def test_profile_factorial_stops_on_missing_target(test_output_dir, monkeypatch):
+    from experiments.body_observation.profile_tensile import run
+
+    silent = runner.initial_genome(1)
+    monkeypatch.setattr(runner, "initial_genome", lambda _: silent)
+    out = test_output_dir / "no_target"
+    with pytest.raises(ValueError, match="no_physical_bond"):
+        run(out, protocol=config())
+    assert read_json(out / "comparison.json")["status"] == "failed"
+    assert not (out / "baseline" / "initial" / "force").exists()
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
