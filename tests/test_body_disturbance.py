@@ -78,6 +78,182 @@ def test_profile_factorial_stops_on_missing_target(test_output_dir, monkeypatch)
     assert not (out / "baseline" / "initial" / "force").exists()
 
 
+def test_trait_selection_uses_selected_parent_and_records_ties(
+    test_output_dir, monkeypatch
+):
+    from experiments.body_observation import profile_tensile
+
+    evaluations = []
+
+    def pair(path, genotype, profile, slot, protocol):
+        evaluations.append(path)
+        path.mkdir(parents=True)
+        return {"peak_response": float((profile, slot) == (1, 0))}, None, None
+
+    monkeypatch.setattr(profile_tensile, "_pair", pair)
+    profile_tensile.run(
+        test_output_dir / "selection", protocol=config(), select_traits=True
+    )
+    report = read_json(test_output_dir / "selection" / "comparison.json")
+    assert len(set(evaluations)) == len(evaluations) == 48
+    for condition, winner, traits in (
+        ("baseline", "parent", (1, 0)),
+        ("profile_only", "child_1", (0, 0)),
+        ("slot_only", "child_2", (1, 7)),
+        ("combined", "child_1", (0, 0)),
+    ):
+        first, second = report["rounds"][condition]["initial"]
+        assert report["rounds"][condition]["replay"] == [first, second]
+        chosen = next(
+            c for c in first["candidates"] if c["candidate_id"] == first["selected_id"]
+        )
+        assert chosen["role"] == winner
+        assert all(
+            c["source_id"] == chosen["candidate_id"] for c in second["candidates"]
+        )
+        assert (
+            tuple(
+                second["candidates"][0][k]
+                for k in ("birth_profile", "contraction_slot")
+            )
+            == traits
+        )
+        assert second["selection_reason"] == "parent_tie"
+        if condition == "combined":
+            assert first["selection_reason"] == "child_slot_tie"
+            assert first["minimum_ids"] == [
+                c["candidate_id"] for c in first["candidates"][1:]
+            ]
+            assert second["candidates"][1]["birth_profile"] == 1
+
+
+def test_trait_selection_stops_on_replay_difference(test_output_dir, monkeypatch):
+    from experiments.body_observation import profile_tensile
+
+    def pair(path, *args):
+        path.mkdir(parents=True)
+        return (
+            {"peak_response": 0, "evidence_sha256": str("replay" in path.parts)},
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(profile_tensile, "_pair", pair)
+    out = test_output_dir / "selection"
+    with pytest.raises(ValueError, match="replay"):
+        profile_tensile.run(out, protocol=config(), select_traits=True)
+    assert read_json(out / "comparison.json")["status"] == "failed"
+    assert not (out / "profile_only").exists()
+
+
+def test_short_trait_selection_scores_each_redeveloped_candidate(test_output_dir):
+    from experiments.body_observation import profile_tensile
+
+    out = test_output_dir / "selection"
+    profile_tensile.run(out, protocol=config(), select_traits=True)
+    report = read_json(out / "comparison.json")
+    assert report["status"] == "completed"
+    for condition, repeats in report["rounds"].items():
+        assert repeats["initial"] == repeats["replay"]
+        for repeat, rounds in repeats.items():
+            for record in rounds:
+                for row in record["candidates"]:
+                    folder = (
+                        out
+                        / condition
+                        / repeat
+                        / f"round_{record['round']}"
+                        / row["role"]
+                    )
+                    with np.load(folder / "responses.npz") as values:
+                        assert row["score"] == np.max(np.abs(values["length_response"]))
+                    for load in ("normal", "force"):
+                        assert (
+                            read_json(folder / load / "status.json")[
+                                "completed_control_intervals"
+                            ]
+                            == 6
+                        )
+
+
+def test_genome_trait_selection_replays_seeded_mutations_from_actual_winner(
+    test_output_dir,
+):
+    from dataclasses import asdict
+    from experiments.body_observation import profile_tensile, selection
+    from simulation.cppn import CPPNGenome
+
+    out = test_output_dir / "genome_traits"
+    profile_tensile.run(out, protocol=config(), select_genome_traits=True)
+    report = read_json(out / "comparison.json")
+    assert report["status"] == "completed"
+    assert len(report["rounds"]) == 12
+    varying = False
+    count = 0
+    for key, repeats in report["rounds"].items():
+        condition, seed = key.split("/")
+        assert repeats["initial"] == repeats["replay"]
+        parent = runner.initial_genome(0)
+        traits, source = (1, 0), f"{key}:founder"
+        for record in repeats["initial"]:
+            rows = record["candidates"]
+            assert (rows[0]["birth_profile"], rows[0]["contraction_slot"]) == traits
+            for i, row in enumerate(rows):
+                count += 1
+                assert row["source_id"] == source
+                expected, changes = parent, ()
+                if i and condition in ("genome_only", "combined"):
+                    words = [int(seed), record["round"], i]
+                    assert row["mutation_seed_words"] == words
+                    expected, changes = parent.mutate(
+                        selection.MUTATION, np.random.default_rng(words)
+                    )
+                assert row["genotype"] == expected.to_dict()
+                path = out / key / "initial" / f"round_{record['round']}" / row["role"]
+                for load in ("normal", "force"):
+                    assert read_json(path / load / "config.json")["genotype"] == row["genotype"]
+                if row["status"] == "eligible":
+                    with np.load(path / "responses.npz") as evidence:
+                        assert row["score"] == np.max(np.abs(evidence["length_response"]))
+                assert row["mutations"] == json.loads(
+                    json.dumps([asdict(c) for c in changes])
+                )
+            winner = next(
+                row for row in rows if row["candidate_id"] == record["selected_id"]
+            )
+            assert winner["status"] == "eligible"
+            varying |= record["round"] == 1 and winner["genotype"] != parent.to_dict()
+            parent = CPPNGenome.from_dict(winner["genotype"])
+            traits, source = (winner["birth_profile"], winner["contraction_slot"]), winner["candidate_id"]
+    assert count == 72 and varying
+
+
+def test_genome_trait_selection_records_paired_ineligibility_before_stopping(
+    test_output_dir, monkeypatch
+):
+    from experiments.body_observation import profile_tensile, selection
+
+    silent = runner.initial_genome(1)
+    monkeypatch.setattr(runner, "initial_genome", lambda _: silent)
+    out = test_output_dir / "no_target"
+    with pytest.raises(selection.SelectionFailure, match="all_ineligible"):
+        profile_tensile.run(out, protocol=config(), select_genome_traits=True)
+    report = read_json(out / "comparison.json")
+    assert report["status"] == "failed"
+    for row in report["rounds"]["baseline/0"]["initial"][0]["candidates"]:
+        assert row["score"] is None and row["reason"] == "no_physical_bond"
+        assert (
+            out
+            / "baseline"
+            / "0"
+            / "initial"
+            / "round_1"
+            / row["role"]
+            / "force"
+            / "failure.json"
+        ).exists()
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

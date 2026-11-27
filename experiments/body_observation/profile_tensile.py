@@ -10,8 +10,9 @@ from subprocess import SubprocessError
 
 import numpy as np
 
-from experiments.body_observation import birth_profile, disturbance, runner
+from experiments.body_observation import birth_profile, disturbance, runner, selection
 from experiments.common.metrics import write_metrics_csv_npz
+from simulation.cppn import CPPNGenome
 
 CONDITIONS = {
     "baseline": (0, 7),
@@ -20,8 +21,23 @@ CONDITIONS = {
     "combined": (1, 0),
 }
 
+TRAIT_CHANGES = {
+    "baseline": (),
+    "profile_only": ("birth_profile",),
+    "slot_only": ("contraction_slot",),
+    "combined": ("birth_profile", "contraction_slot"),
+}
 
-def _pair(path, genotype, profile, slot, protocol):
+
+GENOME_TRAIT_CHANGES = {
+    "baseline": (),
+    "genome_only": ("genome",),
+    "traits_only": ("birth_profile", "contraction_slot"),
+    "combined": ("genome", "birth_profile", "contraction_slot"),
+}
+
+
+def _pair(path, genotype, profile, slot, protocol, *, allow_ineligible=False):
     evidence, commands, direct = {}, {}, {}
     for name in ("normal", "force"):
         out = path / name
@@ -44,11 +60,17 @@ def _pair(path, genotype, profile, slot, protocol):
         result = runner._candidate_result(status, out)
         runner._write_json(out / "result.json", result.to_dict())
         disturbance._metadata(out, protocol, candidate=result, condition=name)
-        if result.status != "completed":
+        missing = result.reason == "not_applicable" and allow_ineligible
+        if result.status != "completed" and not missing:
             raise ValueError(
                 f"{out}: {('no_physical_bond' if result.reason == 'not_applicable' else result.reason)}"
             )
-        record = runner.read_candidate_evidence(result, genotype, protocol.observation)
+        record = runner.read_candidate_evidence(
+            result,
+            genotype,
+            protocol.observation,
+            allow_not_applicable=allow_ineligible,
+        )
         mappings = json.loads((out / "config.json").read_bytes())["interpreter"][
             "profiles"
         ]
@@ -57,6 +79,10 @@ def _pair(path, genotype, profile, slot, protocol):
             for key, expected in (("0", 7), ("1", slot))
         ):
             raise ValueError(f"{out}: contraction mapping mismatch")
+        if missing:
+            selection._check_no_bond(record, out, protocol)
+            evidence[name] = record
+            continue
         disturbance._check_intervention(record, name, protocol)
         frames = record["frames"]
         birth_profile.verify_profiles(frames, record["events"], profile)
@@ -76,6 +102,20 @@ def _pair(path, genotype, profile, slot, protocol):
         evidence[name] = record
     start = protocol.start_interval
     normal, force = evidence.values()
+    if any(
+        record["result"]["reason"] == "not_applicable" for record in evidence.values()
+    ):
+        if normal != force:
+            raise ValueError(f"{path}: paired applicability or evidence mismatch")
+        return (
+            {
+                "peak_response": None,
+                "reason": "no_physical_bond",
+                "evidence_sha256": selection._digest(evidence),
+            },
+            None,
+            None,
+        )
     if normal["frames"][: start + 1] != force["frames"][: start + 1] or [
         e
         for e in normal["events"]
@@ -123,10 +163,115 @@ def _pair(path, genotype, profile, slot, protocol):
     )
 
 
-def run(out: Path, *, protocol=None):
+def _run_selection(out, genotype, protocol, report, changes=TRAIT_CHANGES, seed=None):
+    for condition, allowed in changes.items():
+        if seed is not None:
+            condition = f"{condition}/{seed}"
+        repeats = report["rounds"][condition] = {}
+        for repeat in ("initial", "replay"):
+            parent_genotype = genotype
+            rounds = repeats[repeat] = []
+            source_id = f"{condition}:founder"
+            profile, slot = 1, 0
+            for number in (1, 2):
+                record = {"round": number, "candidates": []}
+                rounds.append(record)
+                for role, p, s in (
+                    ("parent", profile, slot),
+                    (
+                        "child_1",
+                        1 - profile if "birth_profile" in allowed else profile,
+                        slot,
+                    ),
+                    (
+                        "child_2",
+                        profile,
+                        7 - slot if "contraction_slot" in allowed else slot,
+                    ),
+                ):
+                    path = out / condition / repeat / f"round_{number}" / role
+                    row = {
+                        "candidate_id": f"{condition}:r{number}:{role}",
+                        "role": role,
+                        "source_id": source_id,
+                        "birth_profile": p,
+                        "contraction_slot": s,
+                        "status": "running",
+                    }
+                    record["candidates"].append(row)
+                    report["active_candidate"] = row
+                    runner._write_json(out / "comparison.json", report)
+                    if seed is None:
+                        summary, _, _ = _pair(path, genotype, p, s, protocol)
+                    else:
+                        candidate = parent_genotype
+                        words, mutations = None, ()
+                        if role != "parent" and "genome" in allowed:
+                            words = [seed, number, 1 if role == "child_1" else 2]
+                            rng = np.random.Generator(
+                                np.random.PCG64(np.random.SeedSequence(words))
+                            )
+                            child, mutations = CPPNGenome.from_dict(
+                                parent_genotype
+                            ).mutate(selection.MUTATION, rng)
+                            candidate = child.to_dict()
+                        row.update(
+                            genotype=candidate,
+                            mutation_seed_words=words,
+                            mutations=[asdict(m) for m in mutations],
+                        )
+                        summary, _, _ = _pair(
+                            path, candidate, p, s, protocol, allow_ineligible=True
+                        )
+                    row.update(
+                        status=(
+                            "ineligible"
+                            if summary.get("reason") == "no_physical_bond"
+                            else "eligible"
+                        ),
+                        score=summary["peak_response"],
+                        evaluation=summary,
+                    )
+                    if seed is not None:
+                        row["reason"] = summary.get("reason")
+                    del report["active_candidate"]
+                rows = record["candidates"]
+                winner = selection.choose_candidate(rows, "selected", None)
+                tied = [
+                    r["candidate_id"] for r in rows if r["score"] == winner["score"]
+                ]
+                reason = (
+                    "unique_minimum"
+                    if len(tied) == 1
+                    else (
+                        "parent_tie" if winner["role"] == "parent" else "child_slot_tie"
+                    )
+                )
+                source_id = winner["candidate_id"]
+                if seed is not None:
+                    parent_genotype = winner["genotype"]
+                profile, slot = winner["birth_profile"], winner["contraction_slot"]
+                record.update(
+                    selected_id=source_id, minimum_ids=tied, selection_reason=reason
+                )
+                runner._write_json(out / "comparison.json", report)
+                if repeat == "replay" and record != repeats["initial"][number - 1]:
+                    raise ValueError(
+                        f"{condition} round {number}: independent replay mismatch"
+                    )
+
+
+def run(out: Path, *, protocol=None, select_traits=False, select_genome_traits=False):
+    if select_genome_traits and select_traits:
+        raise ValueError("choose only one selection mode")
+    selecting = select_traits or select_genome_traits
+    changes = GENOME_TRAIT_CHANGES if select_genome_traits else TRAIT_CHANGES
     protocol = disturbance.DisturbanceConfig() if protocol is None else protocol
     out.mkdir(parents=True, exist_ok=False)
-    report = {"status": "running", "pairs": {}, "contrasts": {}}
+    report = {
+        "status": "running",
+        **({"rounds": {}} if selecting else {"pairs": {}, "contrasts": {}}),
+    }
     save = runner._write_json
     save(out / "comparison.json", report)
     try:
@@ -134,17 +279,38 @@ def run(out: Path, *, protocol=None):
         save(
             out / "config.json",
             {
-                "conditions_birth_profile_and_slot": CONDITIONS,
+                **(
+                    {
+                        "allowed_changes": changes,
+                        "founder": {"birth_profile": 1, "contraction_slot": 0},
+                        "rounds": 2,
+                        "planned_rollouts": 288 if select_genome_traits else 96,
+                    }
+                    if selecting
+                    else {"conditions_birth_profile_and_slot": CONDITIONS}
+                ),
                 "protocol": asdict(protocol),
                 "genotype": genotype,
                 "initial_genome_seed": 0,
                 "rollout_seed": 0,
                 "repeats": ["initial", "replay"],
+                **(
+                    {
+                        "mutation_seeds": [0, 1, 2],
+                        "mutation": asdict(selection.MUTATION),
+                        "mutation_rng": "PCG64(SeedSequence([mutation_seed, round, child_slot]))",
+                    }
+                    if select_genome_traits
+                    else {}
+                ),
             },
         )
         disturbance._metadata(out, protocol)
         meta = json.loads((out / "metadata.json").read_bytes())
-        for filename in (__file__, birth_profile.__file__):
+        sources = [__file__, birth_profile.__file__]
+        if selecting:
+            sources.append(selection.__file__)
+        for filename in sources:
             source = Path(filename).resolve()
             content = source.read_text(encoding="utf-8")
             meta["source_snapshot"].append(
@@ -157,11 +323,28 @@ def run(out: Path, *, protocol=None):
                 }
             )
         meta.update(
-            mode="profile_tensile",
-            conditions=list(CONDITIONS),
+            mode=(
+                "genome_trait_selection"
+                if select_genome_traits
+                else "profile_tensile_selection" if select_traits else "profile_tensile"
+            ),
+            conditions=list(changes if selecting else CONDITIONS),
             runs=["initial", "replay"],
         )
+        if select_traits:
+            meta["purpose"] = (
+                "external parent selection on paired tensile response; fixed CPPN"
+            )
+        elif select_genome_traits:
+            meta["purpose"] = (
+                "external parent selection with fixed-graph Genome and discrete trait variation"
+            )
         save(out / "metadata.json", meta)
+        if selecting:
+            for seed in ((0, 1, 2) if select_genome_traits else (None,)):
+                _run_selection(out, genotype, protocol, report, changes, seed)
+            report["status"] = "completed"
+            return
         initial = {}
         for condition, (profile, slot) in CONDITIONS.items():
             for repeat in ("initial", "replay"):
@@ -208,8 +391,11 @@ def run(out: Path, *, protocol=None):
         OSError,
         SubprocessError,
         disturbance.DisturbanceFailure,
+        selection.SelectionFailure,
     ) as exc:
         report.update(status="failed", reason=str(exc))
+        if "active_candidate" in report:
+            report["active_candidate"].update(status="failed", reason=str(exc))
         raise
     finally:
         save(out / "comparison.json", report)
@@ -218,4 +404,20 @@ def run(out: Path, *, protocol=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    run(parser.parse_args().out)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--select-traits",
+        action="store_true",
+        help="run the two-round external selection comparison",
+    )
+    modes.add_argument(
+        "--select-genome-traits",
+        action="store_true",
+        help="compare Genome and discrete trait variation across three mutation seeds",
+    )
+    args = parser.parse_args()
+    run(
+        args.out,
+        select_traits=args.select_traits,
+        select_genome_traits=args.select_genome_traits,
+    )
