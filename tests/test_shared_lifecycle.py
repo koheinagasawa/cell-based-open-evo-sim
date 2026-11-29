@@ -4,7 +4,10 @@ import pytest
 from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
 from simulation.physics.inertial import PhysicalBond
 from simulation.shared_lifecycle import (
+    EnergyCostConfig,
     LifecycleAgent,
+    ResourceGrid,
+    ResourceGridConfig,
     SharedLifecycleInterpreter,
     SharedLifecycleWorld,
 )
@@ -505,6 +508,558 @@ def test_lifecycle_agent_validation_and_membership_swap_detection():
     a0.cells, a1.cells = a1.cells, a0.cells
     with pytest.raises(ValueError, match="membership"):
         world.step()
+
+
+def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
+    """Verify exact per-interval and cumulative resource/energy conservation."""
+    for entry in world.balance_history:
+        res_delta = entry["resource_after"] - entry["resource_before"]
+        assert res_delta == pytest.approx(
+            entry["regenerated"] - entry["intake"], abs=1e-9
+        )
+        cell_delta = entry["cell_energy_after"] - entry["cell_energy_before"]
+        expected_cell_delta = (
+            entry["intake"]
+            - entry["maintenance_paid"]
+            - entry["action_paid"]
+            - entry["bud_cost_paid"]
+            - entry["reproduce_cost_paid"]
+        )
+        assert cell_delta == pytest.approx(expected_cell_delta, abs=1e-9)
+
+    cum = world.cumulative_balance
+    assert (cum["current_resource"] - cum["initial_resource"]) == pytest.approx(
+        cum["regenerated"] - cum["intake"], abs=1e-9
+    )
+    assert (cum["current_cell_energy"] - cum["initial_energy"]) == pytest.approx(
+        cum["intake"]
+        - cum["maintenance_paid"]
+        - cum["action_paid"]
+        - cum["bud_cost_paid"]
+        - cum["reproduce_cost_paid"],
+        abs=1e-9,
+    )
+
+
+def test_resource_grid_and_cost_config_validation():
+    with pytest.raises(ValueError, match="width"):
+        ResourceGridConfig(
+            width=0,
+            height=3,
+            cell_size=1.0,
+            capacity=5.0,
+            regen_per_interval=1.0,
+            max_intake_per_cell=1.0,
+        )
+    with pytest.raises(ValueError, match="initial_fill"):
+        ResourceGridConfig(
+            width=3,
+            height=3,
+            cell_size=1.0,
+            capacity=5.0,
+            regen_per_interval=1.0,
+            max_intake_per_cell=1.0,
+            initial_fill=1.5,
+        )
+    with pytest.raises(ValueError, match="reproduce_min_energy"):
+        EnergyCostConfig(reproduce_cost=4.0, reproduce_min_energy=3.0)
+    with pytest.raises(ValueError, match="maintenance_cost"):
+        EnergyCostConfig(maintenance_cost=-0.1)
+
+    g = make_lifecycle_genome()
+    with pytest.raises(ValueError, match="energy_max"):
+        SharedLifecycleWorld(g, initial_energy=10.0, energy_max=5.0)
+
+
+def test_intake_maintenance_action_cost_and_drive_off_comparison():
+    g = make_lifecycle_genome(contraction=0.8)
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=10.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=2.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        contraction_cost_rate=0.5,
+        bud_cost=1.0,
+        reproduce_cost=3.0,
+        reproduce_min_energy=5.0,
+    )
+    active = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=4.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        drive_off=False,
+    )
+    passive = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=4.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        drive_off=True,
+    )
+
+    for _ in range(3):
+        active.step()
+        passive.step()
+
+    assert_balance_conservation(active)
+    assert_balance_conservation(passive)
+
+    # Active pays action cost 0.5 * |0.8| = 0.4 per step; drive_off pays 0.
+    assert active.balance_history[0]["intake"] == pytest.approx(2.0)
+    assert active.balance_history[0]["maintenance_paid"] == pytest.approx(0.4)
+    assert active.balance_history[0]["action_paid"] == pytest.approx(0.4)
+    assert active.balance_history[0]["regenerated"] == pytest.approx(0.5)
+    assert passive.balance_history[0]["action_paid"] == pytest.approx(0.0)
+    assert passive.cells[0].energy > active.cells[0].energy
+    assert active.cumulative_balance["action_paid"] == pytest.approx(1.2)
+    assert passive.cumulative_balance["action_paid"] == pytest.approx(0.0)
+
+
+def test_intake_enables_reproduction_beyond_initial_energy_with_higher_reproduce_cost():
+    # Start with initial_energy=2.0, below reproduce_min_energy=5.0.
+    # Cell must accumulate resource intake before reproduction succeeds.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=10.0,
+        regen_per_interval=2.0,
+        max_intake_per_cell=2.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.5,
+        contraction_cost_rate=0.0,
+        bud_cost=1.0,
+        reproduce_cost=3.0,
+        reproduce_min_energy=5.0,
+    )
+    world = SharedLifecycleWorld(
+        g,
+        seed=4,
+        initial_energy=2.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+
+    # Step 1: 2.0 + 2.0 (intake) - 0.5 (maint) = 3.5 < 5.0 -> rejected.
+    world.step()
+    assert len(world.agents) == 1
+    assert len(events_by(world, "agent_birth", "rejected")) == 1
+    assert events_by(world, "agent_birth", "rejected")[0]["reason"] == "energy_limit"
+    assert world.cells[0].energy == pytest.approx(3.5)
+
+    # Step 2: 3.5 + 2.0 - 0.5 = 5.0 >= 5.0 -> reproduces!
+    # Cost 3.0 deducted -> remaining 2.0 split evenly -> parent 1.0, child 1.0.
+    world.step()
+    assert len(world.agents) == 2
+    born = events_by(world, "agent_birth", "born")
+    assert len(born) == 1
+    assert born[0]["spent_cost"] == pytest.approx(3.0)
+    assert world.cells[0].energy == pytest.approx(1.0)
+    assert world.cells[1].energy == pytest.approx(1.0)
+    # Intake already exceeds initial_energy, proving post-initial-energy accounting.
+    assert world.cumulative_balance["intake"] == pytest.approx(4.0)
+    assert world.cumulative_balance["initial_energy"] == pytest.approx(2.0)
+    assert world.cumulative_balance["reproduce_cost_paid"] == pytest.approx(3.0)
+    assert_balance_conservation(world)
+
+
+def test_shortfall_is_recorded_explicitly_when_energy_hits_zero():
+    g = make_lifecycle_genome(contraction=1.0)
+    res_cfg = ResourceGridConfig(
+        width=3,
+        height=3,
+        cell_size=1.0,
+        capacity=1.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=0.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.8,
+        contraction_cost_rate=0.6,
+    )
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=1.0,
+        energy_max=5.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+
+    world.step()
+    # Maintenance takes 0.8 (leaving 0.2), then action pays 0.2 with 0.4 shortfall.
+    assert world.cells[0].energy == pytest.approx(0.0)
+    entry = world.balance_history[0]
+    assert entry["maintenance_paid"] == pytest.approx(0.8)
+    assert entry["maintenance_shortfall"] == pytest.approx(0.0)
+    assert entry["action_paid"] == pytest.approx(0.2)
+    assert entry["action_shortfall"] == pytest.approx(0.4)
+    assert_balance_conservation(world)
+
+    # Next step at 0 energy: full maintenance and action shortfalls.
+    world.step()
+    entry2 = world.balance_history[1]
+    assert world.cells[0].energy == pytest.approx(0.0)
+    assert entry2["maintenance_paid"] == pytest.approx(0.0)
+    assert entry2["maintenance_shortfall"] == pytest.approx(0.8)
+    assert entry2["action_paid"] == pytest.approx(0.0)
+    assert entry2["action_shortfall"] == pytest.approx(0.6)
+    assert_balance_conservation(world)
+
+
+def test_same_tile_proportional_sharing_vs_adjacent_tile_spread_and_out_of_bounds():
+    # Compare two cells sharing one scarce tile vs occupying distinct tiles.
+    # Tile size 3.0 puts (0,0) and (1,0) in the same center tile [-1.5, 1.5).
+    # Tile size 1.0 puts (0,0) in [-0.5, 0.5) and (1,0) in [0.5, 1.5).
+    g = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    cost_cfg = EnergyCostConfig(maintenance_cost=0.0, bud_cost=1.0)
+    shared_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=3.0,
+        capacity=1.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.0,
+    )
+    spread_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=1.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.0,
+    )
+
+    # Suppress budding after step 1 so exactly two cells compete in step 2.
+    quiet = make_lifecycle_genome(bud_gate=0.0)
+
+    w_shared = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=5.0,
+        energy_max=10.0,
+        resource_config=shared_cfg,
+        cost_config=cost_cfg,
+    )
+    w_spread = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=5.0,
+        energy_max=10.0,
+        resource_config=spread_cfg,
+        cost_config=cost_cfg,
+    )
+    w_shared.step()
+    w_spread.step()
+
+    # Refill grids to exact 1.0 per tile so step 2 tests pure two-cell competition.
+    w_shared.resource_grid.amounts.fill(1.0)
+    w_spread.resource_grid.amounts.fill(1.0)
+    for w in (w_shared, w_spread):
+        w.root_agent.genome = quiet.copy()
+        for c in w.cells:
+            c.genome = w.root_agent.genome
+
+    w_shared.step()
+    w_spread.step()
+
+    # Same tile: 1.0 split equally -> 0.5 each (total intake 1.0).
+    assert w_shared.balance_history[-1]["intake"] == pytest.approx(1.0)
+    assert w_shared.cells[0].energy == pytest.approx(w_shared.cells[1].energy)
+    # Distinct tiles: each cell gets full 1.0 -> total intake 2.0.
+    assert w_spread.balance_history[-1]["intake"] == pytest.approx(2.0)
+    assert w_spread.cells[0].energy == pytest.approx(w_spread.cells[1].energy)
+    assert w_spread.cells[0].energy > w_shared.cells[0].energy
+
+    # Verify order-invariance of proportional sharing directly on ResourceGrid.
+    grid_a = ResourceGrid(shared_cfg)
+    grid_b = ResourceGrid(shared_cfg)
+    grid_a.amounts.fill(1.0)
+    grid_b.amounts.fill(1.0)
+
+    class _DummyCell:
+        def __init__(self, cid, pos, energy, emax):
+            self.id = cid
+            self.position = np.asarray(pos, dtype=float)
+            self.energy = float(energy)
+            self.energy_max = float(emax)
+
+    c1_a = _DummyCell("c1", (0.0, 0.0), 1.0, 10.0)
+    c2_a = _DummyCell("c2", (0.2, 0.0), 9.5, 10.0)  # demand 0.5 vs c1 demand 1.0
+    oob_a = _DummyCell("oob", (100.0, 100.0), 0.0, 10.0)
+    taken_a, per_a = grid_a.harvest([c1_a, c2_a, oob_a])
+
+    c1_b = _DummyCell("c1", (0.0, 0.0), 1.0, 10.0)
+    c2_b = _DummyCell("c2", (0.2, 0.0), 9.5, 10.0)
+    oob_b = _DummyCell("oob", (100.0, 100.0), 0.0, 10.0)
+    taken_b, per_b = grid_b.harvest([oob_b, c2_b, c1_b])
+
+    assert taken_a == pytest.approx(1.0)
+    assert taken_b == pytest.approx(taken_a)
+    assert per_a["c1"] == pytest.approx(2.0 / 3.0)
+    assert per_a["c2"] == pytest.approx(1.0 / 3.0)
+    assert per_a["oob"] == 0.0
+    assert per_a == pytest.approx(per_b)
+
+
+def test_resource_world_deterministic_replay_and_snapshot_fields():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        contraction=-0.3,
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=6.0,
+        regen_per_interval=1.0,
+        max_intake_per_cell=1.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.2,
+        contraction_cost_rate=0.5,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    w1 = SharedLifecycleWorld(
+        g.copy(),
+        seed=23,
+        initial_energy=5.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+    w2 = SharedLifecycleWorld(
+        g.copy(),
+        seed=23,
+        initial_energy=5.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+
+    for _ in range(4):
+        w1.step()
+        w2.step()
+
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.balance_history == w2.balance_history
+    assert_balance_conservation(w1)
+    snap = w1.snapshot()
+    assert snap["resources"] is not None
+    assert snap["resources"]["width"] == 5
+    assert snap["resources"]["height"] == 5
+    assert len(snap["resources"]["amounts"]) == 5
+    assert snap["last_interval_balance"] == w1.balance_history[-1]
+    assert snap["cumulative_balance"] == w1.cumulative_balance
+
+
+def test_starved_reservation_does_not_block_later_cell_slot_under_max_cells():
+    # Purely natural setup (no manual energy/resource edits):
+    # Step 1: seed (0,0) consumes its tile's full capacity (2.0), then buds c1 at (1,0).
+    #   After Step 1: tile(0,0)=0.0 (depleted), tile(1,0)=2.0 (untouched),
+    #   c0.energy == c1.energy == (2.0 + 2.0 - 1.0) / 2 == 1.5.
+    # Step 2 (max_cells=3, 1 free slot left, reproduce_min_energy=2.0):
+    #   Both c0 and c1 pass optimistic reservation (1.5 + max_intake(2.0) >= 2.0),
+    #   then c0 gets 0 intake -> energy_limit rejection at interval end,
+    #   while c1 gets 2.0 intake (3.5 >= 2.0) and claims the remaining cell slot.
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=0.0,
+        reproduce_direction=(0.0, 1.0),
+        # Step 1 (state[0]==0): bud fires, reproduce off.
+        # Step 2 (state[0]==1): bud suppressed, reproduce fires.
+        state_biases=(1.0, 0.0, 0.0, 0.0),
+        connections=(ConnectionGene(2, 22, -2.0), ConnectionGene(2, 26, 1.0)),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=2.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=2.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.0,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=2.0,
+    )
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=2.0,
+        energy_max=10.0,
+        max_cells=3,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+    world.step()
+    assert len(world.cells) == 2
+    c0, c1 = world.cells
+    assert c0.energy == pytest.approx(1.5)
+    assert c1.energy == pytest.approx(1.5)
+
+    # Step 2: c1 still has state[0]==0 -> bud fires on c1, while c0 has state[0]==1 -> reproduce.
+    # Use a shared quiet-bud / active-reproduce genome for step 2 without touching energy or grid.
+    repro = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(0.0, 1.0))
+    world.root_agent.genome = repro
+    for c in world.cells:
+        c.genome = repro
+
+    world.step()
+
+    assert len(world.cells) == 3
+    assert len(world.agents) == 2
+    rejected = [
+        e
+        for e in events_by(world, "agent_birth", "rejected")
+        if e["control_interval"] == 1 and e["parent_cell_id"] == c0.id
+    ]
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "energy_limit"
+    born = [
+        e
+        for e in events_by(world, "agent_birth", "born")
+        if e["control_interval"] == 1 and e["parent_cell_id"] == c1.id
+    ]
+    assert len(born) == 1
+    assert_balance_conservation(world)
+
+
+def test_spawn_phase_failure_preserves_cumulative_balance_and_completed_history():
+    # Trigger PhysicsFailure during _finish_spawn (after intake and metabolism have run)
+    # by placing the parent near the InertialPhysicsConfig.max_distance (100.0) boundary.
+    g = make_lifecycle_genome(
+        contraction=0.5,
+        reproduce_gate=1.0,
+        reproduce_direction=(1.0, 0.0),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.3,
+        contraction_cost_rate=0.4,
+        reproduce_cost=1.0,
+        reproduce_min_energy=2.0,
+    )
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=8.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+    )
+    # Complete one normal interval first.
+    world.step()
+    assert len(world.balance_history) == 1
+    assert_balance_conservation(world)
+
+    # Move the seed (birth_order=0) just inside max_distance=100 so physics succeeds,
+    # while spawning at x + 1.0 exceeds max_distance during _finish_spawn.
+    seed = world.cells[0]
+    seed.position = np.array([99.5, 0.0], dtype=float)
+    seed.velocity = np.array([0.0, 0.0], dtype=float)
+
+    with pytest.raises(FloatingPointError):
+        world.step()
+
+    assert world.failed is True
+    assert world.failure["phase"] == "spawn"
+    # Unfinished interval is not appended to balance_history.
+    assert len(world.balance_history) == 1
+    assert world.time == 1
+    # Cumulative balance (both live and in failure snapshot) still satisfies conservation.
+    assert_balance_conservation(world)
+    fail_cum = world.failure["state"]["cumulative_balance"]
+    assert fail_cum == world.cumulative_balance
+
+
+def test_out_of_bounds_world_step_default_compatibility_and_rounding_conservation():
+    # 1. Default P5-01 world (no resource_config / cost_config) satisfies conservation.
+    g_bud = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    legacy_world = SharedLifecycleWorld(g_bud, seed=0)
+    legacy_world.step()
+    assert legacy_world.snapshot()["resources"] is None
+    assert_balance_conservation(legacy_world)
+
+    # 2. Out-of-bounds cell inside SharedLifecycleWorld.step() takes 0 intake.
+    g_quiet = make_lifecycle_genome()
+    small_grid = ResourceGridConfig(
+        width=1,
+        height=1,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=2.0,
+    )
+    cost_cfg = EnergyCostConfig(maintenance_cost=0.25)
+    oob_world = SharedLifecycleWorld(
+        g_quiet,
+        seed=0,
+        initial_energy=3.0,
+        energy_max=10.0,
+        resource_config=small_grid,
+        cost_config=cost_cfg,
+    )
+    oob_world.cells[0].position = np.array([5.0, 5.0], dtype=float)
+    oob_world.step()
+    assert oob_world.balance_history[0]["intake"] == 0.0
+    assert oob_world.cells[0].energy == pytest.approx(2.75)
+    assert_balance_conservation(oob_world)
+
+    # 3. Floating-point rounding upper-bound case on ResourceGrid.harvest.
+    round_cfg = ResourceGridConfig(
+        width=1,
+        height=1,
+        cell_size=1.0,
+        capacity=0.7,
+        regen_per_interval=0.0,
+        max_intake_per_cell=0.7,
+    )
+    grid = ResourceGrid(round_cfg)
+
+    class _Cell:
+        def __init__(self):
+            self.id = "cell-000000"
+            self.position = np.array([0.0, 0.0], dtype=float)
+            self.energy = 9.0
+            self.energy_max = 10.0
+
+    c = _Cell()
+    before_res = grid.total_resource
+    taken, _ = grid.harvest([c])
+    assert taken <= before_res
+    assert (before_res - grid.total_resource) == pytest.approx(taken, abs=1e-15)
+    assert (c.energy - 9.0) == pytest.approx(taken, abs=1e-15)
+
+
 
 
 

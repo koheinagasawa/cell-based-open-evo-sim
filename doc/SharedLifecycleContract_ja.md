@@ -76,3 +76,61 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（664 passed、既存 `MinimalOrganismWorld` を含む全スイートで回帰なし）
 - **限界:** 上記テストは手組の診断用 CPPN による機構確認・所有権分離の検証であり、資源制約下の再生産維持や進化の証拠ではない。
 
+---
+
+## P5-02: 有限・再生可能な資源グリッドとコスト収支
+
+**状態:** 承認済み（P5-02）  
+**問い:** 共有環境上の 2D 有限再生資源グリッドと、摂取・維持・収縮 Action・`bud`・`reproduce` の各コストを導入したとき、環境側と Cell 側の全エネルギー収支（未払い不足を含む）を毎区間・累計で誤差なく追跡・再現できるか。  
+**証拠レベル:** 機構確認および収支保存・決定論的再現の検証（死亡処理・自律生態・進化・自発移動の証拠ではない）。
+
+### 既存経路との互換と I/O 契約
+
+- **I/O 維持:** 18入力・11出力の CPPN I/O 契約は変更しない。資源摂取は受動摂取とし、エネルギー残量や資源量の CPPN 入力化は P5-02 の対象外とする。
+- **P5-01 互換:** `SharedLifecycleWorld` で `resource_config=None`・`cost_config=None`・`energy_max=None` を省略した既定設定は P5-01 と同一挙動（資源なし、維持費 0、収縮コスト 0、`bud` / `reproduce` コスト 1、上限＝初期エネルギー）を維持する。
+- **選定理由と退けた代替案:**
+  - **2D 均質資源グリッドを採用:** 現在の等方粘性物理では自発的な長距離移動が未確認であるため、離散餌パッチ探索を前提にせず、移動なしでも現在マスから摂取でき、かつ `bud` / `reproduce` の広がりが局所密度競争に効く 2D 均質グリッドを採用した。
+  - **単一グローバルプールを退けた理由:** 実装は最も単純だが、空間的な偏りや成長・配置の広がりが資源獲得に効く余地がない。
+  - **20入力化（エネルギー・資源の入力追加）を退けた理由:** P5-02 は収支追跡の土台整備に集中し、P5-01 との I/O 互換性を保つため。
+
+### 有限 2D 資源グリッド（`ResourceGridConfig` / `ResourceGrid`）
+
+- **設定:** `width >= 1`, `height >= 1`, `cell_size > 0`, `capacity >= 0`, `regen_per_interval >= 0`, `max_intake_per_cell >= 0`, `initial_fill ∈ [0, 1]`（既定 `1.0`）。不正値・非有限値は明示的に拒否する。
+- **座標対応:** 原点 `(0.0, 0.0)` が中心になるよう `origin_x = -0.5 * width * cell_size`, `origin_y = -0.5 * height * cell_size` とし、`ix = floor((x - origin_x) / cell_size)`, `iy = floor((y - origin_y) / cell_size)` でタイルを決定する。グリッド範囲外の Cell の摂取量は `0` とする。
+- **順序不変な受動摂取:** 各既存 Cell の要求量を $d_i = \min(\text{max\_intake\_per\_cell}, \max(0, \text{energy\_max} - \text{energy}_i))$ とする。同一タイル内の残資源 $R$ が $\sum d_i$ 以上なら満額、不足時は $d_i \cdot (R / \sum d_i)$ で按分し、`birth_order` による早い者勝ちを避ける（浮動小数点加算順を固定するためタイル内の合算は決定論順で行う）。
+
+### コスト設定（`EnergyCostConfig`）と更新順序
+
+- **設定:** `maintenance_cost >= 0`, `contraction_cost_rate >= 0`, `bud_cost >= 0`, `reproduce_cost >= 0`, `reproduce_min_energy`（省略時は `reproduce_cost`、指定時は `reproduce_min_energy >= reproduce_cost` を要求）。
+- **1制御区間の更新順:**
+  1. **Control:** `sense` / `act` / `commit` と `bud` / `reproduce` 予約。予約時は「当区間の最大可能摂取量を加え維持コストを差し引いても必要エネルギーに届かない場合」に早期 `energy_limit` 拒否、既に `len(cells) >= max_cells` のときに早期 `cell_limit` 拒否を行う（残り枠の最終 `cell_limit` 判定は確定順に行い、到達不能な先行予約が後続の合法な spawn の枠を占有しない）。
+  2. **Physics:** `applied_contraction` を確定し物理サブステップを実行（`drive_off=True` 時は `applied_contraction = 0`）。
+  3. **Intake:** 既存 Cell のみが資源グリッドから受動摂取する。
+  4. **Metabolism（Maintenance & Action cost）:** 既存 Cell のみから `maintenance_cost`、次いで `contraction_cost_rate * |applied_contraction|` を徴収する。エネルギーは `0.0` で下限クリップし、払えなかった分は `maintenance_shortfall` / `action_shortfall` として明示記録する（死亡削除は P5-03）。
+  5. **Spawn finalization:** 予約順に `bud`（必要エネルギー `bud_cost`）と `reproduce`（必要エネルギー `reproduce_min_energy`、消費コスト `reproduce_cost`）を確定し、コスト控除後の残余を親と子で等分する。新誕生 Cell は当区間の摂取・維持・Action コストを払わない。
+  6. **Regeneration:** 全タイルへ `+regen_per_interval` を加算し `capacity` で頭打ちする。
+
+### 収支保存則と記録
+
+毎制御区間（`balance_history` / `last_interval_balance`）および累計（`cumulative_balance`）について、以下を数値誤差内で検証可能にする。
+
+- **環境収支:** $\text{resource\_after} - \text{resource\_before} = \text{regenerated} - \text{intake}$
+- **Cell 群収支:** $\text{cell\_energy\_after} - \text{cell\_energy\_before} = \text{intake} - \text{maintenance\_paid} - \text{action\_paid} - \text{bud\_cost\_paid} - \text{reproduce\_cost\_paid}$
+- `cumulative_balance` は初期付与 `initial_energy` と累計 `intake` を分離して記録し、P5-05 で「初期エネルギー消費後の再生産」を判定できる土台とする。
+- 区間途中で `PhysicsFailure` や `TimeoutError` が発生した場合、`balance_history` には完了した区間のみを記録し、`cumulative_balance`（および `failure["state"]["cumulative_balance"]`）は確定済みフェーズ分まで反映してライブ残量との保存則を維持する。
+
+### 対象外（後続タスクへ残す項目）
+
+- エネルギー 0 到達時の Cell 死亡、Agent 消滅、bond／membership cleanup（P5-03）
+- 身体境界と子孫の物理分離・接触・通信の一般規則（P5-04）
+- 生殖時変異と外部順位選択なしの有限生態実験（P5-05）
+
+### 実装と検証結果（P5-02）
+
+- **実装:** `simulation\shared_lifecycle.py`（`ResourceGridConfig`, `ResourceGrid`, `EnergyCostConfig`、`SharedLifecycleWorld` の `intake` → `metabolism` → `spawn` → `regeneration` フェーズ、区間・累計の収支台帳および `snapshot()` 出力）
+- **テスト:** `tests\test_shared_lifecycle.py`（P5-02 分 9 件追加、計 22 件の決定論的テスト: 設定検証、`drive_off` 対照での維持・収縮コスト差、初期エネルギー超過後の資源摂取による生殖成立と `reproduce_cost` / `reproduce_min_energy`、エネルギー 0 到達時の `shortfall` 明示記録、同一タイル按分と隣接タイル広がりおよび順序不変性、枯渇タイル上の先行予約が `max_cells` 残り枠を阻害しないこと、spawn 途中失敗時の `balance_history` / `cumulative_balance` 保存則、範囲外摂取 0・P5-01 既定互換・丸め上振れ境界、独立 2 World の再現性）
+- **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（673 passed、回帰なし）
+- **限界:** 上記テストは手組の診断用 CPPN による収支保存・機構確認であり、死亡処理や自律生態・進化の証拠ではない。
+
+
+

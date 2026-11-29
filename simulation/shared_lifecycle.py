@@ -25,6 +25,227 @@ from simulation.policies import ConstantMaintenance
 from simulation.world import World
 
 
+def _require_finite_real(value, name: str, *, allow_zero: bool = True) -> float:
+    if not isinstance(value, Real) or isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite real number")
+    result = float(value)
+    if not np.isfinite(result) or (result < 0 if allow_zero else result <= 0):
+        qualifier = "nonnegative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be {qualifier} and finite")
+    return result
+
+
+def _require_positive_int(value, name: str) -> int:
+    if not isinstance(value, Integral) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class ResourceGridConfig:
+    """Configuration for a finite, uniformly regenerating 2D resource grid."""
+
+    width: int
+    height: int
+    cell_size: float
+    capacity: float
+    regen_per_interval: float
+    max_intake_per_cell: float
+    initial_fill: float = 1.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
+        object.__setattr__(
+            self, "height", _require_positive_int(self.height, "height")
+        )
+        object.__setattr__(
+            self,
+            "cell_size",
+            _require_finite_real(self.cell_size, "cell_size", allow_zero=False),
+        )
+        object.__setattr__(
+            self, "capacity", _require_finite_real(self.capacity, "capacity")
+        )
+        object.__setattr__(
+            self,
+            "regen_per_interval",
+            _require_finite_real(self.regen_per_interval, "regen_per_interval"),
+        )
+        object.__setattr__(
+            self,
+            "max_intake_per_cell",
+            _require_finite_real(self.max_intake_per_cell, "max_intake_per_cell"),
+        )
+        fill = _require_finite_real(self.initial_fill, "initial_fill")
+        if fill > 1.0:
+            raise ValueError("initial_fill must be within [0, 1]")
+        object.__setattr__(self, "initial_fill", fill)
+
+
+class ResourceGrid:
+    """Finite 2D resource grid centered on the world origin with order-invariant intake."""
+
+    def __init__(self, config: ResourceGridConfig) -> None:
+        if not isinstance(config, ResourceGridConfig):
+            raise ValueError("config must be a ResourceGridConfig")
+        self.config = config
+        self.origin_x = -0.5 * config.width * config.cell_size
+        self.origin_y = -0.5 * config.height * config.cell_size
+        self.amounts = np.full(
+            (config.height, config.width),
+            config.capacity * config.initial_fill,
+            dtype=float,
+        )
+
+    @property
+    def total_resource(self) -> float:
+        return float(np.sum(self.amounts))
+
+    @property
+    def total_capacity(self) -> float:
+        return float(self.config.width * self.config.height * self.config.capacity)
+
+    def tile_index(self, position) -> tuple[int, int] | None:
+        pos = np.asarray(position, dtype=float)
+        if pos.shape[0] < 2 or not np.isfinite(pos[:2]).all():
+            raise ValueError("cell position must contain finite 2D coordinates")
+        ix = int(np.floor((float(pos[0]) - self.origin_x) / self.config.cell_size))
+        iy = int(np.floor((float(pos[1]) - self.origin_y) / self.config.cell_size))
+        if 0 <= ix < self.config.width and 0 <= iy < self.config.height:
+            return (iy, ix)
+        return None
+
+    def validate(self) -> None:
+        if (
+            self.amounts.shape != (self.config.height, self.config.width)
+            or not np.isfinite(self.amounts).all()
+            or float(np.min(self.amounts)) < -1e-12
+            or float(np.max(self.amounts)) > self.config.capacity + 1e-12
+        ):
+            raise ValueError("resource grid amounts are out of valid bounds")
+
+    def harvest(self, cells: Sequence) -> tuple[float, dict[str, float]]:
+        """Passively transfer resource from tiles to occupying cells.
+
+        Cells sharing a depleted tile split available resource proportionally to
+        their capped demand in a deterministic, input-order-invariant way.
+        """
+        per_cell: dict[str, float] = {}
+        buckets: dict[tuple[int, int], list] = {}
+        for cell in cells:
+            idx = self.tile_index(cell.position)
+            if idx is None:
+                per_cell[cell.id] = 0.0
+            else:
+                buckets.setdefault(idx, []).append(cell)
+
+        total_taken = 0.0
+        max_intake = self.config.max_intake_per_cell
+        for idx in sorted(buckets):
+            iy, ix = idx
+            occupants = sorted(buckets[idx], key=lambda c: c.id)
+            demands = [
+                min(max_intake, max(0.0, float(c.energy_max) - float(c.energy)))
+                for c in occupants
+            ]
+            total_demand = float(sum(demands))
+            available = float(self.amounts[iy, ix])
+            if available <= 0.0 or total_demand <= 0.0:
+                for c in occupants:
+                    per_cell[c.id] = 0.0
+                continue
+
+            if available >= total_demand:
+                shares = demands
+            else:
+                ratio = available / total_demand
+                shares = [d * ratio for d in demands]
+                share_sum = float(sum(shares))
+                if share_sum > available and share_sum > 0.0:
+                    scale = available / share_sum
+                    shares = [s * scale for s in shares]
+                while float(sum(shares)) > available:
+                    shares = [
+                        float(np.nextafter(s, 0.0)) if s > 0.0 else 0.0 for s in shares
+                    ]
+
+            tile_taken = 0.0
+            for c, share in zip(occupants, shares):
+                before = float(c.energy)
+                after = min(float(c.energy_max), before + share)
+                if after - before > share:
+                    after = float(np.nextafter(after, before))
+                actual = max(0.0, after - before)
+                c.energy = after
+                per_cell[c.id] = actual
+                tile_taken += actual
+            self.amounts[iy, ix] = max(0.0, available - tile_taken)
+            total_taken += tile_taken
+
+        return float(total_taken), per_cell
+
+    def regenerate(self) -> float:
+        before = self.amounts.copy()
+        np.minimum(
+            self.amounts + self.config.regen_per_interval,
+            self.config.capacity,
+            out=self.amounts,
+        )
+        return float(np.sum(self.amounts - before))
+
+    def snapshot(self) -> dict:
+        return {
+            "width": self.config.width,
+            "height": self.config.height,
+            "cell_size": self.config.cell_size,
+            "origin": [self.origin_x, self.origin_y],
+            "capacity": self.config.capacity,
+            "regen_per_interval": self.config.regen_per_interval,
+            "max_intake_per_cell": self.config.max_intake_per_cell,
+            "total_resource": self.total_resource,
+            "total_capacity": self.total_capacity,
+            "amounts": self.amounts.tolist(),
+        }
+
+
+@dataclass(frozen=True)
+class EnergyCostConfig:
+    """Explicit energy costs for maintenance, contraction, budding, and reproduction."""
+
+    maintenance_cost: float = 0.0
+    contraction_cost_rate: float = 0.0
+    bud_cost: float = 1.0
+    reproduce_cost: float = 1.0
+    reproduce_min_energy: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "maintenance_cost",
+            _require_finite_real(self.maintenance_cost, "maintenance_cost"),
+        )
+        object.__setattr__(
+            self,
+            "contraction_cost_rate",
+            _require_finite_real(self.contraction_cost_rate, "contraction_cost_rate"),
+        )
+        object.__setattr__(
+            self, "bud_cost", _require_finite_real(self.bud_cost, "bud_cost")
+        )
+        repro_cost = _require_finite_real(self.reproduce_cost, "reproduce_cost")
+        object.__setattr__(self, "reproduce_cost", repro_cost)
+        min_energy = (
+            repro_cost
+            if self.reproduce_min_energy is None
+            else _require_finite_real(
+                self.reproduce_min_energy, "reproduce_min_energy"
+            )
+        )
+        if min_energy < repro_cost:
+            raise ValueError("reproduce_min_energy must be >= reproduce_cost")
+        object.__setattr__(self, "reproduce_min_energy", min_energy)
+
+
 class SharedLifecycleInterpreter(SlotBasedInterpreter):
     """Map an 11-element Raw Vector to State, bud, contraction, and reproduce."""
 
@@ -243,7 +464,8 @@ class _SpawnReservation:
     parent_id: str
     offset: tuple[float, float]
     energy_before: float
-    reserved_cost: float = 1.0
+    reserved_cost: float
+    required_energy: float
 
 
 class _ReservedBudding:
@@ -267,7 +489,10 @@ class SharedLifecycleWorld(World):
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
         initial_energy: float = 63.0,
+        energy_max: float | None = None,
         max_cells: int = 64,
+        resource_config: ResourceGridConfig | None = None,
+        cost_config: EnergyCostConfig | None = None,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -286,22 +511,38 @@ class SharedLifecycleWorld(World):
             or physics_dt not in (0.01, 0.005)
         ):
             raise ValueError("physics_dt must be 0.01 or 0.005")
-        if (
-            not isinstance(initial_energy, Real)
-            or isinstance(initial_energy, bool)
-            or not np.isfinite(initial_energy)
-            or float(initial_energy) <= 0
-        ):
-            raise ValueError("initial_energy must be a positive finite number")
+        init_energy = _require_finite_real(
+            initial_energy, "initial_energy", allow_zero=False
+        )
+        max_energy = (
+            init_energy
+            if energy_max is None
+            else _require_finite_real(energy_max, "energy_max", allow_zero=False)
+        )
+        if max_energy < init_energy:
+            raise ValueError("energy_max must be >= initial_energy")
         if (
             not isinstance(max_cells, Integral)
             or isinstance(max_cells, bool)
             or max_cells < 1
         ):
             raise ValueError("max_cells must be a positive integer")
+        if resource_config is not None and not isinstance(
+            resource_config, ResourceGridConfig
+        ):
+            raise ValueError("resource_config must be a ResourceGridConfig or None")
+        if cost_config is not None and not isinstance(cost_config, EnergyCostConfig):
+            raise ValueError("cost_config must be an EnergyCostConfig or None")
 
         self.max_cells = int(max_cells)
-        self._energy_max = float(initial_energy)
+        self._initial_energy = init_energy
+        self._energy_max = max_energy
+        self.resource_grid = (
+            None if resource_config is None else ResourceGrid(resource_config)
+        )
+        self.cost_config = (
+            EnergyCostConfig() if cost_config is None else cost_config
+        )
         self.root_agent = LifecycleAgent(
             genome,
             agent_order=0,
@@ -311,6 +552,22 @@ class SharedLifecycleWorld(World):
             profile_one_contraction_slot=profile_one_contraction_slot,
         )
         self.events: list[dict] = []
+        self.balance_history: list[dict] = []
+        self._initial_resource = (
+            0.0 if self.resource_grid is None else self.resource_grid.total_resource
+        )
+        self._cumulative_totals: dict[str, float] = {
+            "regenerated": 0.0,
+            "intake": 0.0,
+            "maintenance_due": 0.0,
+            "maintenance_paid": 0.0,
+            "maintenance_shortfall": 0.0,
+            "action_due": 0.0,
+            "action_paid": 0.0,
+            "action_shortfall": 0.0,
+            "bud_cost_paid": 0.0,
+            "reproduce_cost_paid": 0.0,
+        }
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
         self.failed = False
@@ -335,7 +592,7 @@ class SharedLifecycleWorld(World):
             0,
             (0.0, 0.0),
             (0.0, 0.0),
-            self._energy_max,
+            self._initial_energy,
             (0.0, 0.0),
             is_seed=True,
         )
@@ -446,6 +703,20 @@ class SharedLifecycleWorld(World):
     def apply_reproduce(self, parent: _LifecycleCell, value) -> None:
         self._reserve_spawn("reproduce", parent, value)
 
+    @property
+    def cumulative_balance(self) -> dict:
+        return {
+            "initial_energy": self._initial_energy,
+            "initial_resource": self._initial_resource,
+            "current_resource": (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_resource
+            ),
+            "current_cell_energy": float(sum(float(c.energy) for c in self.cells)),
+            **self._cumulative_totals,
+        }
+
     def _reserve_spawn(
         self,
         kind: Literal["bud", "reproduce"],
@@ -459,6 +730,25 @@ class SharedLifecycleWorld(World):
             )
         if vector[0] <= 0.5:
             return
+        cost = (
+            self.cost_config.bud_cost
+            if kind == "bud"
+            else self.cost_config.reproduce_cost
+        )
+        required_energy = (
+            self.cost_config.bud_cost
+            if kind == "bud"
+            else float(self.cost_config.reproduce_min_energy)
+        )
+        max_intake = (
+            0.0
+            if self.resource_grid is None
+            else self.resource_grid.config.max_intake_per_cell
+        )
+        max_possible_energy = (
+            min(self._energy_max, float(parent.energy) + max_intake)
+            - self.cost_config.maintenance_cost
+        )
         reason = None
         if kind == "bud":
             degree = sum(
@@ -466,15 +756,15 @@ class SharedLifecycleWorld(World):
             )
             if degree >= 4:
                 reason = "degree_limit"
-        if reason is None and parent.energy < 1:
+        if reason is None and max_possible_energy < required_energy:
             reason = "energy_limit"
-        if reason is None and len(self.cells) + len(self.pending_spawns) >= self.max_cells:
+        if reason is None and len(self.cells) >= self.max_cells:
             reason = "cell_limit"
         scale = float(np.max(np.abs(vector[1:])))
         if reason is None and scale == 0:
             reason = "zero_direction"
         if reason is not None:
-            self._spawn_event(kind, "rejected", parent, reason=reason, spent_cost=0)
+            self._spawn_event(kind, "rejected", parent, reason=reason, spent_cost=0.0)
             return
         direction = vector[1:] / scale
         direction /= np.hypot(*direction)
@@ -483,6 +773,8 @@ class SharedLifecycleWorld(World):
             parent.id,
             (float(direction[0]), float(direction[1])),
             float(parent.energy),
+            reserved_cost=cost,
+            required_energy=required_energy,
         )
         self.pending_spawns.append(reservation)
         self._spawn_event(
@@ -490,14 +782,14 @@ class SharedLifecycleWorld(World):
             "reserved",
             parent,
             offset=list(reservation.offset),
-            reserved_cost=1,
+            reserved_cost=cost,
             energy_before=reservation.energy_before,
         )
 
-    def _finish_spawn(self, reservation: _SpawnReservation) -> None:
+    def _finish_spawn(self, reservation: _SpawnReservation) -> float:
         parent = next(c for c in self.cells if c.id == reservation.parent_id)
         parent_agent: LifecycleAgent = self.agents[parent.agent_id]
-        if float(parent.energy) < reservation.reserved_cost:
+        if float(parent.energy) < reservation.required_energy:
             self._spawn_event(
                 reservation.kind,
                 "rejected",
@@ -505,10 +797,23 @@ class SharedLifecycleWorld(World):
                 at_end=True,
                 reason="energy_limit",
                 offset=list(reservation.offset),
-                reserved_cost=1,
-                spent_cost=0,
+                reserved_cost=reservation.reserved_cost,
+                spent_cost=0.0,
             )
-            return
+            return 0.0
+
+        if len(self.cells) >= self.max_cells:
+            self._spawn_event(
+                reservation.kind,
+                "rejected",
+                parent,
+                at_end=True,
+                reason="cell_limit",
+                offset=list(reservation.offset),
+                reserved_cost=reservation.reserved_cost,
+                spent_cost=0.0,
+            )
+            return 0.0
 
         offset = np.asarray(reservation.offset)
         position = parent.position + offset
@@ -529,10 +834,10 @@ class SharedLifecycleWorld(World):
                     other_id=other.id,
                     overlap=overlap,
                     offset=list(reservation.offset),
-                    reserved_cost=1,
-                    spent_cost=0,
+                    reserved_cost=reservation.reserved_cost,
+                    spent_cost=0.0,
                 )
-                return
+                return 0.0
 
         energy_before = float(parent.energy)
         energy = (energy_before - reservation.reserved_cost) / 2.0
@@ -573,11 +878,11 @@ class SharedLifecycleWorld(World):
                 velocity=child.velocity.tolist(),
                 development_position=list(child.development_position),
                 energy_before=energy_before,
-                spent_cost=1,
+                spent_cost=reservation.reserved_cost,
                 parent_energy=energy,
                 child_energy=energy,
             )
-            return
+            return float(reservation.reserved_cost)
 
         child_agent = parent_agent.inherit_offspring(self._next_agent_order)
         child = self._new_cell(
@@ -614,10 +919,43 @@ class SharedLifecycleWorld(World):
             velocity=child.velocity.tolist(),
             development_position=list(child.development_position),
             energy_before=energy_before,
-            spent_cost=1,
+            spent_cost=reservation.reserved_cost,
             parent_energy=energy,
             child_energy=energy,
         )
+        return float(reservation.reserved_cost)
+
+    def _apply_metabolism(self) -> dict[str, float]:
+        totals = {
+            "maintenance_due": 0.0,
+            "maintenance_paid": 0.0,
+            "maintenance_shortfall": 0.0,
+            "action_due": 0.0,
+            "action_paid": 0.0,
+            "action_shortfall": 0.0,
+        }
+        maint_due = self.cost_config.maintenance_cost
+        action_rate = self.cost_config.contraction_cost_rate
+        for cell in self.cells:
+            energy = float(cell.energy)
+            maint_paid = min(energy, maint_due)
+            maint_shortfall = maint_due - maint_paid
+            energy = max(0.0, energy - maint_paid)
+
+            applied = abs(float(self._applied_commands.get(cell.id, 0.0)))
+            action_due = action_rate * applied
+            action_paid = min(energy, action_due)
+            action_shortfall = action_due - action_paid
+            energy = max(0.0, energy - action_paid)
+
+            cell.energy = energy
+            totals["maintenance_due"] += maint_due
+            totals["maintenance_paid"] += maint_paid
+            totals["maintenance_shortfall"] += maint_shortfall
+            totals["action_due"] += action_due
+            totals["action_paid"] += action_paid
+            totals["action_shortfall"] += action_shortfall
+        return totals
 
     def _validate_state(self) -> None:
         if self.pending_spawns:
@@ -669,6 +1007,8 @@ class SharedLifecycleWorld(World):
                 raise ValueError(
                     f"bond crosses or escapes agent boundary: {bond.first}-{bond.second}"
                 )
+        if self.resource_grid is not None:
+            self.resource_grid.validate()
         self.physics_solver.inspect(self.cells)
 
     def _control_commands(self) -> dict[str, float]:
@@ -732,16 +1072,70 @@ class SharedLifecycleWorld(World):
         try:
             self._check_deadline()
             self._validate_state()
+            resource_before = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_resource
+            )
+            cell_energy_before = float(sum(float(c.energy) for c in self.cells))
             self.cells.sort(key=lambda c: c.birth_order)
             super().step()
-            # A control interval is complete only after spawns are finalized.
+            # A control interval is complete only after intake, metabolism, spawns,
+            # and resource regeneration finish.
             self.time = start
+            self._phase = "intake"
+            self._check_deadline()
+            intake = 0.0
+            if self.resource_grid is not None:
+                intake, _ = self.resource_grid.harvest(self.cells)
+                self._cumulative_totals["intake"] += intake
+            self._phase = "metabolism"
+            self._check_deadline()
+            metabolism = self._apply_metabolism()
+            for key, amount in metabolism.items():
+                self._cumulative_totals[key] += amount
             self._phase = "spawn"
+            bud_cost_paid = 0.0
+            reproduce_cost_paid = 0.0
             while self.pending_spawns:
                 self._check_deadline()
-                self._finish_spawn(self.pending_spawns[0])
+                reservation = self.pending_spawns[0]
+                paid = self._finish_spawn(reservation)
+                if reservation.kind == "bud":
+                    bud_cost_paid += paid
+                    self._cumulative_totals["bud_cost_paid"] += paid
+                else:
+                    reproduce_cost_paid += paid
+                    self._cumulative_totals["reproduce_cost_paid"] += paid
                 self.pending_spawns.pop(0)
+            self._phase = "regeneration"
             self._check_deadline()
+            regenerated = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.regenerate()
+            )
+            self._cumulative_totals["regenerated"] += regenerated
+            self._check_deadline()
+            resource_after = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_resource
+            )
+            cell_energy_after = float(sum(float(c.energy) for c in self.cells))
+            interval_balance = {
+                "control_interval": start,
+                "resource_before": resource_before,
+                "resource_after": resource_after,
+                "regenerated": regenerated,
+                "intake": intake,
+                "cell_energy_before": cell_energy_before,
+                "cell_energy_after": cell_energy_after,
+                **metabolism,
+                "bud_cost_paid": bud_cost_paid,
+                "reproduce_cost_paid": reproduce_cost_paid,
+            }
+            self.balance_history.append(interval_balance)
             self.time = start + 1
             self.last_completed_snapshot = self.snapshot()
         except (ValueError, FloatingPointError, TypeError, TimeoutError) as exc:
@@ -758,8 +1152,8 @@ class SharedLifecycleWorld(World):
                     parent,
                     reason="rollout_failure",
                     offset=list(reservation.offset),
-                    reserved_cost=1,
-                    spent_cost=0,
+                    reserved_cost=reservation.reserved_cost,
+                    spent_cost=0.0,
                     time=failure_time,
                 )
             self.pending_spawns.clear()
@@ -853,4 +1247,11 @@ class SharedLifecycleWorld(World):
                     self.physics_solver.bonds, key=lambda b: (b.first, b.second)
                 )
             ],
+            "resources": (
+                None if self.resource_grid is None else self.resource_grid.snapshot()
+            ),
+            "last_interval_balance": (
+                None if not self.balance_history else dict(self.balance_history[-1])
+            ),
+            "cumulative_balance": self.cumulative_balance,
         }
