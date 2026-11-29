@@ -132,5 +132,61 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（673 passed、回帰なし）
 - **限界:** 上記テストは手組の診断用 CPPN による収支保存・機構確認であり、死亡処理や自律生態・進化の証拠ではない。
 
+---
+
+## P5-03: Agent membership と death cleanup の一貫化
+
+**状態:** 承認済み（P5-03）  
+**問い:** Cell の死亡（餓死・寿命）、一部 Cell 死亡時の bond／未実行予約／参照の後始末、全 Cell 喪失時の Agent 消滅と子孫 Agent の独立存続、および絶滅状態を、物理・イベントログ・収支台帳・系統集計の間で矛盾なく決定論的に維持できるか。  
+**証拠レベル:** 機構確認および所有権・物理・収支・集計の一貫性検証（進化や生態維持の証拠ではない）。
+
+### 既存互換と `DeathConfig`
+
+- **既存互換:** `SharedLifecycleWorld(..., death_config=None)`（既定 `None`）は死亡なしとし、P5-01 / P5-02 の既存テストと完全互換を維持する。
+- **`DeathConfig`:** `kill_at_zero_energy: bool = True`、`max_age: int | None = None`（指定時は正の整数 `>= 1`、`cell.age >= max_age` で寿命死）。`kill_at_zero_energy=False` かつ `max_age is None` は無効な設定として明示的に拒否する（死亡無効は `death_config=None` を使う）。
+- **選定理由と退けた代替案:**
+  - `energy <= 0`（餓死）を基本としつつ、静的な省エネ占有との比較・世代交代条件のために任意の `max_age` を opt-in 可能とした。
+  - 残余エネルギーは死骸還流せず `death_energy_lost` として散逸計上する（死骸からの物質循環は `doc\roadmap_ja.md` の長期ブランチ対象）。
+  - 一部 Cell 死亡時は死亡 Cell とその接続 bond・未実行予約・参照のみ除去し、残存 Cell は bond が分断されても同一 Agent のまま存続する（非連結断片の連鎖消滅や勝手な別 Agent 化は P5-04 の身体境界論点および種 Cell 再発生契約に反するため採用しなかった）。
+
+### 1制御区間の更新順と Death & Cleanup 規則
+
+更新順を `Control` → `Physics` → `Intake` → `Metabolism` → **`Death & Cleanup`** → `Spawn finalization` → `Regeneration` とする。
+
+- **死亡判定（`birth_order` 昇順）:** `kill_at_zero_energy` 有効かつ `cell.energy <= 0.0` なら `"energy_depleted"`、`max_age is not None` かつ `cell.age >= max_age` なら `"max_age"`。両方同時なら主因 `reason="energy_depleted"`、併記 `reasons=["energy_depleted", "max_age"]`。
+- **予約キャンセル:** 死亡 Cell を親とする未実行 `pending_spawns` は `status="rejected", reason="parent_dead", spent_cost=0.0` としてイベント記録し、予約キューから除外する。
+- **物理・参照・帰属 cleanup:**
+  - 死亡 Cell を含む全 `PhysicalBond` を除去して `InertialPhysicsSolver` を再構築する（dangling bond を残さない）。
+  - 生存 Cell の `conn_out` から死亡 Cell ID を除去し、死亡 Cell 自身の `conn_out` も空化する。`_applied_commands` から死亡 Cell ID を削除する。
+  - `self.cells` と所属 `agent.cells` から除去する。
+  - 死亡 Cell の残余エネルギーを `death_energy_lost` へ計上する（区間・累計とも即時更新）。
+  - `event: "cell_death"` を記録する（`agent_id`, `cell_id`, `is_seed`, `age`, `energy_lost`, `reason`, `reasons`, `control_interval`, `time`）。
+- **Agent 消滅と系統履歴（`agent_order` 昇順）:**
+  - 所属 Cell が 0 になった Agent を active な `self.agents` から除去し、`event: "agent_death"`（`agent_id`, `parent_agent_id`, `generation`, `control_interval`, `death_control_interval`, `time`, `last_cell_id`）を記録する。
+  - 誕生・消滅を含む全 Agent の系統情報は `agent_lineage` に保持し、子孫 Agent は親 Agent の消滅に影響されず独立存続する。`birth_control_interval` は誕生イベントが発生した制御区間番号（初期 root Agent は `0`、区間 `k` 末の `agent_birth` で誕生した子孫は `k` で区間 `k+1` から活動）を記録する。
+  - `_validate_state()` は active な `self.agents` に空の Agent が残っていないこと、`self.agents` と `agent_lineage` の `alive=True` 集合が一致すること、および dangling な `PhysicalBond` / `conn_out` がないことを検査する。
+  - `max_cells` 満杯時の早期 `cell_limit` 拒否は Control 時点の `len(cells)` 基準であり、同一区間の Death フェーズで空いた枠は次区間から利用できる。
+- **絶滅（`extinct`）の扱い:** 全 Cell 喪失（`len(self.cells) == 0`）はエラー（`failed=True`）ではなく正常な生態結果（`extinct=True`）とし、後続 `step()` でも資源再生・収支記録・`snapshot()` が継続できる。
+
+### 収支保存則の更新
+
+- **環境収支:** $\text{resource\_after} - \text{resource\_before} = \text{regenerated} - \text{intake}$（不変）
+- **Cell 群収支:** $\text{cell\_energy\_after} - \text{cell\_energy\_before} = \text{intake} - \text{maintenance\_paid} - \text{action\_paid} - \text{bud\_cost\_paid} - \text{reproduce\_cost\_paid} - \text{death\_energy\_lost}$
+
+### 対象外（後続タスクへ残す項目）
+
+- 身体境界と子孫の物理分離・接触・通信の一般規則（P5-04）
+- 死骸からの物質循環（長期ブランチ）
+- 生殖時変異と外部順位選択なしの有限生態実験（P5-05）
+
+### 実装と検証結果（P5-03）
+
+- **実装:** `simulation\shared_lifecycle.py`（`DeathConfig`、`SharedLifecycleWorld` の `death` フェーズ・未実行予約キャンセル・bond／`conn_out`／`_applied_commands`／`agents` cleanup・`agent_lineage` 保持・`extinct` 継続・`death_energy_lost` 台帳計上・`_validate_state()` の空 Agent／lineage 不整合／dangling `conn_out` 検証）
+- **テスト:** `tests\test_shared_lifecycle.py`（P5-03 分 8 件追加、計 30 件の決定論的テスト: `DeathConfig` 検証、餓死＋予約 `parent_dead` 拒否＋絶滅後の資源再生継続、V 字多細胞の中央死亡による bond 分断と残存 Agent 維持、親 Agent 死亡後の子孫独立存続と `agent_death`／`parent_dead`、独立 2 World 再現性と空幽霊 Agent 検出、餓死＋`max_age` 同時発生と `max_age` 単独モード、3 Cell 直鎖の端死亡での生存 bond／`conn_out` 保持と dangling `conn_out`／lineage 不整合検出、同区間内死亡直後の spawn 失敗での収支保存と複数 Cell／複数 Agent 同時死亡順）
+- **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（681 passed、回帰なし）
+- **限界:** 上記テストは手組の診断用 CPPN による死亡・cleanup・所有権整合性の機構確認であり、身体境界の一般規則（P5-04）や自律生態実験（P5-05）の証拠ではない。
+
+
+
 
 

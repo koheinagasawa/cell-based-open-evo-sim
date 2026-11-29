@@ -246,6 +246,24 @@ class EnergyCostConfig:
         object.__setattr__(self, "reproduce_min_energy", min_energy)
 
 
+@dataclass(frozen=True)
+class DeathConfig:
+    """Opt-in cell death rules for starvation and optional maximum age."""
+
+    kill_at_zero_energy: bool = True
+    max_age: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kill_at_zero_energy, bool):
+            raise ValueError("kill_at_zero_energy must be a boolean")
+        if self.max_age is not None:
+            object.__setattr__(
+                self, "max_age", _require_positive_int(self.max_age, "max_age")
+            )
+        if not self.kill_at_zero_energy and self.max_age is None:
+            raise ValueError("DeathConfig requires at least one death condition")
+
+
 class SharedLifecycleInterpreter(SlotBasedInterpreter):
     """Map an 11-element Raw Vector to State, bud, contraction, and reproduce."""
 
@@ -493,6 +511,7 @@ class SharedLifecycleWorld(World):
         max_cells: int = 64,
         resource_config: ResourceGridConfig | None = None,
         cost_config: EnergyCostConfig | None = None,
+        death_config: DeathConfig | None = None,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -533,6 +552,8 @@ class SharedLifecycleWorld(World):
             raise ValueError("resource_config must be a ResourceGridConfig or None")
         if cost_config is not None and not isinstance(cost_config, EnergyCostConfig):
             raise ValueError("cost_config must be an EnergyCostConfig or None")
+        if death_config is not None and not isinstance(death_config, DeathConfig):
+            raise ValueError("death_config must be a DeathConfig or None")
 
         self.max_cells = int(max_cells)
         self._initial_energy = init_energy
@@ -543,6 +564,7 @@ class SharedLifecycleWorld(World):
         self.cost_config = (
             EnergyCostConfig() if cost_config is None else cost_config
         )
+        self.death_config = death_config
         self.root_agent = LifecycleAgent(
             genome,
             agent_order=0,
@@ -553,6 +575,8 @@ class SharedLifecycleWorld(World):
         )
         self.events: list[dict] = []
         self.balance_history: list[dict] = []
+        self._agent_lineage: dict[str, dict] = {}
+        self._register_agent_lineage(self.root_agent, birth_control_interval=0)
         self._initial_resource = (
             0.0 if self.resource_grid is None else self.resource_grid.total_resource
         )
@@ -567,6 +591,7 @@ class SharedLifecycleWorld(World):
             "action_shortfall": 0.0,
             "bud_cost_paid": 0.0,
             "reproduce_cost_paid": 0.0,
+            "death_energy_lost": 0.0,
         }
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
@@ -702,6 +727,35 @@ class SharedLifecycleWorld(World):
 
     def apply_reproduce(self, parent: _LifecycleCell, value) -> None:
         self._reserve_spawn("reproduce", parent, value)
+
+    def _register_agent_lineage(
+        self, agent: LifecycleAgent, *, birth_control_interval: int
+    ) -> None:
+        self._agent_lineage[agent.id] = {
+            "id": agent.id,
+            "agent_order": agent.agent_order,
+            "parent_agent_id": agent.parent_agent_id,
+            "generation": agent.generation,
+            "birth_control_interval": int(birth_control_interval),
+            "birth_profile": agent.birth_profile,
+            "profile_one_contraction_slot": agent.profile_one_contraction_slot,
+            "alive": True,
+            "death_control_interval": None,
+            "last_cell_id": None,
+        }
+
+    @property
+    def extinct(self) -> bool:
+        return len(self.cells) == 0
+
+    @property
+    def agent_lineage(self) -> list[dict]:
+        return [
+            dict(entry)
+            for entry in sorted(
+                self._agent_lineage.values(), key=lambda e: e["agent_order"]
+            )
+        ]
 
     @property
     def cumulative_balance(self) -> dict:
@@ -901,6 +955,7 @@ class SharedLifecycleWorld(World):
         parent.energy = energy
         child_agent.cells.append(child)
         self.agents[child_agent.id] = child_agent
+        self._register_agent_lineage(child_agent, birth_control_interval=self.time)
         self.add_cell(child)
         self._next_birth_order += 1
         self._next_agent_order += 1
@@ -957,6 +1012,113 @@ class SharedLifecycleWorld(World):
             totals["action_shortfall"] += action_shortfall
         return totals
 
+    def _apply_deaths(self) -> float:
+        if self.death_config is None or not self.cells:
+            return 0.0
+        dying: list[tuple[_LifecycleCell, list[str]]] = []
+        for cell in sorted(self.cells, key=lambda c: c.birth_order):
+            reasons: list[str] = []
+            if self.death_config.kill_at_zero_energy and float(cell.energy) <= 0.0:
+                reasons.append("energy_depleted")
+            if (
+                self.death_config.max_age is not None
+                and cell.age >= self.death_config.max_age
+            ):
+                reasons.append("max_age")
+            if reasons:
+                dying.append((cell, reasons))
+        if not dying:
+            return 0.0
+
+        dying_by_id = {cell.id: cell for cell, _ in dying}
+        dying_ids = set(dying_by_id)
+
+        remaining_spawns: list[_SpawnReservation] = []
+        for reservation in self.pending_spawns:
+            if reservation.parent_id in dying_ids:
+                parent = dying_by_id[reservation.parent_id]
+                self._spawn_event(
+                    reservation.kind,
+                    "rejected",
+                    parent,
+                    at_end=True,
+                    reason="parent_dead",
+                    offset=list(reservation.offset),
+                    reserved_cost=reservation.reserved_cost,
+                    spent_cost=0.0,
+                )
+            else:
+                remaining_spawns.append(reservation)
+        self.pending_spawns = remaining_spawns
+
+        death_energy_lost = 0.0
+        last_dead_cell_by_agent: dict[str, str] = {}
+        for cell, reasons in dying:
+            lost = float(cell.energy)
+            death_energy_lost += lost
+            cell.energy = 0.0
+            cell.conn_out.clear()
+            self._applied_commands.pop(cell.id, None)
+            last_dead_cell_by_agent[cell.agent_id] = cell.id
+            self.events.append(
+                {
+                    "event": "cell_death",
+                    "agent_id": cell.agent_id,
+                    "cell_id": cell.id,
+                    "is_seed": cell.is_seed,
+                    "age": cell.age,
+                    "energy_lost": lost,
+                    "reason": reasons[0],
+                    "reasons": list(reasons),
+                    "control_interval": self.time,
+                    "time": (self.time + 1) * 0.1,
+                }
+            )
+
+        self.cells = [c for c in self.cells if c.id not in dying_ids]
+        for cell in self.cells:
+            for dead_id in dying_ids:
+                cell.conn_out.pop(dead_id, None)
+        for agent in self.agents.values():
+            agent.cells = [c for c in agent.cells if c.id not in dying_ids]
+
+        surviving_bonds = tuple(
+            b
+            for b in self.physics_solver.bonds
+            if b.first not in dying_ids and b.second not in dying_ids
+        )
+        if len(surviving_bonds) != len(self.physics_solver.bonds):
+            self.physics_solver = InertialPhysicsSolver(
+                surviving_bonds, config=self.physics_solver.config
+            )
+
+        empty_agents = sorted(
+            (a for a in self.agents.values() if not a.cells),
+            key=lambda a: a.agent_order,
+        )
+        for agent in empty_agents:
+            del self.agents[agent.id]
+            last_cell_id = last_dead_cell_by_agent.get(agent.id)
+            lineage_entry = self._agent_lineage[agent.id]
+            lineage_entry["alive"] = False
+            lineage_entry["death_control_interval"] = self.time
+            lineage_entry["last_cell_id"] = last_cell_id
+            self.events.append(
+                {
+                    "event": "agent_death",
+                    "agent_id": agent.id,
+                    "parent_agent_id": agent.parent_agent_id,
+                    "generation": agent.generation,
+                    "control_interval": self.time,
+                    "death_control_interval": self.time,
+                    "time": (self.time + 1) * 0.1,
+                    "last_cell_id": last_cell_id,
+                }
+            )
+
+        self._cumulative_totals["death_energy_lost"] += death_energy_lost
+        return death_energy_lost
+
     def _validate_state(self) -> None:
         if self.pending_spawns:
             raise ValueError("pending spawns remained from an earlier interval")
@@ -965,6 +1127,10 @@ class SharedLifecycleWorld(World):
         for agent_id, agent in self.agents.items():
             if agent.id != agent_id:
                 raise ValueError("Agent registry key and Agent id differ")
+            if not agent.cells:
+                raise ValueError(
+                    f"active agent has empty cell membership: {agent_id}"
+                )
             agent_orders.append(agent.agent_order)
             for cell in agent.cells:
                 if cell.agent_id != agent_id:
@@ -972,6 +1138,11 @@ class SharedLifecycleWorld(World):
                 member_ids.append(id(cell))
         if len(set(agent_orders)) != len(agent_orders):
             raise ValueError("duplicate agent order")
+        alive_in_lineage = {
+            aid for aid, entry in self._agent_lineage.items() if entry["alive"]
+        }
+        if alive_in_lineage != set(self.agents):
+            raise ValueError("Agent lineage and active agent registry differ")
         if len(member_ids) != len(set(member_ids)) or len(member_ids) != len(
             self.cells
         ) or set(member_ids) != {id(c) for c in self.cells}:
@@ -998,6 +1169,12 @@ class SharedLifecycleWorld(World):
             ):
                 raise ValueError(f"invalid shared-lifecycle cell: {cell.id}")
             cell_agents[cell.id] = cell.agent_id
+        for cell in self.cells:
+            for dst_id in cell.conn_out:
+                if dst_id not in cell_agents:
+                    raise ValueError(
+                        f"dangling conn_out reference from {cell.id}: {dst_id}"
+                    )
         for bond in self.physics_solver.bonds:
             if (
                 bond.first not in cell_agents
@@ -1094,6 +1271,9 @@ class SharedLifecycleWorld(World):
             metabolism = self._apply_metabolism()
             for key, amount in metabolism.items():
                 self._cumulative_totals[key] += amount
+            self._phase = "death"
+            self._check_deadline()
+            death_energy_lost = self._apply_deaths()
             self._phase = "spawn"
             bud_cost_paid = 0.0
             reproduce_cost_paid = 0.0
@@ -1134,6 +1314,7 @@ class SharedLifecycleWorld(World):
                 **metabolism,
                 "bud_cost_paid": bud_cost_paid,
                 "reproduce_cost_paid": reproduce_cost_paid,
+                "death_energy_lost": death_energy_lost,
             }
             self.balance_history.append(interval_balance)
             self.time = start + 1
@@ -1203,6 +1384,9 @@ class SharedLifecycleWorld(World):
             "physics_steps": self.physics_steps,
             "seed": self.seed,
             "drive_off": self.drive_off,
+            "extinct": self.extinct,
+            "active_agent_count": len(self.agents),
+            "dead_agent_count": len(self._agent_lineage) - len(self.agents),
             "physics_diagnostics": dict(self._interval_diagnostics),
             "agents": [
                 {
@@ -1218,6 +1402,7 @@ class SharedLifecycleWorld(World):
                 }
                 for agent in ordered_agents
             ],
+            "agent_lineage": self.agent_lineage,
             "cells": [
                 {
                     "id": c.id,

@@ -4,6 +4,7 @@ import pytest
 from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
 from simulation.physics.inertial import PhysicalBond
 from simulation.shared_lifecycle import (
+    DeathConfig,
     EnergyCostConfig,
     LifecycleAgent,
     ResourceGrid,
@@ -524,6 +525,7 @@ def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
             - entry["action_paid"]
             - entry["bud_cost_paid"]
             - entry["reproduce_cost_paid"]
+            - entry.get("death_energy_lost", 0.0)
         )
         assert cell_delta == pytest.approx(expected_cell_delta, abs=1e-9)
 
@@ -536,7 +538,8 @@ def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
         - cum["maintenance_paid"]
         - cum["action_paid"]
         - cum["bud_cost_paid"]
-        - cum["reproduce_cost_paid"],
+        - cum["reproduce_cost_paid"]
+        - cum.get("death_energy_lost", 0.0),
         abs=1e-9,
     )
 
@@ -1058,6 +1061,488 @@ def test_out_of_bounds_world_step_default_compatibility_and_rounding_conservatio
     assert taken <= before_res
     assert (before_res - grid.total_resource) == pytest.approx(taken, abs=1e-15)
     assert (c.energy - 9.0) == pytest.approx(taken, abs=1e-15)
+
+
+def test_death_config_validation():
+    with pytest.raises(ValueError, match="kill_at_zero_energy"):
+        DeathConfig(kill_at_zero_energy="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_age"):
+        DeathConfig(max_age=0)
+    with pytest.raises(ValueError, match="max_age"):
+        DeathConfig(max_age=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least one death condition"):
+        DeathConfig(kill_at_zero_energy=False, max_age=None)
+
+    g = make_lifecycle_genome()
+    with pytest.raises(ValueError, match="death_config"):
+        SharedLifecycleWorld(g, death_config="invalid")  # type: ignore[arg-type]
+
+
+def test_starvation_kills_cell_cancels_pending_spawn_and_continues_after_extinction():
+    # Cell has energy=1.0, maintenance=0.6, contraction_cost=0.6 (contraction=1.0).
+    # It reserves a bud (optimistic energy 1.0 - 0.6 = 0.4 < 1.0 -> use bud_cost=0.3
+    # so reservation succeeds, then action cost drains energy to 0.0 -> dies before spawn).
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        contraction=1.0,
+    )
+    res_cfg = ResourceGridConfig(
+        width=3,
+        height=3,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=0.0,
+        initial_fill=0.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.6,
+        contraction_cost_rate=0.6,
+        bud_cost=0.3,
+    )
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=1.0,
+        energy_max=5.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True),
+    )
+
+    world.step()
+
+    assert world.failed is False
+    assert world.extinct is True
+    assert world.cells == []
+    assert world.agents == {}
+    assert world.physics_solver.bonds == ()
+
+    # Pending bud reservation must be rejected as parent_dead with 0 spent cost.
+    bud_rej = events_by(world, "bud", "rejected")
+    assert len(bud_rej) == 1
+    assert bud_rej[0]["reason"] == "parent_dead"
+    assert bud_rej[0]["spent_cost"] == 0.0
+
+    # cell_death and agent_death events recorded consistently.
+    cell_deaths = [e for e in world.events if e["event"] == "cell_death"]
+    agent_deaths = [e for e in world.events if e["event"] == "agent_death"]
+    assert len(cell_deaths) == 1
+    assert cell_deaths[0]["cell_id"] == "cell-000000"
+    assert cell_deaths[0]["agent_id"] == "agent-000000"
+    assert cell_deaths[0]["reason"] == "energy_depleted"
+    assert cell_deaths[0]["reasons"] == ["energy_depleted"]
+    assert cell_deaths[0]["energy_lost"] == pytest.approx(0.0)
+    assert len(agent_deaths) == 1
+    assert agent_deaths[0]["agent_id"] == "agent-000000"
+    assert agent_deaths[0]["last_cell_id"] == "cell-000000"
+    assert agent_deaths[0]["death_control_interval"] == 0
+
+    snap = world.snapshot()
+    assert snap["extinct"] is True
+    assert snap["active_agent_count"] == 0
+    assert snap["dead_agent_count"] == 1
+    assert len(snap["agent_lineage"]) == 1
+    assert snap["agent_lineage"][0]["alive"] is False
+    assert snap["agent_lineage"][0]["death_control_interval"] == 0
+    assert_balance_conservation(world)
+
+    # Stepping after extinction must succeed cleanly and keep regenerating resources.
+    res_before = world.resource_grid.total_resource
+    world.step()
+    assert world.failed is False
+    assert world.extinct is True
+    assert world.time == 2
+    assert world.resource_grid.total_resource > res_before
+    assert_balance_conservation(world)
+
+
+def test_partial_multicell_death_cleans_bonds_and_preserves_agent_membership():
+    # Build a 3-cell chain: c0 -- c1 -- c2 within agent-000000.
+    # Then kill the middle cell c1 via max_age? Better: kill c0 (oldest) via max_age=3
+    # where c0 is bonded to c1 and c2 (star/V shape: c1 -- c0 -- c2) so removing c0
+    # splits the bond graph into two disconnected surviving cells c1 and c2!
+    g_right = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(0.0, 0.0),
+        state_biases=(0.0, 0.0, 0.0, 0.0),
+        connections=(ConnectionGene(2, 23, 1.0), ConnectionGene(3, 24, 1.0)),
+    )
+    world = SharedLifecycleWorld(
+        g_right,
+        seed=0,
+        initial_energy=20.0,
+        energy_max=20.0,
+        cost_config=EnergyCostConfig(maintenance_cost=0.0, bud_cost=1.0),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=3),
+    )
+    c0 = world.cells[0]
+    # Step 1: c0 buds c1 to +x (c0 age becomes 1, c1 age 0).
+    c0.state[0] = 1.0
+    world.step()
+    assert len(world.cells) == 2
+    c1 = world.cells[1]
+
+    # Step 2: c0 buds c2 to -x (c0 age becomes 2, c1 age 1, c2 age 0).
+    c0.state[0] = -1.0
+    c1.state[0] = 0.0
+    world.step()
+    assert len(world.cells) == 3
+    c2 = world.cells[2]
+    # Add a legacy message link to verify conn_out cleanup as well.
+    c1.conn_out[c0.id] = 1.0
+    c2.conn_out[c0.id] = 0.5
+    c0.conn_out[c1.id] = 1.0
+    assert len(world.physics_solver.bonds) == 2
+
+    # Step 3: c0 reaches age 3 == max_age and dies; c1 (age 2) and c2 (age 1) survive.
+    c0.state[0] = 0.0
+    c1.state[0] = 0.0
+    c2.state[0] = 0.0
+    c0_energy_before_death = float(c0.energy)
+    world.step()
+
+    assert world.extinct is False
+    assert [c.id for c in world.cells] == [c1.id, c2.id]
+    assert list(world.agents.keys()) == ["agent-000000"]
+    assert [c.id for c in world.agents["agent-000000"].cells] == [c1.id, c2.id]
+    # Both incident bonds (c0-c1 and c0-c2) removed; no dangling bonds remain.
+    assert world.physics_solver.bonds == ()
+    assert c0.id not in c1.conn_out
+    assert c0.id not in c2.conn_out
+    assert c0.conn_out == {}
+
+    # Remaining energy of c0 recorded explicitly as death_energy_lost; conservation holds.
+    assert world.balance_history[-1]["death_energy_lost"] == pytest.approx(
+        c0_energy_before_death
+    )
+    assert world.cumulative_balance["death_energy_lost"] == pytest.approx(
+        c0_energy_before_death
+    )
+    assert_balance_conservation(world)
+
+    # Surviving disconnected cells of the same agent can continue stepping cleanly.
+    world.step()
+    assert world.failed is False
+    assert_balance_conservation(world)
+
+
+def test_parent_agent_death_does_not_harm_independent_offspring_agent():
+    # Step 1: root agent (age 0->1) reproduces offspring agent-000001 (age 0).
+    # Step 2: root agent reaches max_age=2 and dies (agent_death), while offspring
+    # (age 1) survives and independently reproduces generation-2 grandchild.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(0.0, 1.0))
+    world = SharedLifecycleWorld(
+        g,
+        seed=9,
+        initial_energy=20.0,
+        energy_max=20.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=4.0,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=2),
+    )
+
+    world.step()
+    assert sorted(world.agents.keys()) == ["agent-000000", "agent-000001"]
+
+    world.step()
+    # Root agent died at age 2 (its pending reproduce was cancelled with parent_dead),
+    # while agent-000001 survived at age 1 and spawned agent-000002!
+    assert "agent-000000" not in world.agents
+    assert "agent-000001" in world.agents
+    assert "agent-000002" in world.agents
+    assert world.agents["agent-000002"].parent_agent_id == "agent-000001"
+    assert world.agents["agent-000002"].generation == 2
+
+    agent_deaths = [e for e in world.events if e["event"] == "agent_death"]
+    assert len(agent_deaths) == 1
+    assert agent_deaths[0]["agent_id"] == "agent-000000"
+    assert agent_deaths[0]["generation"] == 0
+    assert agent_deaths[0]["control_interval"] == 1
+    assert agent_deaths[0]["death_control_interval"] == 1
+    root_repro_rejected = [
+        e
+        for e in events_by(world, "agent_birth", "rejected")
+        if e["parent_cell_id"] == "cell-000000" and e["reason"] == "parent_dead"
+    ]
+    assert len(root_repro_rejected) == 1
+    assert root_repro_rejected[0]["spent_cost"] == 0.0
+
+    snap = world.snapshot()
+    assert snap["active_agent_count"] == 2
+    assert snap["dead_agent_count"] == 1
+    lineage_by_id = {entry["id"]: entry for entry in snap["agent_lineage"]}
+    assert lineage_by_id["agent-000000"]["alive"] is False
+    assert lineage_by_id["agent-000001"]["alive"] is True
+    assert lineage_by_id["agent-000002"]["parent_agent_id"] == "agent-000001"
+    assert_balance_conservation(world)
+
+
+def test_death_cleanup_is_deterministic_across_independent_worlds_and_ghost_agent_detected():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.5,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=3.0,
+    )
+    death_cfg = DeathConfig(kill_at_zero_energy=True, max_age=2)
+
+    w1 = SharedLifecycleWorld(
+        g.copy(),
+        seed=31,
+        initial_energy=8.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+    )
+    w2 = SharedLifecycleWorld(
+        g.copy(),
+        seed=31,
+        initial_energy=8.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+    )
+    for _ in range(4):
+        w1.step()
+        w2.step()
+
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.events == w2.events
+    assert w1.balance_history == w2.balance_history
+    assert_balance_conservation(w1)
+
+    # Empty ghost agent left in world.agents must be caught by _validate_state().
+    ghost = LifecycleAgent(g.copy(), agent_order=99, parent_agent_id=None, generation=0)
+    w1.agents[ghost.id] = ghost
+    with pytest.raises(ValueError, match="empty"):
+        w1.step()
+
+
+def test_simultaneous_starvation_and_max_age_and_max_age_only_mode():
+    # 1. Simultaneous energy_depleted + max_age on interval 0 (max_age=1, maint=1.0).
+    g = make_lifecycle_genome()
+    both = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=1.0,
+        energy_max=5.0,
+        cost_config=EnergyCostConfig(maintenance_cost=1.0),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=1),
+    )
+    both.step()
+    deaths = [e for e in both.events if e["event"] == "cell_death"]
+    assert len(deaths) == 1
+    assert deaths[0]["reason"] == "energy_depleted"
+    assert deaths[0]["reasons"] == ["energy_depleted", "max_age"]
+    assert both.extinct is True
+    assert_balance_conservation(both)
+
+    # 2. kill_at_zero_energy=False, max_age=2: survives step 1 at energy 0, dies at step 2.
+    age_only = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        initial_energy=0.5,
+        energy_max=5.0,
+        cost_config=EnergyCostConfig(maintenance_cost=1.0),
+        death_config=DeathConfig(kill_at_zero_energy=False, max_age=2),
+    )
+    age_only.step()
+    assert age_only.extinct is False
+    assert age_only.cells[0].energy == pytest.approx(0.0)
+    assert age_only.balance_history[0]["maintenance_shortfall"] == pytest.approx(0.5)
+
+    age_only.step()
+    assert age_only.extinct is True
+    age_deaths = [e for e in age_only.events if e["event"] == "cell_death"]
+    assert len(age_deaths) == 1
+    assert age_deaths[0]["reason"] == "max_age"
+    assert age_deaths[0]["reasons"] == ["max_age"]
+    assert_balance_conservation(age_only)
+
+
+def test_chain_partial_death_preserves_surviving_bond_conn_out_and_validates_dangling():
+    # Build 3-cell chain c0 -- c1 -- c2 along +x using development_position.x gating:
+    # Step 1: c0 (dev_x=0) buds c1 at (1,0).
+    # Step 2: c1 (dev_x=1) buds c2 at (2,0); c0 suppressed by setting bud via dev_x?
+    # Simpler: swap genome cleanly between steps without touching energy.
+    g_bud = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    world = SharedLifecycleWorld(
+        g_bud,
+        seed=0,
+        initial_energy=20.0,
+        energy_max=20.0,
+        cost_config=EnergyCostConfig(maintenance_cost=0.0, bud_cost=1.0),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=3),
+    )
+    # Step 1: c0 (age 1) buds c1 (age 0) at (1, 0).
+    world.step()
+    c0, c1 = world.cells
+
+    # Step 2: only c1 (dev_x=1) buds c2 (age 0) at (2, 0).
+    g_nonseed_bud = make_lifecycle_genome(
+        bud_gate=0.0,
+        bud_direction=(1.0, 0.0),
+        connections=(ConnectionGene(0, 22, 1.0),),
+    )
+    world.root_agent.genome = g_nonseed_bud
+    for c in world.cells:
+        c.genome = g_nonseed_bud
+    world.step()
+    assert len(world.cells) == 3
+    c2 = world.cells[2]
+    assert world.physics_solver.bonds == (
+        PhysicalBond(c0.id, c1.id),
+        PhysicalBond(c1.id, c2.id),
+    )
+    c1.conn_out[c0.id] = 1.0
+    c1.conn_out[c2.id] = 0.75
+
+    # Step 3: quiet genome; c0 hits age 3 and dies while c1 -- c2 survives intact.
+    quiet = make_lifecycle_genome()
+    world.root_agent.genome = quiet
+    for c in world.cells:
+        c.genome = quiet
+    world.step()
+
+    assert [c.id for c in world.cells] == [c1.id, c2.id]
+    assert world.physics_solver.bonds == (PhysicalBond(c1.id, c2.id),)
+    assert c0.id not in c1.conn_out
+    assert c1.conn_out[c2.id] == pytest.approx(0.75)
+    assert c0.id not in world._applied_commands
+    # inputs_for(c1.id) sees exactly 1 bonded neighbor (c2).
+    c1_inputs = world.inputs_for(c1.id)
+    assert int(np.sum(c1_inputs[14:18])) == 1
+    np.testing.assert_allclose(c1_inputs[6:8], c2.position - c1.position)
+    assert_balance_conservation(world)
+
+    # Dangling conn_out reference must be caught by _validate_state().
+    c1.conn_out["cell-999999"] = 1.0
+    with pytest.raises(ValueError, match="dangling conn_out"):
+        world.step()
+
+    # Lineage mismatch (marking an active agent dead in _agent_lineage) must be caught
+    # on a fresh world.
+    lineage_world = SharedLifecycleWorld(
+        quiet.copy(),
+        seed=0,
+        death_config=DeathConfig(kill_at_zero_energy=True),
+    )
+    lineage_world._agent_lineage["agent-000000"]["alive"] = False
+    with pytest.raises(ValueError, match="lineage"):
+        lineage_world.step()
+
+
+def test_death_then_spawn_failure_in_same_interval_and_multi_agent_death_order():
+    # Part A: In one interval, root cell dies via max_age=2 (with positive energy lost)
+    # and its pending spawn is rejected as parent_dead, while surviving offspring cell
+    # triggers PhysicsFailure in spawn phase -> cumulative conservation must still hold.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=20.0,
+        energy_max=20.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.5,
+            reproduce_cost=2.0,
+            reproduce_min_energy=4.0,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=2),
+    )
+    world.step()
+    assert len(world.agents) == 2
+    offspring_seed = world.cells[1]
+    offspring_seed.position = np.array([99.5, 0.0], dtype=float)
+    offspring_seed.velocity = np.array([0.0, 0.0], dtype=float)
+
+    with pytest.raises(FloatingPointError):
+        world.step()
+
+    assert world.failed is True
+    assert world.failure["phase"] == "spawn"
+    assert len(world.balance_history) == 1
+    assert world.cumulative_balance["death_energy_lost"] > 0.0
+    assert_balance_conservation(world)
+    assert world.failure["state"]["cumulative_balance"] == world.cumulative_balance
+    assert any(
+        e["event"] == "agent_birth"
+        and e["status"] == "rejected"
+        and e["reason"] == "parent_dead"
+        and e["parent_cell_id"] == "cell-000000"
+        for e in world.events
+    )
+    assert any(
+        e["event"] == "agent_birth"
+        and e["status"] == "unexecuted"
+        and e["parent_cell_id"] == offspring_seed.id
+        for e in world.events
+    )
+
+    # Part B: Multiple cells of one agent and multiple agents dying simultaneously
+    # record deterministic birth_order / agent_order ordering and last_cell_id.
+    g_both = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    w_multi = SharedLifecycleWorld(
+        g_both,
+        seed=0,
+        initial_energy=4.0,
+        energy_max=10.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.0,
+            bud_cost=1.0,
+            reproduce_cost=1.0,
+            reproduce_min_energy=1.0,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True),
+    )
+    # Step 1: c0 (agent-0) buds c1 (agent-0, E=1.5) and reproduces c2 (agent-1, E=0.25), c0 E=0.25.
+    w_multi.step()
+    assert len(w_multi.cells) == 3
+    assert len(w_multi.agents) == 2
+
+    # Step 2: high maintenance kills all 3 cells across both agents in the same interval.
+    w_multi.cost_config = EnergyCostConfig(maintenance_cost=2.0)
+    w_multi.step()
+
+    assert w_multi.extinct is True
+    cell_deaths = [e for e in w_multi.events if e["event"] == "cell_death"]
+    assert [e["cell_id"] for e in cell_deaths] == [
+        "cell-000000",
+        "cell-000001",
+        "cell-000002",
+    ]
+    agent_deaths = [e for e in w_multi.events if e["event"] == "agent_death"]
+    assert [e["agent_id"] for e in agent_deaths] == ["agent-000000", "agent-000001"]
+    assert agent_deaths[0]["last_cell_id"] == "cell-000001"
+    assert agent_deaths[1]["last_cell_id"] == "cell-000002"
+    assert_balance_conservation(w_multi)
+
+
 
 
 
