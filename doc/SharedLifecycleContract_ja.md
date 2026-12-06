@@ -186,6 +186,57 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（681 passed、回帰なし）
 - **限界:** 上記テストは手組の診断用 CPPN による死亡・cleanup・所有権整合性の機構確認であり、身体境界の一般規則（P5-04）や自律生態実験（P5-05）の証拠ではない。
 
+---
+
+## P5-04: 身体境界と子孫の物理的分離規則
+
+**状態:** 承認済み（P5-04）  
+**問い:** 共有環境での `bud` / `reproduce` 前後において、**ownership（所属）**・**bond（物理結合）**・**message（`conn_out`）**・**接触と物理分離（配置距離・運動量保存速度・反発）** の 4 境界を曖昧さなく強制・再現できるか。  
+**証拠レベル:** 機構確認および境界不変条件・運動量保存・物理分離の決定論的検証（生態継続や進化の証拠ではない）。
+
+### 既存互換と 4 境界の契約
+
+- **既存互換:** `SharedLifecycleWorld(..., separation_config=None)`（既定 `None` → `SeparationConfig(distance=1.0, speed=0.0)`）は P5-01〜P5-03 の既存挙動と完全互換を維持する。CPPN I/O（18入力・11出力）は変更しない。
+- **① ownership（所属）:**
+  - `bud` は親と同一 Agent、`reproduce` は新規子孫 Agent に所属する。
+  - Cell の `agent_id` は誕生時に固定し、誕生後の再代入・他 Agent への移籍・合併を禁止する（再代入は `AttributeError`）。
+  - 一部 Cell 死亡で物理結合グラフが分断されても、残存 Cell は同一 Agent のまま存続する（P5-03 契約と一貫）。
+- **② bond（物理結合）:**
+  - `bud` のみ親 Cell と `PhysicalBond` を張る（結合上限 4）。`reproduce` は親および他 Agent との bond を一切張らない。
+  - 全 `PhysicalBond` は同一 Agent 内に閉じ、dangling または cross-agent の bond は `_validate_state()` で拒否する。
+  - 18 入力の物理近傍スロットは同 Agent 内の `PhysicalBond` 相手のみを参照し、別 Agent は含まれない。
+- **③ message（`conn_out` / 通信）:**
+  - Phase 5（`SharedLifecycleWorld`）では `message_router=None`（通信無効）とする。
+  - `bud` / `reproduce` ともに親の `conn_out` を子へ自動コピー・自動接続しない（新生 Cell の `conn_out` は常に空）。
+  - `conn_out` 参照は同一 Agent 内のみ許可し、dangling または cross-agent の `conn_out` は `_validate_state()` で明示拒否する（将来、別 Agent 間通信を扱う場合は Field や接触通信として別契約にする）。
+- **④ 接触と子孫の物理的分離（`SeparationConfig`）:**
+  - `SeparationConfig(distance: float = 1.0, speed: float = 0.0)`: `distance >= 1.0`（2 Cell の接触距離 `2 * radius = 1.0` 以上・有限実数）、`speed >= 0.0`（親と子孫種 Cell の相対分離速度 $\Delta v$・有限実数）。不正値・非有限値・`bool` は明示拒否する。
+  - `SeparationConfig` は `reproduce` のみに適用し、`bud` には適用しない（`bud` は常に距離 `1.0`・親と同速度・bond あり）。
+  - `reproduce` 確定時の配置と速度:
+    - 配置位置: $\mathbf{p}_{\text{child}} = \mathbf{p}_{\text{parent}} + d_{\text{sep}} \hat{\mathbf{u}}$（$\hat{\mathbf{u}}$ は予約済み単位方向ベクトル）。親以外の全 Cell（同 Agent / 別 Agent を問わず）に対して許容重なり 5%（`overlap > 0.05 + 1e-9` で `birth_overlap` 拒否）を適用する。
+    - 速度（等質量 `mass=1` の運動量保存）: $\mathbf{v}_{\text{child}} = \mathbf{v}_{\text{parent,before}} + \frac{1}{2} v_{\text{sep}} \hat{\mathbf{u}}$、$\mathbf{v}_{\text{parent,after}} = \mathbf{v}_{\text{parent,before}} - \frac{1}{2} v_{\text{sep}} \hat{\mathbf{u}}$。
+    - 親の速度更新を含めた候補状態で `physics_solver.inspect(candidates)` を検証してから確定し、`PhysicsFailure`（`speed_limit` / `distance_limit` 等）時は親の速度も元の値へロールバックする。
+  - 接触反発: 同 Agent / 別 Agent を問わず全 Cell ペアに同一の `compute_repulsion_forces` と `max_overlap` 監視を適用する。別 Agent との接触は物理反発のみであり、ownership・bond・`conn_out`・18 入力へ混入しない。
+  - 記録: `agent_birth`（`born`）イベントに `spawn_offset`, `separation_distance`, `separation_speed`, `parent_velocity` を記録し、`snapshot()` に `separation` 設定を記録する。
+
+**選定理由と退けた代替案:**
+- **設定可能な距離＋運動量保存速度を採用:** 距離 `1.0`・速度 `0` のままでは bond のない親子が張り付き続けて互いに `birth_overlap` で阻害し合う一方、片側だけに初速度を与えると運動量保存が崩れるため、既定互換を保ちつつ `SeparationConfig` で距離と運動量保存キックを指定可能とした。
+- **`conn_out` を同 Agent 内限定で cross-agent 拒否とした理由:** `bud` と `reproduce` の身体境界を bond・ownership と揃えて明確にし、P5-03 の同 Agent 内 `conn_out` cleanup テストとも整合させるため。
+
+### 対象外（後続タスクへ残す項目）
+
+- 生殖時変異と外部順位選択なしの有限生態実験（P5-05）
+- 別 Agent 間の通信・Field 知覚・能動移動の確立、および物質循環（長期ブランチ）
+
+### 実装と検証結果（P5-04）
+
+- **実装:** `simulation\shared_lifecycle.py`（`SeparationConfig`、`_LifecycleCell.agent_id` の誕生時固定、`reproduce` での分離距離・等質量運動量保存キックと `inspect()` 失敗時の親速度ロールバック・`_candidate_ids` 保全、`birth_overlap` 拒否時の `spawn_offset` / `separation_distance` 記録、`_validate_state()` の `message_router` 無効強制および cross-agent `conn_out` 拒否、`snapshot()` の `separation` 記録）
+- **テスト:** `tests\test_shared_lifecycle.py`（P5-04 分 8 件追加、計 38 件の決定論的テスト: `SeparationConfig` 異常値拒否、`agent_id` 不変制約と `bud`/`reproduce` での `conn_out` 非コピーおよび cross-agent `conn_out` 拒否、既定 vs 分離設定の距離・運動量保存・時間経過での離間と `bud` 非影響、`speed_limit` 超過時の親速度ロールバック（対称・非ゼロ親速度の親側単独超過）と `failure["physics_state_ids"]` 整合、`message_router`・cross-agent bond・dangling bond 拒否、別 Agent 相手 `birth_overlap` 拒否時の親速度不変と `spawn_offset` ログ、別 Agent 接触の物理反発のみ作用（18 入力・bond・`conn_out`・ownership 非混入）、独立 2 World 再現性）
+- **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（689 passed、回帰なし）
+- **限界:** 上記テストは手組の診断用 CPPN による身体境界・分離機構の決定論的確認であり、生殖時変異を伴う自律生態・複数世代継続（P5-05）の証拠ではない。
+
+
+
 
 
 

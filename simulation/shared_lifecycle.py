@@ -264,6 +264,22 @@ class DeathConfig:
             raise ValueError("DeathConfig requires at least one death condition")
 
 
+@dataclass(frozen=True)
+class SeparationConfig:
+    """Physical separation distance and momentum-conserving speed for offspring birth."""
+
+    distance: float = 1.0
+    speed: float = 0.0
+
+    def __post_init__(self) -> None:
+        dist = _require_finite_real(self.distance, "distance", allow_zero=False)
+        if dist < 1.0:
+            raise ValueError("distance must be >= 1.0 (two cell radii)")
+        spd = _require_finite_real(self.speed, "speed")
+        object.__setattr__(self, "distance", dist)
+        object.__setattr__(self, "speed", spd)
+
+
 class SharedLifecycleInterpreter(SlotBasedInterpreter):
     """Map an 11-element Raw Vector to State, bud, contraction, and reproduce."""
 
@@ -454,6 +470,18 @@ class _LifecycleCell(Cell):
         return self._development_position
 
     @property
+    def agent_id(self) -> str:
+        return self._fixed_agent_id
+
+    @agent_id.setter
+    def agent_id(self, value) -> None:
+        if hasattr(self, "_fixed_agent_id"):
+            raise AttributeError("agent_id is fixed at Cell birth")
+        if value != self._agent.id:
+            raise ValueError(f"cell agent_id must match owning agent: {value}")
+        self._fixed_agent_id = value
+
+    @property
     def profile(self) -> int:
         return self._fixed_profile
 
@@ -512,6 +540,7 @@ class SharedLifecycleWorld(World):
         resource_config: ResourceGridConfig | None = None,
         cost_config: EnergyCostConfig | None = None,
         death_config: DeathConfig | None = None,
+        separation_config: SeparationConfig | None = None,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -554,6 +583,10 @@ class SharedLifecycleWorld(World):
             raise ValueError("cost_config must be an EnergyCostConfig or None")
         if death_config is not None and not isinstance(death_config, DeathConfig):
             raise ValueError("death_config must be a DeathConfig or None")
+        if separation_config is not None and not isinstance(
+            separation_config, SeparationConfig
+        ):
+            raise ValueError("separation_config must be a SeparationConfig or None")
 
         self.max_cells = int(max_cells)
         self._initial_energy = init_energy
@@ -565,6 +598,9 @@ class SharedLifecycleWorld(World):
             EnergyCostConfig() if cost_config is None else cost_config
         )
         self.death_config = death_config
+        self.separation_config = (
+            SeparationConfig() if separation_config is None else separation_config
+        )
         self.root_agent = LifecycleAgent(
             genome,
             agent_order=0,
@@ -869,8 +905,12 @@ class SharedLifecycleWorld(World):
             )
             return 0.0
 
-        offset = np.asarray(reservation.offset)
-        position = parent.position + offset
+        unit_offset = np.asarray(reservation.offset, dtype=float)
+        if reservation.kind == "bud":
+            spawn_offset = unit_offset
+        else:
+            spawn_offset = unit_offset * self.separation_config.distance
+        position = parent.position + spawn_offset
         for other in self.cells:
             if other is parent:
                 continue
@@ -879,6 +919,14 @@ class SharedLifecycleWorld(World):
                 radii - float(np.linalg.norm(position - other.position))
             ) / radii
             if overlap > 0.05 + 1e-9:
+                extra = (
+                    {
+                        "spawn_offset": spawn_offset.tolist(),
+                        "separation_distance": self.separation_config.distance,
+                    }
+                    if reservation.kind == "reproduce"
+                    else {}
+                )
                 self._spawn_event(
                     reservation.kind,
                     "rejected",
@@ -890,6 +938,7 @@ class SharedLifecycleWorld(World):
                     offset=list(reservation.offset),
                     reserved_cost=reservation.reserved_cost,
                     spent_cost=0.0,
+                    **extra,
                 )
                 return 0.0
 
@@ -897,7 +946,7 @@ class SharedLifecycleWorld(World):
         energy = (energy_before - reservation.reserved_cost) / 2.0
 
         if reservation.kind == "bud":
-            development_position = np.asarray(parent.development_position) + offset
+            development_position = np.asarray(parent.development_position) + unit_offset
             child = self._new_cell(
                 parent_agent,
                 self._next_birth_order,
@@ -938,6 +987,13 @@ class SharedLifecycleWorld(World):
             )
             return float(reservation.reserved_cost)
 
+        sep_distance = self.separation_config.distance
+        sep_speed = self.separation_config.speed
+        parent_vel_before = parent.velocity.copy()
+        half_kick = 0.5 * sep_speed * unit_offset
+        child_velocity = parent_vel_before + half_kick
+        parent_vel_after = parent_vel_before - half_kick
+
         child_agent = parent_agent.inherit_offspring(self._next_agent_order)
         child = self._new_cell(
             child_agent,
@@ -945,12 +1001,17 @@ class SharedLifecycleWorld(World):
             position,
             (0.0, 0.0),
             energy,
-            parent.velocity,
+            child_velocity,
             is_seed=True,
         )
         candidates = [*self.cells, child]
         self._candidate_ids = tuple(sorted(c.id for c in candidates))
-        self.physics_solver.inspect(candidates)
+        parent.velocity = parent_vel_after
+        try:
+            self.physics_solver.inspect(candidates)
+        except BaseException:
+            parent.velocity = parent_vel_before
+            raise
         self._candidate_ids = None
         parent.energy = energy
         child_agent.cells.append(child)
@@ -970,6 +1031,10 @@ class SharedLifecycleWorld(World):
             child_profile=child.profile,
             child_birth_profile=child_agent.birth_profile,
             offset=list(reservation.offset),
+            spawn_offset=spawn_offset.tolist(),
+            separation_distance=sep_distance,
+            separation_speed=sep_speed,
+            parent_velocity=parent.velocity.tolist(),
             position=child.position.tolist(),
             velocity=child.velocity.tolist(),
             development_position=list(child.development_position),
@@ -1122,6 +1187,8 @@ class SharedLifecycleWorld(World):
     def _validate_state(self) -> None:
         if self.pending_spawns:
             raise ValueError("pending spawns remained from an earlier interval")
+        if self.message_router is not None:
+            raise ValueError("message_router is disabled in shared-lifecycle world")
         member_ids = []
         agent_orders = []
         for agent_id, agent in self.agents.items():
@@ -1174,6 +1241,10 @@ class SharedLifecycleWorld(World):
                 if dst_id not in cell_agents:
                     raise ValueError(
                         f"dangling conn_out reference from {cell.id}: {dst_id}"
+                    )
+                if cell_agents[dst_id] != cell.agent_id:
+                    raise ValueError(
+                        f"conn_out crosses agent boundary from {cell.id} to {dst_id}"
                     )
         for bond in self.physics_solver.bonds:
             if (
@@ -1362,6 +1433,7 @@ class SharedLifecycleWorld(World):
                 self.failure["physics_position"] = exc.positions.tolist()
                 self.failure["physics_velocity"] = exc.velocities.tolist()
                 self.failure["physics_stage"] = exc.stage
+            self._candidate_ids = None
             self.events.append(
                 {
                     "event": "failure",
@@ -1435,6 +1507,10 @@ class SharedLifecycleWorld(World):
             "resources": (
                 None if self.resource_grid is None else self.resource_grid.snapshot()
             ),
+            "separation": {
+                "distance": self.separation_config.distance,
+                "speed": self.separation_config.speed,
+            },
             "last_interval_balance": (
                 None if not self.balance_history else dict(self.balance_history[-1])
             ),

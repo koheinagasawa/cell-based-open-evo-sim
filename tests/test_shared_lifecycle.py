@@ -9,6 +9,7 @@ from simulation.shared_lifecycle import (
     LifecycleAgent,
     ResourceGrid,
     ResourceGridConfig,
+    SeparationConfig,
     SharedLifecycleInterpreter,
     SharedLifecycleWorld,
 )
@@ -1541,6 +1542,374 @@ def test_death_then_spawn_failure_in_same_interval_and_multi_agent_death_order()
     assert agent_deaths[0]["last_cell_id"] == "cell-000001"
     assert agent_deaths[1]["last_cell_id"] == "cell-000002"
     assert_balance_conservation(w_multi)
+
+
+def test_separation_config_validation():
+    with pytest.raises(ValueError, match="distance"):
+        SeparationConfig(distance=0.99)
+    with pytest.raises(ValueError, match="distance"):
+        SeparationConfig(distance=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="distance"):
+        SeparationConfig(distance=float("nan"))
+    with pytest.raises(ValueError, match="speed"):
+        SeparationConfig(speed=-0.1)
+    with pytest.raises(ValueError, match="speed"):
+        SeparationConfig(speed=False)  # type: ignore[arg-type]
+
+    g = make_lifecycle_genome()
+    with pytest.raises(ValueError, match="separation_config"):
+        SharedLifecycleWorld(g, separation_config="invalid")  # type: ignore[arg-type]
+
+
+def test_ownership_agent_id_is_immutable_and_conn_out_stays_within_agent_boundary():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    world = SharedLifecycleWorld(g, seed=0)
+    seed = world.cells[0]
+
+    # agent_id is fixed at birth and cannot be mutated or reassigned.
+    with pytest.raises(AttributeError):
+        seed.agent_id = "agent-999999"
+
+    # Build a same-agent bud first, install a same-agent conn_out link, then verify
+    # neither subsequent bud nor reproduce copies parent.conn_out to newborns.
+    world.step()
+    seed, bud_child, offspring_seed = world.cells
+    assert bud_child.conn_out == {}
+    assert offspring_seed.conn_out == {}
+    with pytest.raises(AttributeError):
+        bud_child.agent_id = offspring_seed.agent_id
+    with pytest.raises(AttributeError):
+        offspring_seed.agent_id = seed.agent_id
+
+    seed.conn_out[bud_child.id] = 1.0
+    # Step 2: seed still buds/reproduces in distinct directions if allowed; use a clean
+    # direction (-1, 0) for bud and (0, -1) for reproduce to avoid overlap.
+    g2 = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(-1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, -1.0),
+    )
+    world.root_agent.genome = g2
+    for c in world.root_agent.cells:
+        c.genome = g2
+    world.step()
+    new_cells = [c for c in world.cells if c.birth_order >= 3]
+    assert len(new_cells) >= 2
+    for c in new_cells:
+        assert c.conn_out == {}
+
+    # Cross-agent conn_out must be rejected explicitly by _validate_state().
+    seed.conn_out[offspring_seed.id] = 0.5
+    with pytest.raises(ValueError, match="crosses agent boundary"):
+        world.step()
+
+
+def test_reproduce_separation_distance_and_momentum_conserving_impulse_vs_bud():
+    # Compare default separation (distance=1.0, speed=0.0) vs explicit separation
+    # (distance=1.5, speed=1.0), and verify bud is unaffected by SeparationConfig.
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    baseline = SharedLifecycleWorld(g.copy(), seed=13)
+    separated = SharedLifecycleWorld(
+        g.copy(),
+        seed=13,
+        separation_config=SeparationConfig(distance=1.5, speed=1.0),
+    )
+
+    # Give both seeds an identical initial velocity to verify momentum conservation
+    # around a nonzero parent velocity as well.
+    baseline.cells[0].velocity = np.array([0.4, -0.2], dtype=float)
+    separated.cells[0].velocity = np.array([0.4, -0.2], dtype=float)
+
+    baseline.step()
+    separated.step()
+
+    b_seed, b_bud, b_child = baseline.cells
+    s_seed, s_bud, s_child = separated.cells
+
+    # Bud placement is always distance 1.0 and unaffected by SeparationConfig.
+    assert np.linalg.norm(s_bud.position - s_seed.position) == pytest.approx(1.0)
+    np.testing.assert_allclose(s_bud.position, b_bud.position)
+    # Bud child inherited velocity before reproduce impulse; parent later recoiled on reproduce.
+    np.testing.assert_allclose(s_bud.velocity, b_bud.velocity)
+
+    # Reproduce placement uses separation_distance=1.5 and momentum-conserving velocities.
+    assert np.linalg.norm(b_child.position - b_seed.position) == pytest.approx(1.0)
+    assert np.linalg.norm(s_child.position - s_seed.position) == pytest.approx(1.5)
+    np.testing.assert_allclose(s_child.position - s_seed.position, [0.0, 1.5])
+
+    # Total momentum of (parent, child) before reproduce equals total momentum after:
+    # v_parent_after + v_child == 2 * v_parent_before (equal mass = 1).
+    v_parent_before = b_seed.velocity
+    np.testing.assert_allclose(
+        s_seed.velocity + s_child.velocity, 2.0 * v_parent_before, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        s_child.velocity - s_seed.velocity, [0.0, 1.0], atol=1e-12
+    )
+
+    (born_event,) = events_by(separated, "agent_birth", "born")
+    assert born_event["offset"] == pytest.approx([0.0, 1.0])
+    assert born_event["spawn_offset"] == pytest.approx([0.0, 1.5])
+    assert born_event["separation_distance"] == pytest.approx(1.5)
+    assert born_event["separation_speed"] == pytest.approx(1.0)
+    assert born_event["parent_velocity"] == pytest.approx(s_seed.velocity.tolist())
+
+    # After switching to quiet genome and stepping, separated offspring drifts farther apart.
+    quiet = make_lifecycle_genome()
+    for w in (baseline, separated):
+        for agent in w.agents.values():
+            agent.genome = quiet.copy()
+            for c in agent.cells:
+                c.genome = agent.genome
+    baseline.step()
+    separated.step()
+    base_dist = float(np.linalg.norm(baseline.cells[2].position - baseline.cells[0].position))
+    sep_dist = float(np.linalg.norm(separated.cells[2].position - separated.cells[0].position))
+    assert sep_dist > 1.5 > base_dist
+    assert separated.snapshot()["separation"] == {"distance": 1.5, "speed": 1.0}
+
+
+def test_separation_speed_limit_failure_rolls_back_parent_velocity():
+    # InertialPhysicsConfig.max_speed defaults to 10.0.
+    # A separation speed of 22.0 gives half-kick = 11.0 > 10.0, triggering PhysicsFailure.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        separation_config=SeparationConfig(distance=1.2, speed=22.0),
+    )
+    seed = world.cells[0]
+    seed.velocity = np.array([0.0, 0.0], dtype=float)
+
+    with pytest.raises(FloatingPointError):
+        world.step()
+
+    assert world.failed is True
+    assert world.failure["reason"] == "speed_limit"
+    assert world.failure["phase"] == "spawn"
+    assert len(world.agents) == 1
+    assert len(world.cells) == 1
+    # Parent velocity must be rolled back to its pre-reproduce value (0, 0).
+    np.testing.assert_allclose(seed.velocity, [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(
+        world.failure["state"]["cells"][0]["velocity"], [0.0, 0.0], atol=1e-12
+    )
+    # Candidate child ID must be preserved in physics_state_ids matching velocities/positions.
+    assert world.failure["physics_state_ids"] == ["cell-000000", "cell-000001"]
+    assert len(world.failure["physics_velocity"]) == 2
+    assert len(world.failure["physics_position"]) == 2
+    assert_balance_conservation(world)
+
+    # Asymmetric nonzero parent velocity case: child velocity stays below max_speed (10.0),
+    # while parent's recoil alone exceeds max_speed -> must fail and roll back parent velocity.
+    asym = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        separation_config=SeparationConfig(distance=1.2, speed=8.0),
+    )
+    asym_seed = asym.cells[0]
+    # After 10 physics substeps with drag=1.0, dt=0.01: v_x decays by (1 - 0.01)^10 (~0.9044).
+    # Starting at v_x = -8.0 gives v_parent_before ~= -7.235.
+    # Half-kick along +x is 4.0 -> child v_x ~= -3.235 (valid), parent v_x ~= -11.235 (> 10.0!).
+    asym_seed.velocity = np.array([-8.0, 0.0], dtype=float)
+    expected_v_before = -8.0 * (0.99**10)
+
+    with pytest.raises(FloatingPointError):
+        asym.step()
+
+    assert asym.failed is True
+    assert asym.failure["reason"] == "speed_limit"
+    assert asym.failure["phase"] == "spawn"
+    assert asym.failure["physics_state_ids"] == ["cell-000000", "cell-000001"]
+    assert len(asym.failure["physics_velocity"]) == 2
+    # Candidate child velocity was legal, while parent recoil velocity exceeded max_speed.
+    assert abs(asym.failure["physics_velocity"][1][0]) < 10.0
+    assert abs(asym.failure["physics_velocity"][0][0]) > 10.0
+    # Live parent velocity and failure snapshot are rolled back to pre-reproduce velocity.
+    np.testing.assert_allclose(asym_seed.velocity, [expected_v_before, 0.0], atol=1e-9)
+    np.testing.assert_allclose(
+        asym.failure["state"]["cells"][0]["velocity"],
+        [expected_v_before, 0.0],
+        atol=1e-9,
+    )
+    assert_balance_conservation(asym)
+
+
+def test_boundary_validation_rejects_message_router_cross_agent_and_dangling_bonds():
+    from simulation.physics.inertial import InertialPhysicsSolver
+
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+
+    # 1. message_router is forbidden in SharedLifecycleWorld.
+    w_msg = SharedLifecycleWorld(g.copy(), seed=0)
+    w_msg.message_router = object()
+    with pytest.raises(ValueError, match="message_router"):
+        w_msg.step()
+
+    # 2. Cross-agent PhysicalBond is rejected in _validate_state().
+    w_bond = SharedLifecycleWorld(g.copy(), seed=0)
+    w_bond.step()
+    c0, c1 = w_bond.cells
+    w_bond.physics_solver = InertialPhysicsSolver(
+        (PhysicalBond(c0.id, c1.id),), config=w_bond.physics_solver.config
+    )
+    with pytest.raises(ValueError, match="agent boundary"):
+        w_bond.step()
+
+    # 3. Dangling PhysicalBond is rejected in _validate_state().
+    w_dangle = SharedLifecycleWorld(g.copy(), seed=0)
+    w_dangle.physics_solver = InertialPhysicsSolver(
+        (PhysicalBond("cell-000000", "cell-999999"),),
+        config=w_dangle.physics_solver.config,
+    )
+    with pytest.raises(ValueError, match="agent boundary"):
+        w_dangle.step()
+
+
+def test_separation_birth_overlap_against_other_agent_preserves_parent_velocity_and_logs_offset():
+    # Step 1: root agent spawns agent-000001 at (2.0, 0.0) using distance=2.0, speed=0.0.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        separation_config=SeparationConfig(distance=2.0, speed=0.0),
+    )
+    world.step()
+    assert len(world.agents) == 2
+    parent_seed, other_seed = world.cells
+    np.testing.assert_allclose(other_seed.position, [2.0, 0.0])
+
+    # Step 2: keep other_seed quiet, give root nonzero separation speed=1.0 with distance=2.0.
+    # Candidate lands directly on other_seed at (2.0, 0.0) -> birth_overlap rejection;
+    # parent must pay 0 cost and receive no separation recoil.
+    quiet = make_lifecycle_genome()
+    other_agent = world.get_agent("agent-000001")
+    other_agent.genome = quiet
+    other_seed.genome = quiet
+    world.separation_config = SeparationConfig(distance=2.0, speed=1.0)
+    parent_seed.velocity = np.array([0.0, 0.5], dtype=float)
+    expected_v_after_drag = 0.5 * (0.99**10)
+
+    world.step()
+
+    assert len(world.agents) == 2
+    rejected = [
+        e
+        for e in events_by(world, "agent_birth", "rejected")
+        if e["control_interval"] == 1 and e["parent_cell_id"] == parent_seed.id
+    ]
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "birth_overlap"
+    assert rejected[0]["other_id"] == other_seed.id
+    assert rejected[0]["spent_cost"] == 0.0
+    assert rejected[0]["spawn_offset"] == pytest.approx([2.0, 0.0])
+    assert rejected[0]["separation_distance"] == pytest.approx(2.0)
+    # No x-recoil applied when birth is rejected.
+    np.testing.assert_allclose(
+        parent_seed.velocity, [0.0, expected_v_after_drag], atol=1e-9
+    )
+    assert_balance_conservation(world)
+
+
+def test_cross_agent_contact_applies_repulsion_only_without_bond_or_input_leak():
+    # Create parent and offspring, then bring them into mild overlap (distance=0.9,
+    # overlap=0.1 < max_overlap=0.2) with quiet genomes and verify physical repulsion
+    # pushes them apart without creating bonds, conn_out, ownership change, or input leak.
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(1.0, 0.0))
+    world = SharedLifecycleWorld(g, seed=0)
+    world.step()
+    assert len(world.agents) == 2
+    c0, c1 = world.cells
+
+    quiet = make_lifecycle_genome()
+    for agent in world.agents.values():
+        agent.genome = quiet.copy()
+        for c in agent.cells:
+            c.genome = agent.genome
+
+    c0.position = np.array([0.0, 0.0], dtype=float)
+    c1.position = np.array([0.9, 0.0], dtype=float)
+    c0.velocity = np.array([0.0, 0.0], dtype=float)
+    c1.velocity = np.array([0.0, 0.0], dtype=float)
+
+    # Before step: no bond and 18-element inputs show zero neighbors despite contact.
+    assert world.physics_solver.bonds == ()
+    np.testing.assert_array_equal(world.inputs_for(c0.id)[6:18], np.zeros(12))
+    np.testing.assert_array_equal(world.inputs_for(c1.id)[6:18], np.zeros(12))
+
+    world.step()
+
+    # Repulsion separates the two agents symmetrically along x.
+    assert c0.position[0] < 0.0
+    assert c1.position[0] > 0.9
+    assert float(np.linalg.norm(c1.position - c0.position)) > 0.9
+    assert c0.agent_id == "agent-000000"
+    assert c1.agent_id == "agent-000001"
+    assert world.physics_solver.bonds == ()
+    assert c0.conn_out == {} and c1.conn_out == {}
+    np.testing.assert_array_equal(world.inputs_for(c0.id)[6:18], np.zeros(12))
+    np.testing.assert_array_equal(world.inputs_for(c1.id)[6:18], np.zeros(12))
+
+
+def test_separation_deterministic_replay_across_independent_worlds():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    sep_cfg = SeparationConfig(distance=1.4, speed=0.8)
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=1.0,
+        max_intake_per_cell=1.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.2,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    w1 = SharedLifecycleWorld(
+        g.copy(),
+        seed=41,
+        initial_energy=10.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        separation_config=sep_cfg,
+    )
+    w2 = SharedLifecycleWorld(
+        g.copy(),
+        seed=41,
+        initial_energy=10.0,
+        energy_max=10.0,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        separation_config=sep_cfg,
+    )
+    for _ in range(3):
+        w1.step()
+        w2.step()
+
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.events == w2.events
+    assert_balance_conservation(w1)
+
 
 
 
