@@ -1,0 +1,1054 @@
+"""Finite shared-environment ecology experiments without external rank selection (P5-05)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import platform
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from numbers import Integral, Real
+from pathlib import Path
+from typing import Literal
+
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from experiments.common.metrics import ensure_dir, write_metrics_csv_npz
+from simulation.cppn import ConnectionGene, CPPNGenome, MutationConfig, NodeGene
+from simulation.physics.inertial import PhysicsFailure
+from simulation.shared_lifecycle import (
+    DeathConfig,
+    EnergyCostConfig,
+    ResourceGridConfig,
+    SeparationConfig,
+    SharedLifecycleWorld,
+)
+
+METRIC_COLUMNS = (
+    "control_interval",
+    "time",
+    "cells",
+    "active_agents",
+    "dead_agents",
+    "total_agents",
+    "occupied_tiles",
+    "occupancy_ratio",
+    "mean_cells_per_agent",
+    "max_cells_per_agent",
+    "total_resource",
+    "cell_energy",
+    "intake",
+    "bond_energy_transferred",
+    "regenerated",
+    "maintenance_paid",
+    "action_paid",
+    "bud_cost_paid",
+    "reproduce_cost_paid",
+    "death_energy_lost",
+    "cumulative_intake",
+    "cumulative_agent_births",
+    "cumulative_agent_deaths",
+    "cumulative_buds",
+    "cumulative_cell_deaths",
+    "max_generation",
+    "unique_genomes_alive",
+)
+
+
+@dataclass(frozen=True)
+class FiniteEcologyConfig:
+    """Fixed budget and environment specification for P5-05 finite ecology runs."""
+
+    control_steps: int = 200
+    timeout_seconds: float = 120.0
+    max_cells: int = 64
+    initial_energy: float = 6.0
+    energy_max: float = 8.0
+    resource_width: int = 9
+    resource_height: int = 9
+    cell_size: float = 1.0
+    capacity: float = 4.0
+    regen_per_interval: float = 0.5
+    max_intake_per_cell: float = 1.5
+    initial_fill: float = 1.0
+    max_age: int = 40
+    cost_config: EnergyCostConfig = field(
+        default_factory=lambda: EnergyCostConfig(
+            maintenance_cost=0.4,
+            contraction_cost_rate=0.2,
+            bud_cost=1.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=4.0,
+        )
+    )
+    separation_config: SeparationConfig = field(
+        default_factory=lambda: SeparationConfig(distance=1.5, speed=0.8)
+    )
+    mutation_config: MutationConfig = field(
+        default_factory=lambda: MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)
+    )
+    mutate_seeds: tuple[int, ...] = (0, 1, 2)
+    random_seeds: tuple[int, ...] = (0, 1, 2, 3, 4)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.control_steps, Integral)
+            or isinstance(self.control_steps, bool)
+            or not 1 <= self.control_steps <= 1000
+        ):
+            raise ValueError("control_steps must be an integer in [1, 1000]")
+        if (
+            not isinstance(self.timeout_seconds, Real)
+            or isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be positive and finite")
+        if (
+            not isinstance(self.max_age, Integral)
+            or isinstance(self.max_age, bool)
+            or self.max_age < 1
+        ):
+            raise ValueError("max_age must be a positive integer")
+        for name in ("mutate_seeds", "random_seeds"):
+            seeds = getattr(self, name)
+            if (
+                not isinstance(seeds, tuple)
+                or not seeds
+                or any(
+                    not isinstance(s, Integral) or isinstance(s, bool) or s < 0
+                    for s in seeds
+                )
+                or len(set(seeds)) != len(seeds)
+            ):
+                raise ValueError(f"{name} must be a non-empty tuple of unique nonnegative ints")
+
+    def make_resource_config(
+        self, *, regen_per_interval: float | None = None
+    ) -> ResourceGridConfig:
+        regen = (
+            self.regen_per_interval
+            if regen_per_interval is None
+            else float(regen_per_interval)
+        )
+        return ResourceGridConfig(
+            width=self.resource_width,
+            height=self.resource_height,
+            cell_size=self.cell_size,
+            capacity=self.capacity,
+            regen_per_interval=regen,
+            max_intake_per_cell=self.max_intake_per_cell,
+            initial_fill=self.initial_fill,
+        )
+
+
+def minimal_reproducer_genome() -> CPPNGenome:
+    """Hand-built 18->11 diagnostic founder capable of rotating offspring emission.
+
+    Explicitly a mechanism/ecology founder (not evolved from scratch):
+    - state[0..1] (nodes 18, 19) form a damped 2D oscillator driven by bias on state[0]
+      so reproduce direction sweeps around the plane instead of colliding in one spot.
+    - bud_gate (node 22) starts at 0.0 (off) with connections ready for mutation.
+    - reproduce_gate (node 26) starts at 1.0 (on); offspring emission happens whenever
+      local energy reaches reproduce_min_energy and space is available.
+    """
+    nodes = (
+        NodeGene(18, "tanh", 0.5),       # state[0]
+        NodeGene(19, "tanh", 0.0),       # state[1]
+        NodeGene(20, "identity", 0.0),   # state[2]
+        NodeGene(21, "identity", 0.0),   # state[3]
+        NodeGene(22, "identity", 0.0),   # bud_gate (off initially)
+        NodeGene(23, "identity", 0.0),   # bud_dx
+        NodeGene(24, "identity", 0.0),   # bud_dy
+        NodeGene(25, "tanh", 0.0),       # contraction
+        NodeGene(26, "identity", 1.0),   # reproduce_gate (on)
+        NodeGene(27, "identity", 0.05),  # reproduce_dx
+        NodeGene(28, "identity", 0.05),  # reproduce_dy
+    )
+    connections = (
+        # 2D state rotation on (state[0], state[1]) -> inputs 2 and 3
+        ConnectionGene(2, 18, 0.6),
+        ConnectionGene(3, 18, -0.9),
+        ConnectionGene(2, 19, 0.9),
+        ConnectionGene(3, 19, 0.6),
+        # Bud direction and contraction wired to state for mutational accessibility
+        ConnectionGene(2, 23, 0.5),
+        ConnectionGene(3, 24, 0.5),
+        ConnectionGene(2, 25, 0.2),
+        # Reproduce direction driven by rotating state[0..1]
+        ConnectionGene(2, 27, 1.0),
+        ConnectionGene(3, 28, 1.0),
+    )
+    return CPPNGenome(18, 11, nodes, connections, tuple(range(18, 29)))
+
+
+def random_lifecycle_genome(seed: int) -> CPPNGenome:
+    """Deterministic random 18->8->11 CPPN matching Phase 2's random initialization."""
+    if not isinstance(seed, Integral) or isinstance(seed, bool) or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence(int(seed))))
+    activations = ["tanh"] * 4 + ["sin"] * 2 + ["gaussian"] * 2 + ["identity"] * 11
+    nodes = tuple(
+        NodeGene(18 + i, activation, float(rng.uniform(-0.5, 0.5)))
+        for i, activation in enumerate(activations)
+    )
+    connections = tuple(
+        ConnectionGene(source, target, float(rng.uniform(-1.0, 1.0) / math.sqrt(n)))
+        for targets, sources, n in (
+            (range(18, 26), range(18), 18),
+            (range(26, 37), range(18, 26), 8),
+        )
+        for target in targets
+        for source in sources
+    )
+    return CPPNGenome(18, 11, nodes, connections, tuple(range(26, 37)))
+
+
+def _write_json(path: Path, payload: object) -> None:
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _git_provenance(root: Path) -> dict[str, object]:
+    rev = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    return {"revision": rev, "dirty": bool(status), "status": status}
+
+
+def _source_hashes(root: Path) -> dict[str, str]:
+    paths = (
+        Path("simulation") / "shared_lifecycle.py",
+        Path("simulation") / "cppn.py",
+        Path("simulation") / "physics" / "inertial.py",
+        Path("experiments") / "shared_lifecycle" / "ecology.py",
+    )
+    hashes = {}
+    for rel in paths:
+        content = (root / rel).read_bytes()
+        hashes[str(rel)] = hashlib.sha256(content).hexdigest()
+    return hashes
+
+
+def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
+    max_res_err = 0.0
+    max_cell_err = 0.0
+    for entry in world.balance_history:
+        res_err = abs(
+            (entry["resource_after"] - entry["resource_before"])
+            - (entry["regenerated"] - entry["intake"])
+        )
+        cell_err = abs(
+            (entry["cell_energy_after"] - entry["cell_energy_before"])
+            - (
+                entry["intake"]
+                - entry["maintenance_paid"]
+                - entry["action_paid"]
+                - entry["bud_cost_paid"]
+                - entry["reproduce_cost_paid"]
+                - entry["death_energy_lost"]
+            )
+        )
+        if not math.isfinite(res_err):
+            return float("inf"), max_cell_err
+        if not math.isfinite(cell_err):
+            return max_res_err, float("inf")
+        max_res_err = max(max_res_err, res_err)
+        max_cell_err = max(max_cell_err, cell_err)
+
+    cum = world.cumulative_balance
+    cum_res_err = abs(
+        (cum["current_resource"] - cum["initial_resource"])
+        - (cum["regenerated"] - cum["intake"])
+    )
+    cum_cell_err = abs(
+        (cum["current_cell_energy"] - cum["initial_energy"])
+        - (
+            cum["intake"]
+            - cum["maintenance_paid"]
+            - cum["action_paid"]
+            - cum["bud_cost_paid"]
+            - cum["reproduce_cost_paid"]
+            - cum["death_energy_lost"]
+        )
+    )
+    if not math.isfinite(cum_res_err):
+        cum_res_err = float("inf")
+    if not math.isfinite(cum_cell_err):
+        cum_cell_err = float("inf")
+    return max(max_res_err, cum_res_err), max(max_cell_err, cum_cell_err)
+
+
+def _execute_world(
+    *,
+    genome: CPPNGenome,
+    seed: int,
+    resource_config: ResourceGridConfig,
+    cost_config: EnergyCostConfig,
+    death_config: DeathConfig,
+    separation_config: SeparationConfig,
+    mutation_config: MutationConfig | None,
+    initial_energy: float,
+    energy_max: float,
+    max_cells: int,
+    control_steps: int,
+    timeout_seconds: float,
+    bond_energy_transfer_rate: float = 0.0,
+) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
+    world = SharedLifecycleWorld(
+        genome.copy(),
+        seed=seed,
+        initial_energy=initial_energy,
+        energy_max=energy_max,
+        max_cells=max_cells,
+        resource_config=resource_config,
+        cost_config=cost_config,
+        death_config=death_config,
+        separation_config=separation_config,
+        mutation_config=mutation_config,
+        bond_energy_transfer_rate=bond_energy_transfer_rate,
+    )
+    series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
+    total_tiles = float(resource_config.width * resource_config.height)
+
+    start_mono = time.monotonic()
+    deadline = start_mono + float(timeout_seconds)
+    status: Literal["completed", "failed"] = "completed"
+    failure_reason: str | None = None
+
+    event_cursor = 0
+    cum_agent_births = 0
+    cum_agent_deaths = 0
+    cum_buds = 0
+    cum_cell_deaths = 0
+
+    try:
+        for _ in range(control_steps):
+            world.step(deadline=deadline)
+            for ev in world.events[event_cursor:]:
+                ev_type = ev["event"]
+                if ev_type == "agent_birth" and ev.get("status") == "born":
+                    cum_agent_births += 1
+                elif ev_type == "agent_death":
+                    cum_agent_deaths += 1
+                elif ev_type == "bud" and ev.get("status") == "born":
+                    cum_buds += 1
+                elif ev_type == "cell_death":
+                    cum_cell_deaths += 1
+            event_cursor = len(world.events)
+
+            bal = world.balance_history[-1]
+            cum = world.cumulative_balance
+            occupied = {
+                idx
+                for c in world.cells
+                if (idx := world.resource_grid.tile_index(c.position)) is not None
+            }
+            active_agents = len(world.agents)
+            total_agents = len(world._agent_lineage)
+            dead_agents = total_agents - active_agents
+            max_gen = max(
+                (entry["generation"] for entry in world._agent_lineage.values()),
+                default=0,
+            )
+            unique_alive_hashes = {
+                world._agent_lineage[aid]["genome_hash"] for aid in world.agents
+            }
+
+            series["control_interval"].append(float(bal["control_interval"]))
+            series["time"].append(float(world.time * 0.1))
+            series["cells"].append(float(len(world.cells)))
+            series["active_agents"].append(float(active_agents))
+            series["dead_agents"].append(float(dead_agents))
+            series["total_agents"].append(float(total_agents))
+            series["occupied_tiles"].append(float(len(occupied)))
+            series["occupancy_ratio"].append(float(len(occupied) / total_tiles))
+            series["mean_cells_per_agent"].append(
+                float(len(world.cells) / active_agents) if active_agents else 0.0
+            )
+            series["max_cells_per_agent"].append(
+                float(max((len(a.cells) for a in world.agents.values()), default=0))
+            )
+            series["total_resource"].append(float(bal["resource_after"]))
+            series["cell_energy"].append(float(bal["cell_energy_after"]))
+            series["intake"].append(float(bal["intake"]))
+            series["bond_energy_transferred"].append(
+                float(bal["bond_energy_transferred"])
+            )
+            series["regenerated"].append(float(bal["regenerated"]))
+            series["maintenance_paid"].append(float(bal["maintenance_paid"]))
+            series["action_paid"].append(float(bal["action_paid"]))
+            series["bud_cost_paid"].append(float(bal["bud_cost_paid"]))
+            series["reproduce_cost_paid"].append(float(bal["reproduce_cost_paid"]))
+            series["death_energy_lost"].append(float(bal["death_energy_lost"]))
+            series["cumulative_intake"].append(float(cum["intake"]))
+            series["cumulative_agent_births"].append(float(cum_agent_births))
+            series["cumulative_agent_deaths"].append(float(cum_agent_deaths))
+            series["cumulative_buds"].append(float(cum_buds))
+            series["cumulative_cell_deaths"].append(float(cum_cell_deaths))
+            series["max_generation"].append(float(max_gen))
+            series["unique_genomes_alive"].append(float(len(unique_alive_hashes)))
+    except (PhysicsFailure, TimeoutError, ValueError, FloatingPointError, TypeError) as exc:
+        status = "failed"
+        failure_reason = (
+            world.failure["reason"] if world.failure is not None else type(exc).__name__
+        )
+
+    elapsed = time.monotonic() - start_mono
+    return world, series, status, failure_reason, elapsed
+
+
+def run_single_ecology(
+    *,
+    condition: str,
+    seed: int,
+    genome: CPPNGenome,
+    founder_kind: str,
+    resource_config: ResourceGridConfig,
+    cost_config: EnergyCostConfig,
+    death_config: DeathConfig,
+    separation_config: SeparationConfig,
+    mutation_config: MutationConfig | None,
+    initial_energy: float,
+    energy_max: float,
+    max_cells: int,
+    control_steps: int,
+    timeout_seconds: float,
+    out_dir: Path,
+    verify_replay: bool = False,
+    bond_energy_transfer_rate: float = 0.0,
+    purpose: str | None = None,
+) -> dict:
+    """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
+    out_path = Path(out_dir)
+    if out_path.exists() and any(out_path.iterdir()):
+        raise FileExistsError(
+            f"refusing to overwrite non-empty run output directory: {out_path}"
+        )
+    ensure_dir(out_path)
+    world, series, status, failure_reason, elapsed = _execute_world(
+        genome=genome,
+        seed=seed,
+        resource_config=resource_config,
+        cost_config=cost_config,
+        death_config=death_config,
+        separation_config=separation_config,
+        mutation_config=mutation_config,
+        initial_energy=initial_energy,
+        energy_max=energy_max,
+        max_cells=max_cells,
+        control_steps=control_steps,
+        timeout_seconds=timeout_seconds,
+        bond_energy_transfer_rate=bond_energy_transfer_rate,
+    )
+
+    # Persist artifacts before post-run assertions so failure diagnostics are never lost.
+    lineage = world.agent_lineage
+    arrays = {col: np.asarray(vals, dtype=float) for col, vals in series.items()}
+    write_metrics_csv_npz(out_path, arrays, header=METRIC_COLUMNS)
+    _write_json(out_path / "events.json", world.events)
+    _write_json(out_path / "lineage.json", lineage)
+    final_snap = world.snapshot()
+    _write_json(out_path / "final_snapshot.json", final_snap)
+    if world.failure is not None:
+        _write_json(out_path / "failure.json", world.failure)
+
+    root = Path(__file__).resolve().parents[2]
+    metadata = {
+        "condition": condition,
+        "seed": int(seed),
+        "founder_kind": founder_kind,
+        "founder_genome": genome.to_dict(),
+        "resource_config": asdict(resource_config),
+        "cost_config": asdict(cost_config),
+        "death_config": asdict(death_config),
+        "separation_config": asdict(separation_config),
+        "mutation_config": None if mutation_config is None else asdict(mutation_config),
+        "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
+        "initial_energy": float(initial_energy),
+        "energy_max": float(energy_max),
+        "max_cells": int(max_cells),
+        "control_steps": int(control_steps),
+        "timeout_seconds": float(timeout_seconds),
+        "git": _git_provenance(root),
+        "source_hashes": _source_hashes(root),
+        "command": sys.argv,
+        "versions": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "matplotlib": matplotlib.__version__,
+        },
+        "purpose": (
+            purpose
+            if purpose is not None
+            else (
+                "P5-05 finite shared-environment ecology without external rank selection; "
+                "mechanism/ecology evaluation, not proof of de-novo evolution or OEE"
+            )
+        ),
+    }
+    _write_json(out_path / "metadata.json", metadata)
+
+    max_res_err, max_cell_err = _conservation_errors(world)
+    if (
+        not math.isfinite(max_res_err)
+        or not math.isfinite(max_cell_err)
+        or max_res_err > 1e-8
+        or max_cell_err > 1e-8
+    ):
+        raise RuntimeError(
+            f"conservation error exceeded tolerance: resource={max_res_err}, cell={max_cell_err}"
+        )
+
+    # Wall-clock timeout is a non-deterministic operational interruption; do not
+    # misclassify it as a determinism mismatch by replaying against it.
+    replay_exact_match: bool | None = None
+    if verify_replay and failure_reason != "timeout":
+        replay_world, _, replay_status, replay_reason, _ = _execute_world(
+            genome=genome,
+            seed=seed,
+            resource_config=resource_config,
+            cost_config=cost_config,
+            death_config=death_config,
+            separation_config=separation_config,
+            mutation_config=mutation_config,
+            initial_energy=initial_energy,
+            energy_max=energy_max,
+            max_cells=max_cells,
+            control_steps=control_steps,
+            timeout_seconds=timeout_seconds,
+            bond_energy_transfer_rate=bond_energy_transfer_rate,
+        )
+        if replay_reason == "timeout":
+            replay_exact_match = None
+        else:
+            replay_exact_match = (
+                replay_status == status
+                and replay_reason == failure_reason
+                and replay_world.events == world.events
+                and replay_world.balance_history == world.balance_history
+                and replay_world.agent_lineage == world.agent_lineage
+                and replay_world.snapshot() == world.snapshot()
+            )
+            if not replay_exact_match:
+                raise RuntimeError(
+                    f"independent replay mismatch for condition={condition} seed={seed}"
+                )
+
+    # Compute post-initial-energy reproduction counts, including births in a partially
+    # executed failing interval via live cumulative totals as fallback.
+    cum = world.cumulative_balance
+    cum_intake_by_interval: dict[int, float] = {}
+    cum_spent_by_interval: dict[int, float] = {}
+    running_intake = 0.0
+    running_spent = 0.0
+    for entry in world.balance_history:
+        running_intake += float(entry["intake"])
+        running_spent += (
+            float(entry["maintenance_paid"])
+            + float(entry["action_paid"])
+            + float(entry["bud_cost_paid"])
+            + float(entry["reproduce_cost_paid"])
+            + float(entry["death_energy_lost"])
+        )
+        interval_id = int(entry["control_interval"])
+        cum_intake_by_interval[interval_id] = running_intake
+        cum_spent_by_interval[interval_id] = running_spent
+
+    live_cum_intake = float(cum["intake"])
+    live_cum_spent = (
+        float(cum["maintenance_paid"])
+        + float(cum["action_paid"])
+        + float(cum["bud_cost_paid"])
+        + float(cum["reproduce_cost_paid"])
+        + float(cum["death_energy_lost"])
+    )
+
+    agent_birth_events = [
+        e for e in world.events if e["event"] == "agent_birth" and e["status"] == "born"
+    ]
+    post_initial_births = sum(
+        1
+        for e in agent_birth_events
+        if cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
+        > initial_energy
+    )
+    post_initial_gen2plus_births = sum(
+        1
+        for e in agent_birth_events
+        if int(e["generation"]) >= 2
+        and cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
+        > initial_energy
+    )
+    post_initial_spent_births = sum(
+        1
+        for e in agent_birth_events
+        if cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
+        > initial_energy
+        and cum_spent_by_interval.get(int(e["control_interval"]), live_cum_spent)
+        > initial_energy
+    )
+
+    alive_ids = set(world.agents)
+    unique_total = len({e["genome_hash"] for e in lineage})
+    unique_final = len({e["genome_hash"] for e in lineage if e["id"] in alive_ids})
+    total_mutations = sum(int(e["mutation_count"]) for e in lineage)
+
+    extinction_interval: int | None = None
+    for idx, count in enumerate(series["cells"]):
+        if count == 0.0:
+            extinction_interval = int(series["control_interval"][idx])
+            break
+
+    return {
+        "condition": condition,
+        "seed": int(seed),
+        "founder_kind": founder_kind,
+        "status": status,
+        "failure_reason": failure_reason,
+        "completed_intervals": int(world.time),
+        "extinct": bool(world.extinct),
+        "extinction_interval": extinction_interval,
+        "agent_births": len(agent_birth_events),
+        "agent_deaths": sum(1 for e in world.events if e["event"] == "agent_death"),
+        "buds": sum(
+            1 for e in world.events if e["event"] == "bud" and e["status"] == "born"
+        ),
+        "cell_deaths": sum(1 for e in world.events if e["event"] == "cell_death"),
+        "max_generation": max((int(e["generation"]) for e in lineage), default=0),
+        "max_cells_observed": int(max(series["cells"], default=0.0)),
+        "max_active_agents_observed": int(max(series["active_agents"], default=0.0)),
+        "max_cells_per_agent_observed": int(
+            max(series["max_cells_per_agent"], default=0.0)
+        ),
+        "mean_cells_per_agent_final": float(
+            series["mean_cells_per_agent"][-1]
+            if series["mean_cells_per_agent"]
+            else 0.0
+        ),
+        "max_occupancy_ratio": float(max(series["occupancy_ratio"], default=0.0)),
+        "final_cells": int(len(world.cells)),
+        "final_active_agents": int(len(world.agents)),
+        "initial_energy": float(initial_energy),
+        "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
+        "cumulative_intake": float(cum["intake"]),
+        "cumulative_bond_energy_transferred": float(cum["bond_energy_transferred"]),
+        "cumulative_regenerated": float(cum["regenerated"]),
+        "cumulative_maintenance_paid": float(cum["maintenance_paid"]),
+        "cumulative_action_paid": float(cum["action_paid"]),
+        "cumulative_bud_cost_paid": float(cum["bud_cost_paid"]),
+        "cumulative_reproduce_cost_paid": float(cum["reproduce_cost_paid"]),
+        "cumulative_death_energy_lost": float(cum["death_energy_lost"]),
+        "intake_to_initial_energy_ratio": float(cum["intake"] / initial_energy),
+        "post_initial_energy_agent_births": int(post_initial_births),
+        "post_initial_energy_gen2plus_births": int(post_initial_gen2plus_births),
+        "post_initial_energy_spent_agent_births": int(post_initial_spent_births),
+        "unique_genome_hashes_total": int(unique_total),
+        "unique_genome_hashes_final": int(unique_final),
+        "total_mutations_recorded": int(total_mutations),
+        "max_resource_conservation_error": float(max_res_err),
+        "max_cell_energy_conservation_error": float(max_cell_err),
+        "replay_exact_match": replay_exact_match,
+        "elapsed_seconds": float(elapsed),
+        "out_dir": str(out_path),
+    }
+
+
+def _plot_comparison(out_dir: Path, run_records: list[dict]) -> Path:
+    """Plot time-series comparison across all main P5-05 founder runs (all seeds)."""
+    condition_styles = {
+        "regen_starve_clone": ("starve + clone", "#1f77b4", "-"),
+        "regen_starve_mutate": ("starve + mutate", "#ff7f0e", "--"),
+        "regen_aged_clone": ("max_age + clone", "#2ca02c", "-"),
+        "regen_aged_mutate": ("max_age + mutate", "#d62728", "--"),
+        "no_regen_control": ("no_regen control", "#7f7f7f", "-."),
+    }
+
+    fig, axes = plt.subplots(3, 1, figsize=(10.5, 10.5), sharex=True)
+    seen_counts: dict[str, int] = {}
+    for rec in run_records:
+        cond = rec["condition"]
+        if cond not in condition_styles:
+            continue
+        npz_path = Path(rec["out_dir"]) / "metrics.npz"
+        if not npz_path.is_file():
+            continue
+        data = np.load(npz_path)
+        t = data["control_interval"]
+        if len(t) == 0:
+            continue
+        base_label, color, style = condition_styles[cond]
+        idx = seen_counts.get(cond, 0)
+        seen_counts[cond] = idx + 1
+        alpha = max(0.45, 1.0 - 0.22 * idx)
+        suffix = f" (s{rec['seed']})" if "mutate" in cond else ""
+        if rec["extinct"]:
+            suffix += f" [ext t={rec['extinction_interval']}]"
+        label = f"{base_label}{suffix}"
+        axes[0].plot(
+            t, data["active_agents"], label=label, color=color, linestyle=style, alpha=alpha
+        )
+        axes[1].plot(
+            t,
+            data["cumulative_agent_births"],
+            label=label,
+            color=color,
+            linestyle=style,
+            alpha=alpha,
+        )
+        axes[1].plot(
+            t,
+            data["cumulative_agent_deaths"],
+            color=color,
+            linestyle=":",
+            alpha=0.45 * alpha,
+        )
+        axes[2].plot(
+            t, data["total_resource"], label=label, color=color, linestyle=style, alpha=alpha
+        )
+
+    axes[0].set_ylabel("Active Agents")
+    axes[0].set_title("P5-05 Finite Ecology Comparison (All Main Seeds, No External Selection)")
+    if axes[0].get_legend_handles_labels()[0]:
+        axes[0].legend(loc="best", fontsize=7.5, ncol=2)
+    axes[0].grid(True, alpha=0.3)
+
+    axes[1].set_ylabel("Cumulative Births / Deaths")
+    axes[1].text(
+        0.01,
+        0.90,
+        "Solid/dashed/dash-dot: agent_birth; faint dotted: agent_death",
+        transform=axes[1].transAxes,
+        fontsize=8,
+    )
+    axes[1].grid(True, alpha=0.3)
+
+    axes[2].set_ylabel("Total Grid Resource")
+    axes[2].set_xlabel("Control Interval")
+    axes[2].grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    plot_path = out_dir / "ecology_comparison.png"
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    return plot_path
+
+
+def _plot_final_spatial(out_dir: Path, run_records: list[dict]) -> Path:
+    """Plot final resource grid heatmap and surviving cells (including off-grid cells)."""
+    by_cond: dict[str, list[dict]] = {}
+    for rec in run_records:
+        by_cond.setdefault(rec["condition"], []).append(rec)
+
+    panel_specs = [
+        ("regen_starve_clone", "starve + clone"),
+        ("regen_aged_clone", "max_age + clone"),
+        ("regen_aged_mutate", "max_age + mutate"),
+        ("no_regen_control", "no_regen control"),
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(10.5, 9.5))
+    for ax, (cond, title) in zip(axes.ravel(), panel_specs):
+        cond_runs = by_cond.get(cond, [])
+        if not cond_runs:
+            ax.set_visible(False)
+            continue
+        rec = cond_runs[0]
+        snap = json.loads(
+            (Path(rec["out_dir"]) / "final_snapshot.json").read_text(encoding="utf-8")
+        )
+        res = snap["resources"]
+        amounts = np.asarray(res["amounts"], dtype=float)
+        ox, oy = float(res["origin"][0]), float(res["origin"][1])
+        cs = float(res["cell_size"])
+        x_max = ox + res["width"] * cs
+        y_max = oy + res["height"] * cs
+        extent = [ox, x_max, oy, y_max]
+        ax.imshow(
+            amounts,
+            origin="lower",
+            extent=extent,
+            vmin=0.0,
+            vmax=max(float(res["capacity"]), 1e-6),
+            cmap="YlGn",
+        )
+        # Draw resource grid boundary explicitly so off-grid cells remain clearly visible.
+        ax.plot(
+            [ox, x_max, x_max, ox, ox],
+            [oy, oy, y_max, y_max, oy],
+            color="black",
+            linestyle="--",
+            linewidth=0.8,
+            alpha=0.6,
+        )
+
+        gen_by_agent = {entry["id"]: entry["generation"] for entry in snap["agent_lineage"]}
+        cells = snap["cells"]
+        off_grid = 0
+        xlim_lo, xlim_hi = ox, x_max
+        ylim_lo, ylim_hi = oy, y_max
+        if cells:
+            xs = [float(c["position"][0]) for c in cells]
+            ys = [float(c["position"][1]) for c in cells]
+            for x, y in zip(xs, ys):
+                if not (ox <= x < x_max and oy <= y < y_max):
+                    off_grid += 1
+            xlim_lo = min(xlim_lo, min(xs) - 0.5)
+            xlim_hi = max(xlim_hi, max(xs) + 0.5)
+            ylim_lo = min(ylim_lo, min(ys) - 0.5)
+            ylim_hi = max(ylim_hi, max(ys) + 0.5)
+            gens = [gen_by_agent.get(c["agent_id"], 0) for c in cells]
+            pos_by_id = {c["id"]: c["position"] for c in cells}
+            for first, second in snap["bonds"]:
+                p1, p2 = pos_by_id[first], pos_by_id[second]
+                ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color="black", linewidth=1.0, zorder=2)
+            sc = ax.scatter(
+                xs,
+                ys,
+                c=gens,
+                cmap="viridis",
+                s=45,
+                edgecolors="black",
+                linewidths=0.6,
+                zorder=3,
+            )
+            fig.colorbar(sc, ax=ax, fraction=0.046, pad=0.04, label="Generation")
+        else:
+            ax.text(
+                0.5,
+                0.5,
+                "EXTINCT",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                fontsize=12,
+                fontweight="bold",
+                color="crimson",
+            )
+
+        seed_note = f" (s{rec['seed']})" if len(cond_runs) > 1 else ""
+        survival_note = ""
+        if len(cond_runs) > 1:
+            survived = sum(1 for r in cond_runs if not r["extinct"])
+            survival_note = f"; survived={survived}/{len(cond_runs)} seeds"
+        off_grid_note = f", off_grid={off_grid}" if off_grid else ""
+        ax.set_title(
+            f"{title}{seed_note}{survival_note}\n"
+            f"(cells={rec['final_cells']}{off_grid_note}, agents={rec['final_active_agents']}, max_gen={rec['max_generation']})",
+            fontsize=8.5,
+        )
+        ax.set_xlim(xlim_lo, xlim_hi)
+        ax.set_ylim(ylim_lo, ylim_hi)
+        ax.set_aspect("equal")
+
+    fig.suptitle("P5-05 Final Spatial Resource & Agent Distribution", fontsize=12)
+    fig.tight_layout()
+    plot_path = out_dir / "final_spatial_snapshots.png"
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    return plot_path
+
+
+def run_finite_ecology_suite(
+    out_dir: str | Path,
+    *,
+    config: FiniteEcologyConfig | None = None,
+) -> dict:
+    """Run all P5-05 conditions, verify independent replays, and save summary + plots."""
+    cfg = FiniteEcologyConfig() if config is None else config
+    root_out = Path(out_dir)
+    if root_out.exists() and any(root_out.iterdir()):
+        raise FileExistsError(
+            f"refusing to overwrite non-empty experiment directory: {root_out}"
+        )
+    ensure_dir(root_out)
+
+    founder = minimal_reproducer_genome()
+    runs: list[dict] = []
+
+    schedule = [
+        (
+            "regen_starve_clone",
+            0,
+            founder,
+            "minimal_reproducer",
+            cfg.make_resource_config(regen_per_interval=cfg.regen_per_interval),
+            DeathConfig(kill_at_zero_energy=True, max_age=None),
+            None,
+            True,
+        ),
+        *[
+            (
+                "regen_starve_mutate",
+                seed,
+                founder,
+                "minimal_reproducer",
+                cfg.make_resource_config(regen_per_interval=cfg.regen_per_interval),
+                DeathConfig(kill_at_zero_energy=True, max_age=None),
+                cfg.mutation_config,
+                True,
+            )
+            for seed in cfg.mutate_seeds
+        ],
+        (
+            "regen_aged_clone",
+            0,
+            founder,
+            "minimal_reproducer",
+            cfg.make_resource_config(regen_per_interval=cfg.regen_per_interval),
+            DeathConfig(kill_at_zero_energy=True, max_age=cfg.max_age),
+            None,
+            True,
+        ),
+        *[
+            (
+                "regen_aged_mutate",
+                seed,
+                founder,
+                "minimal_reproducer",
+                cfg.make_resource_config(regen_per_interval=cfg.regen_per_interval),
+                DeathConfig(kill_at_zero_energy=True, max_age=cfg.max_age),
+                cfg.mutation_config,
+                True,
+            )
+            for seed in cfg.mutate_seeds
+        ],
+        (
+            "no_regen_control",
+            0,
+            founder,
+            "minimal_reproducer",
+            cfg.make_resource_config(regen_per_interval=0.0),
+            DeathConfig(kill_at_zero_energy=True, max_age=cfg.max_age),
+            None,
+            True,
+        ),
+        *[
+            (
+                "random_diagnostic",
+                seed,
+                random_lifecycle_genome(seed),
+                f"random_18_8_11_seed_{seed}",
+                cfg.make_resource_config(regen_per_interval=cfg.regen_per_interval),
+                DeathConfig(kill_at_zero_energy=True, max_age=cfg.max_age),
+                cfg.mutation_config,
+                False,
+            )
+            for seed in cfg.random_seeds
+        ],
+    ]
+
+    for (
+        condition,
+        seed,
+        genome,
+        founder_kind,
+        res_cfg,
+        death_cfg,
+        mut_cfg,
+        verify_replay,
+    ) in schedule:
+        run_dir = root_out / f"{condition}_seed{seed}"
+        record = run_single_ecology(
+            condition=condition,
+            seed=seed,
+            genome=genome,
+            founder_kind=founder_kind,
+            resource_config=res_cfg,
+            cost_config=cfg.cost_config,
+            death_config=death_cfg,
+            separation_config=cfg.separation_config,
+            mutation_config=mut_cfg,
+            initial_energy=cfg.initial_energy,
+            energy_max=cfg.energy_max,
+            max_cells=cfg.max_cells,
+            control_steps=cfg.control_steps,
+            timeout_seconds=cfg.timeout_seconds,
+            out_dir=run_dir,
+            verify_replay=verify_replay,
+        )
+        runs.append(record)
+
+    comparison_plot = _plot_comparison(root_out, runs)
+    spatial_plot = _plot_final_spatial(root_out, runs)
+
+    replayed = [r for r in runs if r["replay_exact_match"] is not None]
+    failed_runs = [r for r in runs if r["status"] != "completed"]
+    timeout_runs = [r for r in failed_runs if r["failure_reason"] == "timeout"]
+    summary = {
+        "experiment": "p5_05_finite_ecology",
+        "config": asdict(cfg),
+        "all_completed": len(failed_runs) == 0,
+        "failed_run_count": len(failed_runs),
+        "timeout_run_count": len(timeout_runs),
+        "all_replays_matched": all(r["replay_exact_match"] is True for r in replayed),
+        "replayed_run_count": len(replayed),
+        "plots": {
+            "ecology_comparison": str(comparison_plot),
+            "final_spatial_snapshots": str(spatial_plot),
+        },
+        "runs": runs,
+    }
+    _write_json(root_out / "summary.json", summary)
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the P5-05 finite shared-environment ecology suite."
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory (must not exist with existing files).",
+    )
+    parser.add_argument(
+        "--control-steps",
+        type=int,
+        default=200,
+        help="Control intervals per run (default: 200).",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=120.0,
+        help="Operational wall-clock timeout per run (default: 120.0).",
+    )
+    args = parser.parse_args(argv)
+    cfg = FiniteEcologyConfig(
+        control_steps=args.control_steps,
+        timeout_seconds=args.timeout_seconds,
+    )
+    summary = run_finite_ecology_suite(args.out_dir, config=cfg)
+    print(
+        f"Finished {len(summary['runs'])} runs "
+        f"(failed={summary['failed_run_count']}, timeouts={summary['timeout_run_count']}, "
+        f"all_replays_matched={summary['all_replays_matched']}) -> {args.out_dir}"
+    )
+    return 0 if summary["all_completed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

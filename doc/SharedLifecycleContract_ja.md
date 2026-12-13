@@ -235,6 +235,115 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **確認コマンド:** `$env:MPLBACKEND='Agg'; python -m pytest tests -q`（689 passed、回帰なし）
 - **限界:** 上記テストは手組の診断用 CPPN による身体境界・分離機構の決定論的確認であり、生殖時変異を伴う自律生態・複数世代継続（P5-05）の証拠ではない。
 
+---
+
+## P5-05: 外部順位選択なしの有限生態実験
+
+**状態:** 承認済み・実行済み（P5-05）  
+**問い:** 外部 evaluator による親選択を外した共有の有限再生環境において、Agent の birth/death・資源収支・密度・系統を記録し、初期エネルギー消費後も複数世代の再生産が成立するか、また「資源再生の有無」「有限寿命 `max_age` の有無」「固定構造パラメータ変異の有無」で個体数・世代・絶滅・静的占有・遺伝子型変化にどのような差が生じるか。  
+**証拠レベル:** 有限生態系での機構・収支・複数世代継続および条件比較の観察（ランダム初期個体からの生殖能力獲得、多細胞化、累積進化、多様性維持、OEE の証拠ではない）。
+
+### 追加した生殖時変異契約（`mutation_config`）
+
+- **既存互換:** `SharedLifecycleWorld(..., mutation_config: MutationConfig | None = None)`（既定 `None` で P5-01〜P5-04 と完全互換）。
+- **決定論的 RNG 導出と所有権:** `mutation_config` 指定時の `reproduce` では、`SeedSequence([self.seed, 0x4D555441, child_agent_order])`（`PCG64`）から独立した RNG を導出し、`parent_agent.genome.mutate(mutation_config, rng)` で子孫専用の新規 `CPPNGenome` を生成する。親の `genome` や同 Agent 内 `bud` には一切漏れない。
+- **記録:** `agent_birth`（`born`）イベントおよび `agent_lineage` に `genome_hash`（SHA-256）、`mutation_count`、`mutations` を記録する。
+
+### 実験条件・対照・予算（`experiments\shared_lifecycle\ecology.py`）
+
+- **共有環境（全条件共通、外部順位選択なし）:**
+  - 資源グリッド: `9×9`, `cell_size=1.0`, `capacity=4.0`（総容量 `324.0`）, `max_intake_per_cell=1.5`, `initial_fill=1.0`, 再生条件 `regen_per_interval=0.5`（枯渇対照 `0.0`）
+  - コスト: `maintenance_cost=0.4`, `contraction_cost_rate=0.2`, `bud_cost=1.0`, `reproduce_cost=2.0`, `reproduce_min_energy=4.0`
+  - 初期エネルギー: `initial_energy=6.0`, `energy_max=8.0`、物理分離: `SeparationConfig(distance=1.5, speed=0.8)`、安全上限: `max_cells=64`
+  - 予算: 各 run `200` 制御区間（2,000 物理ステップ）、実時間 `timeout_seconds=120.0`（運用上の安全保護のみ）
+  - 変異条件: `MutationConfig(weight_probability=0.2, bias_probability=0.2, activation_probability=0.05, weight_std=0.1, bias_std=0.1)`
+- **初期個体（手組 Founder とランダム初期診断を分離）:**
+  - **本実験 Founder（手組の診断用 18→11 最小生殖個体 `minimal_reproducer_genome()`）:** `state[0..1]` の 2D 振動で `reproduce` 方向が回転し、エネルギー条件を満たすと子孫を放出する手組 CPPN（`bud_gate=0.0` で初期は単細胞、`bud` 用結合は変異可能）。
+  - **ランダム初期診断（`random_lifecycle_genome(seed)`）:** Phase 2 同系統の 18→8→11 ランダム CPPN（5 seed: `0..4`）を再生あり・`max_age=40`・変異あり環境へ単独投入。
+
+### 実行結果と観察（`outputs\p5_05_finite_ecology_20261206_v2`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.ecology --out-dir outputs\p5_05_finite_ecology_20261206_v2 --control-steps 200 --timeout-seconds 120`
+- **技術的検証:** 全 14 run が `status=completed`（物理発散・タイムアウト 0 件）、本実験 9 run 全件で独立再実行が完全一致（`all_replays_matched=True`）、収支保存誤差は全 run で資源 $\le 4.9 \times 10^{-13}$（最大 `4.83e-13`）・Cell エネルギー $\le 1.7 \times 10^{-12}$（最大 `1.66e-12`）。
+
+| 条件 | seed | 結果 | 絶滅区間 | `agent_birth` | `agent_death` | `bud` | 最大世代 | 初期E超 `birth`（gen2+） | 最終生存 Agent | 累計摂取 | 累計再生 | ユニーク遺伝子型（総/最終） |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `regen_starve_clone` | 0 | 生存 | — | 55 | 41 | 0 | 5 | 54 (53) | 15 | 1167.0 | 1142.5 | 1 / 1 |
+| `regen_starve_mutate` | 0 | 生存 | — | 51 | 36 | 0 | 5 | 50 (49) | 16 | 1154.8 | 1133.0 | 51 / 15 |
+| `regen_starve_mutate` | 1 | 生存 | — | 38 | 26 | 0 | 5 | 37 (36) | 13 | 994.6 | 976.4 | 39 / 13 |
+| `regen_starve_mutate` | 2 | 生存 | — | 32 | 21 | 0 | 5 | 31 (30) | 12 | 883.0 | 869.0 | 33 / 12 |
+| `regen_aged_clone` | 0 | 絶滅 | 102 | 19 | 20 | 0 | 5 | 18 (17) | 0 | 279.8 | 279.8 | 1 / 0 |
+| `regen_aged_mutate` | 0 | 生存 | — | 122 | 98 | 0 | 16 | 121 (120) | 25 | 1504.4 | 1427.6 | 122 / 25 |
+| `regen_aged_mutate` | 1 | 絶滅 | 60 | 16 | 17 | 0 | 4 | 15 (14) | 0 | 233.8 | 233.8 | 17 / 0 |
+| `regen_aged_mutate` | 2 | 絶滅 | 105 | 19 | 20 | 0 | 5 | 18 (17) | 0 | 237.3 | 237.3 | 20 / 0 |
+| `no_regen_control` | 0 | 絶滅 | 18 | 3 | 4 | 0 | 3 | 2 (2) | 0 | 16.0 | 0.0 | 1 / 0 |
+| `random_diagnostic` | 0–4 | 全5件絶滅 | 39 | 0 | 1 | 0 | 0 | 0 (0) | 0 | 17.7–20.1 | 17.7–20.1 | 1 / 0 |
+
+- **観察（事実）:**
+  - **枯渇対照との差:** 資源再生なし（`no_regen_control`）は区間 18 で絶滅したのに対し、資源再生ありの生存 run では初期エネルギー `6.0` を大きく上回る累計摂取（`883.0〜1504.4`）と初期エネルギー超過（累計摂取・累計消費ともに `> 6.0`）後の世代 2 以上 `agent_birth`（`30〜120` 件）が発生した。
+  - **餓死のみ条件（`max_age=None`）:** 無変異・変異ありとも全 4 run が 200 区間生存したが、全件で `max_gen=5` に留まり、初期世代を含む個体がタイルを占拠し続ける半・静的占有が観察された。
+  - **有限寿命条件（`max_age=40`）:** 無変異（`regen_aged_clone`）は区間 102 で絶滅し、変異ありでも 3 seed 中 2 seed（s1, s2）は区間 60・105 で絶滅した。一方 s0 は区間 54–58 および 74–77 の 2 個体ボトルネックを経てグリッド全域へ広がり、200 区間時点で 25 Agent（うちグリッド外 3 Cell）・最大世代 16・累積 `agent_birth=122`・`agent_death=98` へ到達した。
+  - **ランダム初期診断（5 seed）:** 全 5 seed で `agent_birth=0`・`bud=0` のまま、維持費と摂取が均衡して `max_age=40`（区間 39）で寿命死した。
+  - **形態面の観察:** 全 14 run で `bud=0` であり、200 区間内に多細胞化は生じず単細胞系統のままであった。
+- **成果物:** `outputs\p5_05_finite_ecology_20261206_v2\summary.json`、各 run ディレクトリの `metrics.csv` / `metrics.npz` / `events.json` / `lineage.json` / `metadata.json` / `final_snapshot.json`、可視化 `ecology_comparison.png`（本実験全 seed 描画） / `final_spatial_snapshots.png`（グリッド境界と `off_grid` 明示）。
+- **限界:**
+  - 本実験の複数世代継続は手組の最小生殖 Founder からの結果であり、ランダム初期個体からの生殖能力の自発的獲得は未達成（5/5 絶滅）。
+  - `max_age=40`＋変異ありでも 3 seed 中 2 seed は絶滅しており、1 seed（s0）の 16 世代到達は安定した進化的適応や多様性維持の保証ではない。
+  - 全 run で単細胞（`bud=0`）のままであり、多細胞身体の有用性・形態多様性・環境改変・OEE の検証は今後の課題である。
+- **テストと確認コマンド:** `tests\test_shared_lifecycle.py`（`mutation_config` 検証・独立ストリーム・`activation` 変異・失敗ロールバック 2 件追加、計 40 件）および `tests\test_shared_lifecycle_ecology.py`（Founder 検証・単一 run 収支/replay・スイート実行/上書き防止・タイムアウト時の `failure.json` 保存と CLI 非ゼロ終了 4 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **695 passed**（回帰なし）。
+
+---
+
+## 長期ブランチ初回診断: 結合介在エネルギー輸送と不均一有限資源での多細胞比較
+
+**状態:** 承認済み・実行済み（Phase 5 ゲート完了後、`bud=0` ボトルネック診断）  
+**問い:** 共有の有限再生環境において、同 Agent 内の `PhysicalBond` を介した保存的エネルギー輸送（拡散）と空間不均一な有限資源（富栄養／貧栄養の市松グリッド）を導入したとき、`bud` で結合多細胞体を作る Founder は、単細胞 Founder および輸送なし対照と比べて、生存・資源摂取・身体維持・初期エネルギー超過後の子孫 Agent 世代数に再現可能な差を生じるか。  
+**証拠レベル:** 共有環境での機構確認および手組 Founder 間の生態対照比較（単細胞やランダム初期個体からの自発的多細胞化進化、形態多様性維持、OEE の証拠ではない）。
+
+### 追加した世界法則契約（opt-in・P5-01〜P5-05 完全互換）
+
+- **既存互換:** `SharedLifecycleWorld(..., bond_energy_transfer_rate=0.0)` および `ResourceGridConfig(..., regen_map=None)` が既定であり、P5-01〜P5-05 の挙動を一切変更しない。18 入力・11 出力の CPPN I/O 契約、4 境界（ownership / bond / `conn_out` / 分離）も維持する。
+- **同 Agent 内 `PhysicalBond` エネルギー輸送（`bond_energy_transfer_rate ∈ [0.0, 0.25]`）:**
+  - 更新順を `Control` → `Physics` → `Intake` → **`Bond Transfer`** → `Metabolism` → `Death & Cleanup` → `Spawn finalization` → `Regeneration` とする（摂取エネルギーを身体内で分配してから維持費・餓死判定を行う）。
+  - ソート済み全 `PhysicalBond(u, v)` に対し、同時更新・順序不変で $f_{u\to v} = k(E_u - E_v)$ を適用する。`_validate_state()` で各 Cell の結合次数 $\le 4$ と同 Agent 内閉じを強制するため、$k \le 0.25$ では各 Cell の更新後エネルギー $E_i' = (1 - k\deg(i))E_i + k\sum_{j\in N(i)} E_j$ が凸結合となり、追加クリップなしで $0 \le E_i' \le E_{\max}$ および厳密保存（$\sum\Delta E = 0$）が成り立つ。
+  - `_reserve_spawn` の早期 `energy_limit` 判定は、隣接 bond から受け取り得る最大エネルギー上限 $(1 - k\deg)E^{\max}_{\text{intake}} + k\deg E_{\max}$ を考慮し、輸送により到達可能な合法 spawn を誤拒否しない。
+  - 毎区間・累計の収支台帳に `bond_energy_transferred`（$\sum |f_{u\to v}|$）を、`snapshot()` に `bond_energy_transfer_rate` を記録する。
+- **空間不均一な再生マップ（`ResourceGridConfig.regen_map`）:**
+  - 任意の `height × width` 非負有限値行列を受け付け、タイルごとに再生量を指定可能とする（`snapshot()["resources"]["regen_map"]` へ保存）。
+
+### 実験条件と実行結果（`outputs\multicellular_bond_transfer_20261213`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.multicellular_ecology --out-dir outputs\multicellular_bond_transfer_20261213 --control-steps 200 --timeout-seconds 120 --transfer-rate 0.2`
+- **共通条件:** `9×9` グリッド（`capacity=4.0`, `max_intake=1.5`, `initial_fill=1.0`）、コスト・分離設定は P5-05 と同一、`DeathConfig(kill_at_zero_energy=True, max_age=None)`、無変異、`seed=0`、`200` 制御区間、`max_cells=64`、`timeout_seconds=120.0`（運用保護のみ）。
+- **資源パターン:** 市松模様（`(ix+iy) % 2 == 0` が富栄養 `0.9`・奇数タイルが貧栄養 `0.1`、平均再生量 `0.505` で均質対照 `0.5` と総再生予算を近似一致）。
+- **診断用多細胞 Founder（`minimal_multicellular_reproducer_genome()`）:** 既存 18 入力の `mask[0]`（input 14）を用いて `bud_gate = 1.0 - mask[0]` とし、孤立 Cell が 1 回 `bud` して 2 細胞結合体で出芽を止め、単細胞 Founder と同じ回転 `reproduce` を行う手組 18→11 CPPN。
+- **技術的検証:** 全 6 条件が `status=completed`（発散・タイムアウト 0 件）、全 6 件で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 1.02\times 10^{-12}$・Cell エネルギー $\le 1.51\times 10^{-12}$。
+
+| 条件 | 結果 | `agent_birth` | `agent_death` | `buds` | `cell_deaths` | 最大世代 | 最終 Cell / Agent（平均 C/A） | 累計摂取 | 累計結合輸送 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `patchy_multicell_transfer` | 生存 | 42 | 34 | 26 | 52 | 5 | 17 / 9（`1.89`, bonds=8） | 1416.9 | 255.9 |
+| `patchy_multicell_no_transfer` | 生存 | 83 | 74 | 124 | 193 | 6 | 15 / 10（`1.50`, bonds=5） | 1526.7 | 0.0 |
+| `patchy_unicell_transfer` | 生存 | 117 | 105 | 0 | 105 | 8 | 13 / 13（`1.00`, bonds=0） | 1100.0 | 0.0 |
+| `uniform_multicell_transfer` | 生存 | 27 | 19 | 31 | 42 | 5 | 17 / 9（`1.89`, bonds=8） | 1395.5 | 80.8 |
+| `uniform_unicell_no_transfer` | 生存 | 55 | 41 | 0 | 41 | 5 | 15 / 15（`1.00`, bonds=0） | 1167.0 | 0.0 |
+| `no_regen_multicell_transfer` | 絶滅（t=17） | 2 | 3 | 3 | 6 | 1 | 0 / 0（`0.00`, bonds=0） | 28.0 | 4.0 |
+
+- **観察（事実）:**
+  - **身体維持と輸送の効果（市松・多細胞同士の比較）:** 輸送あり（`k=0.2`）では累計輸送 `255.9` が発生し、最終時点で 9 Agent 中 8 個体が 2 細胞結合体を維持（`mean_cells_per_agent=1.89`, `bonds=8`、グリッド外 2 Cell を含む結合体も生存）。一方、輸送なし（`k=0.0`）では貧栄養タイル側の細胞が繰り返し餓死して再出芽する回転が起き、`cell_deaths=193`（輸送ありの 3.7 倍）・`buds=124`（4.8 倍）へ増加し、結合体維持率も低下した（`mean_cells_per_agent=1.50`, `bonds=5`）。
+  - **不均一 vs 均質の輸送量差:** 同じ多細胞＋輸送条件でも、市松環境（`255.9`）は均質環境（`80.8`）の約 3.2 倍のエネルギー輸送が生じた。
+  - **多細胞 vs 単細胞のトレードオフ:** 多細胞＋輸送は単細胞より最終総 Cell 数（`17` vs `13〜15`）と累計摂取（市松 `1416.9` vs `1100.0`、均質 `1395.5` vs `1167.0`）が高く、死亡数も少ない（市松 `cell_deaths=52` / `agent_deaths=34` vs 単細胞 `105`）。一方で、Agent 数（`9` vs `13〜15`）、累計 `agent_birth`（市松 `42` vs `117`、均質 `27` vs `55`）、最大世代（市松 `5` vs `8`）では単細胞が上回った。
+  - **枯渇対照:** `no_regen_multicell_transfer` は区間 17 で絶滅し、初期エネルギー超過後の `agent_birth` は 0 件だった。
+- **解釈（観察との分離）と限界:**
+  - 本設定（`regen_rich=0.9 > maintenance=0.4`, `max_age=None`）では、富栄養タイルに着地した単細胞は 1 細胞だけで十分な黒字（`+0.5/区間`）を得て単独で高頻度に生殖できるため、結合輸送は**多細胞体の維持・総細胞数・総摂取・貧栄養／グリッド外細胞の生存維持には明確に効いた一方、Agent 数・生殖頻度では単細胞を上回る条件にはなっていない**。
+  - すべて手組 Founder・無変異・単一 seed の単独培養比較であり、同一環境での混在競争、変異による多細胞化の自発的獲得、Profile 分化、多様性維持、OEE を示すものではない。
+- **成果物:** `outputs\multicellular_bond_transfer_20261213\summary.json`、`multicellular_comparison.png`、`final_spatial_snapshots.png`、および各条件ディレクトリ。
+- **テストと確認コマンド:**
+  - `tests\test_shared_lifecycle.py`（5 件追加、計 45 件）、`tests\test_shared_lifecycle_ecology.py`（4 件）、`tests\test_multicellular_ecology.py`（新規 3 件）→ 対象 52 件全件 pass。
+  - 全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **702 passed, 1 failed**（未変更の既存環境依存性能ゲート `tests\test_performance_gate.py::TestPerformanceGate::test_100_cells_200_steps_within_budget` が負荷下 `32.54s > 10s` で 1 件失敗。単独再実行 `python -m pytest tests/test_performance_gate.py -q` は `2 passed in 10.86s`）。
+
+
+
+
 
 
 

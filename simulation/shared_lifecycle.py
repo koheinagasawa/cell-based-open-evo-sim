@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -12,7 +14,7 @@ import numpy as np
 
 from simulation.agent import Agent
 from simulation.cell import Cell
-from simulation.cppn import CPPNGenome
+from simulation.cppn import CPPNGenome, MutationConfig, MutationRecord
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.physics.inertial import (
     InertialPhysicsConfig,
@@ -41,9 +43,37 @@ def _require_positive_int(value, name: str) -> int:
     return int(value)
 
 
+def _genome_hash(genome: CPPNGenome) -> str:
+    payload = json.dumps(
+        genome.to_dict(), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _serialize_mutation_record(record: MutationRecord) -> dict:
+    gene_id = (
+        list(record.gene_id)
+        if isinstance(record.gene_id, tuple)
+        else record.gene_id
+    )
+    return {
+        "parameter": record.parameter,
+        "gene_id": gene_id,
+        "before": record.before,
+        "after": record.after,
+    }
+
+
+def _copy_mutation_record(record: dict) -> dict:
+    copied = dict(record)
+    if isinstance(copied.get("gene_id"), list):
+        copied["gene_id"] = list(copied["gene_id"])
+    return copied
+
+
 @dataclass(frozen=True)
 class ResourceGridConfig:
-    """Configuration for a finite, uniformly regenerating 2D resource grid."""
+    """Configuration for a finite, regenerating 2D resource grid."""
 
     width: int
     height: int
@@ -52,6 +82,7 @@ class ResourceGridConfig:
     regen_per_interval: float
     max_intake_per_cell: float
     initial_fill: float = 1.0
+    regen_map: tuple[tuple[float, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
@@ -80,6 +111,31 @@ class ResourceGridConfig:
         if fill > 1.0:
             raise ValueError("initial_fill must be within [0, 1]")
         object.__setattr__(self, "initial_fill", fill)
+        if self.regen_map is not None:
+            if isinstance(self.regen_map, (str, bytes)) or not isinstance(
+                self.regen_map, Sequence
+            ):
+                raise ValueError(
+                    "regen_map must be a 2D sequence of finite nonnegative reals"
+                )
+            if len(self.regen_map) != self.height:
+                raise ValueError(
+                    f"regen_map height must match grid height ({self.height})"
+                )
+            normalized_rows = []
+            for row in self.regen_map:
+                if isinstance(row, (str, bytes)) or not isinstance(row, Sequence):
+                    raise ValueError(
+                        "regen_map rows must be sequences of finite nonnegative reals"
+                    )
+                if len(row) != self.width:
+                    raise ValueError(
+                        f"regen_map width must match grid width ({self.width})"
+                    )
+                normalized_rows.append(
+                    tuple(_require_finite_real(val, "regen_map") for val in row)
+                )
+            object.__setattr__(self, "regen_map", tuple(normalized_rows))
 
 
 class ResourceGrid:
@@ -96,6 +152,14 @@ class ResourceGrid:
             config.capacity * config.initial_fill,
             dtype=float,
         )
+        if config.regen_map is None:
+            self._regen_array = np.full(
+                (config.height, config.width),
+                config.regen_per_interval,
+                dtype=float,
+            )
+        else:
+            self._regen_array = np.asarray(config.regen_map, dtype=float)
 
     @property
     def total_resource(self) -> float:
@@ -187,7 +251,7 @@ class ResourceGrid:
     def regenerate(self) -> float:
         before = self.amounts.copy()
         np.minimum(
-            self.amounts + self.config.regen_per_interval,
+            self.amounts + self._regen_array,
             self.config.capacity,
             out=self.amounts,
         )
@@ -201,6 +265,11 @@ class ResourceGrid:
             "origin": [self.origin_x, self.origin_y],
             "capacity": self.config.capacity,
             "regen_per_interval": self.config.regen_per_interval,
+            "regen_map": (
+                None
+                if self.config.regen_map is None
+                else [list(row) for row in self.config.regen_map]
+            ),
             "max_intake_per_cell": self.config.max_intake_per_cell,
             "total_resource": self.total_resource,
             "total_capacity": self.total_capacity,
@@ -409,10 +478,12 @@ class LifecycleAgent(Agent):
     def profile_one_contraction_slot(self) -> int:
         return self._profile_one_contraction_slot
 
-    def inherit_offspring(self, agent_order: int) -> LifecycleAgent:
+    def inherit_offspring(
+        self, agent_order: int, *, genome: CPPNGenome | None = None
+    ) -> LifecycleAgent:
         """Create an independent offspring Agent inheriting genotype and rules."""
         return LifecycleAgent(
-            self.genome.copy(),
+            self.genome.copy() if genome is None else genome,
             agent_order=agent_order,
             parent_agent_id=self.id,
             generation=self.generation + 1,
@@ -541,6 +612,8 @@ class SharedLifecycleWorld(World):
         cost_config: EnergyCostConfig | None = None,
         death_config: DeathConfig | None = None,
         separation_config: SeparationConfig | None = None,
+        mutation_config: MutationConfig | None = None,
+        bond_energy_transfer_rate: float = 0.0,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -587,10 +660,20 @@ class SharedLifecycleWorld(World):
             separation_config, SeparationConfig
         ):
             raise ValueError("separation_config must be a SeparationConfig or None")
+        if mutation_config is not None and not isinstance(
+            mutation_config, MutationConfig
+        ):
+            raise ValueError("mutation_config must be a MutationConfig or None")
+        transfer_rate = _require_finite_real(
+            bond_energy_transfer_rate, "bond_energy_transfer_rate"
+        )
+        if transfer_rate > 0.25:
+            raise ValueError("bond_energy_transfer_rate must be within [0, 0.25]")
 
         self.max_cells = int(max_cells)
         self._initial_energy = init_energy
         self._energy_max = max_energy
+        self.bond_energy_transfer_rate = transfer_rate
         self.resource_grid = (
             None if resource_config is None else ResourceGrid(resource_config)
         )
@@ -601,6 +684,7 @@ class SharedLifecycleWorld(World):
         self.separation_config = (
             SeparationConfig() if separation_config is None else separation_config
         )
+        self.mutation_config = mutation_config
         self.root_agent = LifecycleAgent(
             genome,
             agent_order=0,
@@ -619,6 +703,7 @@ class SharedLifecycleWorld(World):
         self._cumulative_totals: dict[str, float] = {
             "regenerated": 0.0,
             "intake": 0.0,
+            "bond_energy_transferred": 0.0,
             "maintenance_due": 0.0,
             "maintenance_paid": 0.0,
             "maintenance_shortfall": 0.0,
@@ -765,7 +850,11 @@ class SharedLifecycleWorld(World):
         self._reserve_spawn("reproduce", parent, value)
 
     def _register_agent_lineage(
-        self, agent: LifecycleAgent, *, birth_control_interval: int
+        self,
+        agent: LifecycleAgent,
+        *,
+        birth_control_interval: int,
+        mutations: Sequence[dict] = (),
     ) -> None:
         self._agent_lineage[agent.id] = {
             "id": agent.id,
@@ -775,10 +864,19 @@ class SharedLifecycleWorld(World):
             "birth_control_interval": int(birth_control_interval),
             "birth_profile": agent.birth_profile,
             "profile_one_contraction_slot": agent.profile_one_contraction_slot,
+            "genome_hash": _genome_hash(agent.genome),
+            "mutation_count": len(mutations),
+            "mutations": [_copy_mutation_record(m) for m in mutations],
             "alive": True,
             "death_control_interval": None,
             "last_cell_id": None,
         }
+
+    def _offspring_mutation_rng(self, child_agent_order: int) -> np.random.Generator:
+        # Stream tag 0x4D555441 ('MUTA') decouples offspring mutation draws from
+        # position-derived Cell RNGs while remaining deterministic per seed/order.
+        ss = np.random.SeedSequence([self.seed, 0x4D555441, int(child_agent_order)])
+        return np.random.Generator(np.random.PCG64(ss))
 
     @property
     def extinct(self) -> bool:
@@ -787,7 +885,10 @@ class SharedLifecycleWorld(World):
     @property
     def agent_lineage(self) -> list[dict]:
         return [
-            dict(entry)
+            {
+                **entry,
+                "mutations": [_copy_mutation_record(m) for m in entry["mutations"]],
+            }
             for entry in sorted(
                 self._agent_lineage.values(), key=lambda e: e["agent_order"]
             )
@@ -835,17 +936,22 @@ class SharedLifecycleWorld(World):
             if self.resource_grid is None
             else self.resource_grid.config.max_intake_per_cell
         )
-        max_possible_energy = (
-            min(self._energy_max, float(parent.energy) + max_intake)
-            - self.cost_config.maintenance_cost
+        degree = sum(
+            parent.id in (b.first, b.second) for b in self.physics_solver.bonds
         )
-        reason = None
-        if kind == "bud":
-            degree = sum(
-                parent.id in (b.first, b.second) for b in self.physics_solver.bonds
+        max_after_intake = min(self._energy_max, float(parent.energy) + max_intake)
+        if self.bond_energy_transfer_rate > 0.0 and degree > 0:
+            # Upper bound after convex bond transfer when every bonded neighbor is at energy_max.
+            max_after_transfer = (
+                (1.0 - self.bond_energy_transfer_rate * degree) * max_after_intake
+                + (self.bond_energy_transfer_rate * degree) * self._energy_max
             )
-            if degree >= 4:
-                reason = "degree_limit"
+        else:
+            max_after_transfer = max_after_intake
+        max_possible_energy = max_after_transfer - self.cost_config.maintenance_cost
+        reason = None
+        if kind == "bud" and degree >= 4:
+            reason = "degree_limit"
         if reason is None and max_possible_energy < required_energy:
             reason = "energy_limit"
         if reason is None and len(self.cells) >= self.max_cells:
@@ -994,7 +1100,21 @@ class SharedLifecycleWorld(World):
         child_velocity = parent_vel_before + half_kick
         parent_vel_after = parent_vel_before - half_kick
 
-        child_agent = parent_agent.inherit_offspring(self._next_agent_order)
+        mutation_records: tuple[dict, ...] = ()
+        if self.mutation_config is not None:
+            mutated_genome, raw_records = parent_agent.genome.mutate(
+                self.mutation_config,
+                self._offspring_mutation_rng(self._next_agent_order),
+            )
+            mutation_records = tuple(
+                _serialize_mutation_record(r) for r in raw_records
+            )
+            child_agent = parent_agent.inherit_offspring(
+                self._next_agent_order, genome=mutated_genome
+            )
+        else:
+            child_agent = parent_agent.inherit_offspring(self._next_agent_order)
+        child_genome_hash = _genome_hash(child_agent.genome)
         child = self._new_cell(
             child_agent,
             self._next_birth_order,
@@ -1016,7 +1136,11 @@ class SharedLifecycleWorld(World):
         parent.energy = energy
         child_agent.cells.append(child)
         self.agents[child_agent.id] = child_agent
-        self._register_agent_lineage(child_agent, birth_control_interval=self.time)
+        self._register_agent_lineage(
+            child_agent,
+            birth_control_interval=self.time,
+            mutations=mutation_records,
+        )
         self.add_cell(child)
         self._next_birth_order += 1
         self._next_agent_order += 1
@@ -1030,6 +1154,9 @@ class SharedLifecycleWorld(World):
             child_cell_id=child.id,
             child_profile=child.profile,
             child_birth_profile=child_agent.birth_profile,
+            genome_hash=child_genome_hash,
+            mutation_count=len(mutation_records),
+            mutations=[_copy_mutation_record(m) for m in mutation_records],
             offset=list(reservation.offset),
             spawn_offset=spawn_offset.tolist(),
             separation_distance=sep_distance,
@@ -1044,6 +1171,40 @@ class SharedLifecycleWorld(World):
             child_energy=energy,
         )
         return float(reservation.reserved_cost)
+
+    def _apply_bond_energy_transfer(self) -> float:
+        """Conservatively diffuse energy across same-agent physical bonds.
+
+        Simultaneous order-invariant update: with degree <= 4 and rate <= 0.25,
+        every updated cell energy is a convex combination of itself and bonded
+        neighbors, preserving [0, energy_max] and exact total energy conservation.
+        """
+        rate = self.bond_energy_transfer_rate
+        if rate <= 0.0 or not self.physics_solver.bonds:
+            return 0.0
+        cells_by_id = {c.id: c for c in self.cells}
+        energies_before = {cid: float(c.energy) for cid, c in cells_by_id.items()}
+        deltas = {cid: 0.0 for cid in cells_by_id}
+        total_transferred = 0.0
+        for bond in sorted(
+            self.physics_solver.bonds, key=lambda b: (b.first, b.second)
+        ):
+            u = bond.first
+            v = bond.second
+            flux = rate * (energies_before[u] - energies_before[v])
+            deltas[u] -= flux
+            deltas[v] += flux
+            total_transferred += abs(flux)
+        for cid in sorted(cells_by_id):
+            delta = deltas[cid]
+            if delta != 0.0:
+                updated = energies_before[cid] + delta
+                if updated < 0.0 and updated >= -1e-12:
+                    updated = 0.0
+                elif updated > self._energy_max and updated <= self._energy_max + 1e-12:
+                    updated = self._energy_max
+                cells_by_id[cid].energy = updated
+        return float(total_transferred)
 
     def _apply_metabolism(self) -> dict[str, float]:
         totals = {
@@ -1246,6 +1407,7 @@ class SharedLifecycleWorld(World):
                     raise ValueError(
                         f"conn_out crosses agent boundary from {cell.id} to {dst_id}"
                     )
+        bond_degrees = {cid: 0 for cid in cell_agents}
         for bond in self.physics_solver.bonds:
             if (
                 bond.first not in cell_agents
@@ -1255,6 +1417,11 @@ class SharedLifecycleWorld(World):
                 raise ValueError(
                     f"bond crosses or escapes agent boundary: {bond.first}-{bond.second}"
                 )
+            bond_degrees[bond.first] += 1
+            bond_degrees[bond.second] += 1
+        for cid, deg in bond_degrees.items():
+            if deg > 4:
+                raise ValueError(f"cell bond degree exceeds 4: {cid} (degree={deg})")
         if self.resource_grid is not None:
             self.resource_grid.validate()
         self.physics_solver.inspect(self.cells)
@@ -1337,6 +1504,12 @@ class SharedLifecycleWorld(World):
             if self.resource_grid is not None:
                 intake, _ = self.resource_grid.harvest(self.cells)
                 self._cumulative_totals["intake"] += intake
+            self._phase = "bond_transfer"
+            self._check_deadline()
+            bond_energy_transferred = self._apply_bond_energy_transfer()
+            self._cumulative_totals[
+                "bond_energy_transferred"
+            ] += bond_energy_transferred
             self._phase = "metabolism"
             self._check_deadline()
             metabolism = self._apply_metabolism()
@@ -1380,6 +1553,7 @@ class SharedLifecycleWorld(World):
                 "resource_after": resource_after,
                 "regenerated": regenerated,
                 "intake": intake,
+                "bond_energy_transferred": bond_energy_transferred,
                 "cell_energy_before": cell_energy_before,
                 "cell_energy_after": cell_energy_after,
                 **metabolism,
@@ -1511,6 +1685,7 @@ class SharedLifecycleWorld(World):
                 "distance": self.separation_config.distance,
                 "speed": self.separation_config.speed,
             },
+            "bond_energy_transfer_rate": self.bond_energy_transfer_rate,
             "last_interval_balance": (
                 None if not self.balance_history else dict(self.balance_history[-1])
             ),

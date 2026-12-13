@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
+from simulation.cppn import ConnectionGene, CPPNGenome, MutationConfig, NodeGene
 from simulation.physics.inertial import PhysicalBond
 from simulation.shared_lifecycle import (
     DeathConfig,
@@ -1909,6 +1909,440 @@ def test_separation_deterministic_replay_across_independent_worlds():
     assert w1.snapshot() == w2.snapshot()
     assert w1.events == w2.events
     assert_balance_conservation(w1)
+
+
+def test_offspring_mutation_config_validation_and_deterministic_inheritance():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(0, 18, 0.5),),
+    )
+    with pytest.raises(ValueError, match="mutation_config"):
+        SharedLifecycleWorld(g, mutation_config="invalid")  # type: ignore[arg-type]
+
+    mut_cfg = MutationConfig(
+        weight_probability=1.0,
+        bias_probability=1.0,
+        activation_probability=0.0,
+        weight_std=0.05,
+        bias_std=0.05,
+    )
+    clone_world = SharedLifecycleWorld(g.copy(), seed=7)
+    mut_world_a = SharedLifecycleWorld(g.copy(), seed=7, mutation_config=mut_cfg)
+    mut_world_b = SharedLifecycleWorld(g.copy(), seed=7, mutation_config=mut_cfg)
+
+    for w in (clone_world, mut_world_a, mut_world_b):
+        w.step()
+
+    # Exact deterministic replay across independent worlds.
+    assert mut_world_a.snapshot() == mut_world_b.snapshot()
+    assert mut_world_a.events == mut_world_b.events
+
+    # Parent genome is untouched; within-agent bud shares untouched parent genome;
+    # offspring agent receives a mutated independent genome with logged mutation records.
+    parent_agent = mut_world_a.get_agent("agent-000000")
+    child_agent = mut_world_a.get_agent("agent-000001")
+    assert parent_agent.genome.to_dict() == g.to_dict()
+    assert parent_agent.cells[1].genome is parent_agent.genome
+    assert child_agent.genome.to_dict() != parent_agent.genome.to_dict()
+
+    (mut_born,) = events_by(mut_world_a, "agent_birth", "born")
+    assert mut_born["mutation_count"] > 0
+    assert len(mut_born["mutations"]) == mut_born["mutation_count"]
+    assert mut_born["genome_hash"] != mut_world_a.agent_lineage[0]["genome_hash"]
+    assert mut_world_a.agent_lineage[1]["mutation_count"] == mut_born["mutation_count"]
+    assert mut_world_a.agent_lineage[1]["genome_hash"] == mut_born["genome_hash"]
+
+    # Clone world logs zero mutations and identical genome_hash.
+    (clone_born,) = events_by(clone_world, "agent_birth", "born")
+    assert clone_born["mutation_count"] == 0
+    assert clone_born["mutations"] == []
+    assert clone_born["genome_hash"] == clone_world.agent_lineage[0]["genome_hash"]
+
+    # Mutating returned lineage mutation gene_id list must not leak into world state.
+    weight_mut = next(m for m in mut_world_a.agent_lineage[1]["mutations"] if m["parameter"] == "weight")
+    original_gene_id = list(weight_mut["gene_id"])
+    weight_mut["gene_id"][0] = 999
+    fresh_weight_mut = next(
+        m for m in mut_world_a.agent_lineage[1]["mutations"] if m["parameter"] == "weight"
+    )
+    assert fresh_weight_mut["gene_id"] == original_gene_id
+
+
+def test_offspring_mutation_streams_activation_serialization_and_failure_rollback():
+    g = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(0, 18, 0.5),),
+    )
+    act_mut = MutationConfig(
+        weight_probability=0.0,
+        bias_probability=0.0,
+        activation_probability=1.0,
+        weight_std=0.0,
+        bias_std=0.0,
+    )
+    w_s0 = SharedLifecycleWorld(g.copy(), seed=0, mutation_config=act_mut)
+    w_s1 = SharedLifecycleWorld(g.copy(), seed=1, mutation_config=act_mut)
+    w_s0.step()
+    w_s1.step()
+
+    # Activation mutations serialize cleanly as strings and differ across world seeds.
+    (b0,) = events_by(w_s0, "agent_birth", "born")
+    (b1,) = events_by(w_s1, "agent_birth", "born")
+    assert all(
+        m["parameter"] == "activation"
+        and isinstance(m["before"], str)
+        and isinstance(m["after"], str)
+        and m["before"] != m["after"]
+        for m in b0["mutations"]
+    )
+    assert b0["genome_hash"] != b1["genome_hash"]
+
+    # Second offspring in the same world uses a distinct child_agent_order stream.
+    # Place parent and child far enough to avoid overlap on step 2.
+    w_multi = SharedLifecycleWorld(
+        g.copy(),
+        seed=5,
+        separation_config=SeparationConfig(distance=1.5, speed=1.0),
+        mutation_config=MutationConfig(1.0, 1.0, 0.0, 0.05, 0.05),
+    )
+    w_multi.step()
+    w_multi.step()
+    assert len(w_multi.agents) >= 3
+    hashes = [e["genome_hash"] for e in w_multi.agent_lineage]
+    assert len(set(hashes)) == len(hashes)
+
+    # PhysicsFailure during mutated reproduce must roll back parent velocity and lineage.
+    w_fail = SharedLifecycleWorld(
+        g.copy(),
+        seed=0,
+        separation_config=SeparationConfig(distance=1.2, speed=22.0),
+        mutation_config=MutationConfig(1.0, 1.0, 0.0, 0.05, 0.05),
+    )
+    with pytest.raises(FloatingPointError):
+        w_fail.step()
+    assert w_fail.failed is True
+    assert len(w_fail.agents) == 1
+    assert len(w_fail.agent_lineage) == 1
+    assert w_fail.root_agent.genome.to_dict() == g.to_dict()
+    np.testing.assert_allclose(w_fail.cells[0].velocity, [0.0, 0.0], atol=1e-12)
+    assert_balance_conservation(w_fail)
+
+
+def test_bond_transfer_and_regen_map_config_validation():
+    g = make_lifecycle_genome()
+    for bad_rate in (-0.01, 0.251, float("nan"), float("inf"), True, "0.1"):
+        with pytest.raises(ValueError, match="bond_energy_transfer_rate"):
+            SharedLifecycleWorld(g, bond_energy_transfer_rate=bad_rate)  # type: ignore[arg-type]
+
+    # Boundary values 0.0 and 0.25 are valid.
+    w_zero = SharedLifecycleWorld(g.copy(), bond_energy_transfer_rate=0.0)
+    w_max = SharedLifecycleWorld(g.copy(), bond_energy_transfer_rate=0.25)
+    assert w_zero.bond_energy_transfer_rate == 0.0
+    assert w_max.bond_energy_transfer_rate == 0.25
+    assert w_max.snapshot()["bond_energy_transfer_rate"] == 0.25
+
+    # Invalid regen_map shapes and values are rejected explicitly.
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=4.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map=((0.5, 0.5),),
+        )
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=4.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map=((0.5,), (0.5, 0.5)),
+        )
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=4.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map=((0.5, -0.1), (0.5, 0.5)),
+        )
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=4.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map=((0.5, float("nan")), (0.5, 0.5)),
+        )
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=4.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map="invalid",  # type: ignore[arg-type]
+        )
+
+
+def test_regen_map_heterogeneous_regeneration_and_conservation():
+    # 3x3 grid: center tile (1, 1) regenerates at 0.9, neighbor (1, 2) at 0.1.
+    regen_map = (
+        (0.1, 0.9, 0.1),
+        (0.9, 0.9, 0.1),
+        (0.1, 0.9, 0.1),
+    )
+    res_cfg = ResourceGridConfig(
+        width=3,
+        height=3,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.5,
+        initial_fill=0.0,
+        regen_map=regen_map,
+    )
+    g = make_lifecycle_genome()
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=4.0,
+        energy_max=8.0,
+        resource_config=res_cfg,
+        cost_config=EnergyCostConfig(maintenance_cost=0.0),
+    )
+    world.step()
+    assert world.resource_grid is not None
+    # Initial fill 0.0 -> intake 0.0, then each tile regenerates by its regen_map value.
+    expected = np.asarray(regen_map, dtype=float)
+    np.testing.assert_allclose(world.resource_grid.amounts, expected, atol=1e-12)
+    assert world.balance_history[-1]["regenerated"] == pytest.approx(float(np.sum(expected)))
+    assert world.snapshot()["resources"]["regen_map"] == [list(r) for r in regen_map]
+    assert_balance_conservation(world)
+
+    # Default regen_map=None keeps uniform regeneration and logs regen_map=None.
+    uniform_cfg = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=4.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=0.0,
+    )
+    w_uniform = SharedLifecycleWorld(
+        g.copy(), seed=0, initial_energy=4.0, energy_max=8.0,
+        resource_config=uniform_cfg, cost_config=EnergyCostConfig(maintenance_cost=0.0),
+    )
+    w_uniform.step()
+    assert w_uniform.balance_history[-1]["regenerated"] == pytest.approx(4.5)
+    assert w_uniform.snapshot()["resources"]["regen_map"] is None
+    assert_balance_conservation(w_uniform)
+
+
+def test_bond_energy_transfer_conserves_energy_saves_poor_cell_and_stays_within_agent():
+    # Step 1: seed buds c1 at (1, 0) and reproduces c2 (other agent) at (0, 1).
+    g_setup = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.5,
+        initial_fill=0.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.5,
+        bud_cost=1.0,
+        reproduce_cost=1.0,
+        reproduce_min_energy=1.0,
+    )
+    death_cfg = DeathConfig(kill_at_zero_energy=True)
+
+    def build_world(rate: float) -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g_setup.copy(),
+            seed=0,
+            initial_energy=10.0,
+            energy_max=10.0,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=death_cfg,
+            bond_energy_transfer_rate=rate,
+        )
+        w.step()
+        quiet = make_lifecycle_genome()
+        for agent in w.agents.values():
+            agent.genome = quiet.copy()
+            for c in agent.cells:
+                c.genome = agent.genome
+        # Redistribute the exact post-step-1 total energy (7.5) without injecting energy:
+        # seed (rich) = 7.1, bud child (poor) = 0.2, other agent c2 = 0.2 (unbonded).
+        c0, c1, c2 = w.cells
+        c0.energy = 7.1
+        c1.energy = 0.2
+        c2.energy = 0.2
+        return w
+
+    w_off = build_world(0.0)
+    w_on = build_world(0.2)
+    w_off.step()
+    w_on.step()
+
+    # Without transfer: both poor bud child (c1) and poor other agent (c2) starve and die.
+    assert [c.id for c in w_off.cells] == ["cell-000000"]
+    assert w_off.balance_history[-1]["bond_energy_transferred"] == pytest.approx(0.0)
+    assert w_off.cumulative_balance["bond_energy_transferred"] == pytest.approx(0.0)
+
+    # With transfer k=0.2: c0 -> c1 flux is 0.2 * (7.1 - 0.2) = 1.38 BEFORE metabolism.
+    # c1 rises from 0.2 to 1.58, pays 0.5 maintenance -> survives at 1.08!
+    # c0 drops from 7.1 to 5.72, pays 0.5 maintenance -> 5.22!
+    # c2 belongs to another agent (no bond) -> receives 0 transfer and dies of starvation.
+    assert [c.id for c in w_on.cells] == ["cell-000000", "cell-000001"]
+    assert w_on.cells[0].energy == pytest.approx(5.22, abs=1e-12)
+    assert w_on.cells[1].energy == pytest.approx(1.08, abs=1e-12)
+    assert w_on.balance_history[-1]["bond_energy_transferred"] == pytest.approx(
+        1.38, abs=1e-12
+    )
+    assert w_on.cumulative_balance["bond_energy_transferred"] == pytest.approx(
+        1.38, abs=1e-12
+    )
+    assert_balance_conservation(w_off)
+    assert_balance_conservation(w_on)
+
+
+def test_bond_energy_transfer_allows_spawn_reservation_and_stays_in_bounds():
+    # Setup: 2 bonded cells in same agent; parent c1 starts at E=3.6, bonded c0 at E=8.0.
+    # With no resource intake, maintenance=0.4, reproduce_min_energy=4.0, rate=0.2:
+    # c1 receives 0.2 * (8.0 - 3.6) = 0.88 -> 4.48, minus 0.4 maintenance = 4.08 >= 4.0!
+    # Early reservation in _reserve_spawn must NOT falsely reject c1 for energy_limit.
+    g_bud = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    world = SharedLifecycleWorld(
+        g_bud,
+        seed=0,
+        initial_energy=13.0,
+        energy_max=13.0,
+        cost_config=cost_cfg,
+        bond_energy_transfer_rate=0.2,
+    )
+    world.step()
+    c0, c1 = world.cells
+    # Total energy after step 1 is 13.0 - 0.4 - 1.0 = 11.6 -> redistribute conservatively.
+    c0.energy = 8.0
+    c1.energy = 3.6
+
+    # Only c1 (dev_x=1) fires reproduce downward; c0 (dev_x=0) stays quiet.
+    g_c1_repro = make_lifecycle_genome(
+        reproduce_gate=0.0,
+        reproduce_direction=(0.0, -1.0),
+        connections=(ConnectionGene(0, 26, 1.0),),
+    )
+    world.root_agent.genome = g_c1_repro
+    c0.genome = g_c1_repro
+    c1.genome = g_c1_repro
+
+    world.step()
+    assert len(world.agents) == 2
+    (born,) = events_by(world, "agent_birth", "born")
+    assert born["parent_cell_id"] == c1.id
+    assert_balance_conservation(world)
+
+    # Convexity boundary test at k=0.25 with a 3-cell chain (order-invariant simultaneous step).
+    g_chain = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+    )
+    w_chain = SharedLifecycleWorld(
+        g_chain,
+        seed=0,
+        initial_energy=17.0,
+        energy_max=17.0,
+        cost_config=EnergyCostConfig(maintenance_cost=0.0, bud_cost=0.5),
+        bond_energy_transfer_rate=0.25,
+    )
+    w_chain.step()  # 2 cells: c0 -- c1
+    # Make only c1 bud to (2, 0).
+    g_extend = make_lifecycle_genome(
+        bud_gate=0.0,
+        bud_direction=(1.0, 0.0),
+        connections=(ConnectionGene(0, 22, 1.0),),
+    )
+    w_chain.root_agent.genome = g_extend
+    for c in w_chain.cells:
+        c.genome = g_extend
+    w_chain.step()  # 3 cells: c0 -- c1 -- c2
+    quiet = make_lifecycle_genome()
+    w_chain.root_agent.genome = quiet
+    for c in w_chain.cells:
+        c.genome = quiet
+    a, b, c_end = w_chain.cells
+    a.energy = 8.0
+    b.energy = 0.0
+    c_end.energy = 8.0
+    w_chain.step()
+    # Simultaneous update: flux(a->b)=2.0, flux(c->b)=2.0 -> a=6.0, b=4.0, c=6.0.
+    assert a.energy == pytest.approx(6.0, abs=1e-12)
+    assert b.energy == pytest.approx(4.0, abs=1e-12)
+    assert c_end.energy == pytest.approx(6.0, abs=1e-12)
+    assert w_chain.balance_history[-1]["bond_energy_transferred"] == pytest.approx(
+        4.0, abs=1e-12
+    )
+    assert_balance_conservation(w_chain)
+
+
+def test_bond_transfer_and_regen_map_deterministic_replay():
+    regen_map = tuple(
+        tuple(0.9 if (ix + iy) % 2 == 0 else 0.1 for ix in range(5))
+        for iy in range(5)
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.5,
+        regen_map=regen_map,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+
+    def run_world() -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g.copy(),
+            seed=19,
+            initial_energy=6.0,
+            energy_max=8.0,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(6):
+            w.step()
+        return w
+
+    w1 = run_world()
+    w2 = run_world()
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.events == w2.events
+    assert w1.balance_history == w2.balance_history
+    assert w1.cumulative_balance["bond_energy_transferred"] > 0.0
+    assert_balance_conservation(w1)
+
+
+
 
 
 
