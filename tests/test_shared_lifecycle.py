@@ -2572,6 +2572,159 @@ def test_profile_soma_with_bond_transfer_deterministic_replay():
             born_profiles[ev["child_cell_id"]] = ev["child_profile"]
 
 
+def test_regen_maps_schedule_validation():
+    m0 = ((0.9, 0.0), (0.0, 0.9))
+    m1 = ((0.0, 0.9), (0.9, 0.0))
+
+    # Cannot supply both regen_map and regen_maps.
+    with pytest.raises(ValueError, match="regen_map"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_map=m0, regen_maps=(m0, m1), regen_switch_interval=2,
+        )
+    # regen_maps and regen_switch_interval must be provided together.
+    with pytest.raises(ValueError, match="regen_switch_interval"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_maps=(m0, m1),
+        )
+    with pytest.raises(ValueError, match="regen_maps"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_switch_interval=2,
+        )
+    # Invalid switch intervals and empty/malformed regen_maps are rejected.
+    for bad_interval in (0, -2, True, 1.5):
+        with pytest.raises(ValueError, match="regen_switch_interval"):
+            ResourceGridConfig(
+                width=2, height=2, cell_size=1.0, capacity=2.0,
+                regen_per_interval=0.5, max_intake_per_cell=1.0,
+                regen_maps=(m0, m1), regen_switch_interval=bad_interval,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="regen_maps"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_maps=(), regen_switch_interval=2,
+        )
+    with pytest.raises(ValueError, match="regen_maps"):
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            regen_maps=(m0, ((0.0, -0.1), (0.9, 0.0))), regen_switch_interval=2,
+        )
+
+
+def test_regen_maps_periodic_flip_updates_tiles_and_conserves_resources():
+    m0 = ((0.9, 0.0), (0.0, 0.9))
+    m1 = ((0.0, 0.9), (0.9, 0.0))
+    res_cfg = ResourceGridConfig(
+        width=2,
+        height=2,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.45,
+        max_intake_per_cell=0.0,
+        initial_fill=0.0,
+        regen_maps=(m0, m1),
+        regen_switch_interval=2,
+    )
+    g = make_lifecycle_genome()
+    world = SharedLifecycleWorld(
+        g,
+        seed=0,
+        initial_energy=4.0,
+        energy_max=6.0,
+        resource_config=res_cfg,
+        cost_config=EnergyCostConfig(maintenance_cost=0.0),
+    )
+
+    arr0 = np.asarray(m0, dtype=float)
+    arr1 = np.asarray(m1, dtype=float)
+    expected_sequence = [
+        (0, arr0),
+        (0, 2.0 * arr0),
+        (1, 2.0 * arr0 + arr1),
+        (1, 2.0 * arr0 + 2.0 * arr1),
+        (0, 3.0 * arr0 + 2.0 * arr1),
+    ]
+    for expected_phase, expected_amounts in expected_sequence:
+        world.step()
+        assert world.resource_grid is not None
+        np.testing.assert_allclose(
+            world.resource_grid.amounts, expected_amounts, atol=1e-12
+        )
+        res_snap = world.snapshot()["resources"]
+        assert res_snap["active_regen_phase"] == expected_phase
+        assert res_snap["regen_switch_interval"] == 2
+        assert len(res_snap["regen_maps"]) == 2
+    assert_balance_conservation(world)
+
+
+def test_fluctuating_regen_maps_deterministic_replay():
+    m0 = tuple(
+        tuple(0.9 if (ix + iy) % 2 == 0 else 0.0 for ix in range(5))
+        for iy in range(5)
+    )
+    m1 = tuple(
+        tuple(0.0 if (ix + iy) % 2 == 0 else 0.9 for ix in range(5))
+        for iy in range(5)
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=2.0,
+        regen_per_interval=0.45,
+        max_intake_per_cell=1.5,
+        regen_maps=(m0, m1),
+        regen_switch_interval=3,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={0: 0.4, 1: 0.25},
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+
+    def run_world() -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g.copy(),
+            seed=31,
+            birth_profile=1,
+            profile_one_reproduce_enabled=False,
+            initial_energy=6.0,
+            energy_max=6.0,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(8):
+            w.step()
+        return w
+
+    w1 = run_world()
+    w2 = run_world()
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.events == w2.events
+    assert w1.balance_history == w2.balance_history
+    assert_balance_conservation(w1)
+
+
+
 
 
 

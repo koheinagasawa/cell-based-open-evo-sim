@@ -71,6 +71,27 @@ def _copy_mutation_record(record: dict) -> dict:
     return copied
 
 
+def _validate_regen_map_2d(
+    raw, *, height: int, width: int, name: str
+) -> tuple[tuple[float, ...], ...]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ValueError(f"{name} must be a 2D sequence of finite nonnegative reals")
+    if len(raw) != height:
+        raise ValueError(f"{name} height must match grid height ({height})")
+    normalized_rows = []
+    for row in raw:
+        if isinstance(row, (str, bytes)) or not isinstance(row, Sequence):
+            raise ValueError(
+                f"{name} rows must be sequences of finite nonnegative reals"
+            )
+        if len(row) != width:
+            raise ValueError(f"{name} width must match grid width ({width})")
+        normalized_rows.append(
+            tuple(_require_finite_real(val, name) for val in row)
+        )
+    return tuple(normalized_rows)
+
+
 @dataclass(frozen=True)
 class ResourceGridConfig:
     """Configuration for a finite, regenerating 2D resource grid."""
@@ -83,6 +104,8 @@ class ResourceGridConfig:
     max_intake_per_cell: float
     initial_fill: float = 1.0
     regen_map: tuple[tuple[float, ...], ...] | None = None
+    regen_maps: tuple[tuple[tuple[float, ...], ...], ...] | None = None
+    regen_switch_interval: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
@@ -111,31 +134,48 @@ class ResourceGridConfig:
         if fill > 1.0:
             raise ValueError("initial_fill must be within [0, 1]")
         object.__setattr__(self, "initial_fill", fill)
+        if self.regen_map is not None and self.regen_maps is not None:
+            raise ValueError("cannot specify both regen_map and regen_maps")
         if self.regen_map is not None:
-            if isinstance(self.regen_map, (str, bytes)) or not isinstance(
-                self.regen_map, Sequence
-            ):
+            object.__setattr__(
+                self,
+                "regen_map",
+                _validate_regen_map_2d(
+                    self.regen_map,
+                    height=self.height,
+                    width=self.width,
+                    name="regen_map",
+                ),
+            )
+        if self.regen_maps is not None:
+            if self.regen_switch_interval is None:
                 raise ValueError(
-                    "regen_map must be a 2D sequence of finite nonnegative reals"
+                    "regen_maps requires regen_switch_interval to be specified"
                 )
-            if len(self.regen_map) != self.height:
+            if isinstance(self.regen_maps, (str, bytes)) or not isinstance(
+                self.regen_maps, Sequence
+            ) or len(self.regen_maps) == 0:
                 raise ValueError(
-                    f"regen_map height must match grid height ({self.height})"
+                    "regen_maps must be a non-empty sequence of 2D regeneration maps"
                 )
-            normalized_rows = []
-            for row in self.regen_map:
-                if isinstance(row, (str, bytes)) or not isinstance(row, Sequence):
-                    raise ValueError(
-                        "regen_map rows must be sequences of finite nonnegative reals"
-                    )
-                if len(row) != self.width:
-                    raise ValueError(
-                        f"regen_map width must match grid width ({self.width})"
-                    )
-                normalized_rows.append(
-                    tuple(_require_finite_real(val, "regen_map") for val in row)
+            normalized_maps = tuple(
+                _validate_regen_map_2d(
+                    m, height=self.height, width=self.width, name="regen_maps"
                 )
-            object.__setattr__(self, "regen_map", tuple(normalized_rows))
+                for m in self.regen_maps
+            )
+            object.__setattr__(self, "regen_maps", normalized_maps)
+            object.__setattr__(
+                self,
+                "regen_switch_interval",
+                _require_positive_int(
+                    self.regen_switch_interval, "regen_switch_interval"
+                ),
+            )
+        elif self.regen_switch_interval is not None:
+            raise ValueError(
+                "regen_switch_interval requires regen_maps to be specified"
+            )
 
 
 class ResourceGrid:
@@ -152,7 +192,15 @@ class ResourceGrid:
             config.capacity * config.initial_fill,
             dtype=float,
         )
-        if config.regen_map is None:
+        self._regen_arrays: tuple[np.ndarray, ...] | None = None
+        self._last_regen_phase: int | None = None
+        if config.regen_maps is not None:
+            self._regen_arrays = tuple(
+                np.asarray(m, dtype=float) for m in config.regen_maps
+            )
+            self._regen_array = self._regen_arrays[0]
+            self._last_regen_phase = 0
+        elif config.regen_map is None:
             self._regen_array = np.full(
                 (config.height, config.width),
                 config.regen_per_interval,
@@ -248,10 +296,25 @@ class ResourceGrid:
 
         return float(total_taken), per_cell
 
-    def regenerate(self) -> float:
+    def regenerate(self, control_interval: int = 0) -> float:
+        if (
+            not isinstance(control_interval, Integral)
+            or isinstance(control_interval, bool)
+            or control_interval < 0
+        ):
+            raise ValueError("control_interval must be a nonnegative integer")
+        if self._regen_arrays is not None:
+            assert self.config.regen_switch_interval is not None
+            phase = (
+                int(control_interval) // self.config.regen_switch_interval
+            ) % len(self._regen_arrays)
+            regen_array = self._regen_arrays[phase]
+            self._last_regen_phase = phase
+        else:
+            regen_array = self._regen_array
         before = self.amounts.copy()
         np.minimum(
-            self.amounts + self._regen_array,
+            self.amounts + regen_array,
             self.config.capacity,
             out=self.amounts,
         )
@@ -270,6 +333,15 @@ class ResourceGrid:
                 if self.config.regen_map is None
                 else [list(row) for row in self.config.regen_map]
             ),
+            "regen_maps": (
+                None
+                if self.config.regen_maps is None
+                else [
+                    [list(row) for row in m] for m in self.config.regen_maps
+                ]
+            ),
+            "regen_switch_interval": self.config.regen_switch_interval,
+            "active_regen_phase": self._last_regen_phase,
             "max_intake_per_cell": self.config.max_intake_per_cell,
             "total_resource": self.total_resource,
             "total_capacity": self.total_capacity,
@@ -1620,7 +1692,7 @@ class SharedLifecycleWorld(World):
             regenerated = (
                 0.0
                 if self.resource_grid is None
-                else self.resource_grid.regenerate()
+                else self.resource_grid.regenerate(control_interval=start)
             )
             self._cumulative_totals["regenerated"] += regenerated
             self._check_deadline()

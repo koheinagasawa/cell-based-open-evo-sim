@@ -379,6 +379,44 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **成果物:** `outputs\profile_differentiation_20261213\summary.json`、`profile_differentiation_comparison.png`、`final_spatial_snapshots.png`、および各条件ディレクトリ。
 - **テストと確認コマンド:** `tests\test_shared_lifecycle.py`（4 件追加、計 49 件）、`tests\test_profile_differentiation_ecology.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **709 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第3診断: 周期反転する不均一資源（環境変動と空間バッファリング）
+
+**状態:** 承認済み・実行済み  
+**問い:** 富栄養（`0.9`）・貧栄養（`0.0`）の市松資源グリッドが一定周期（`switch_interval=20`）で反転する共有有限環境（`capacity=2.0`, `energy_max=6.0`）において、結合輸送（`k=0.2`）を持つ多細胞（全能および `Profile 0/1` 分化）は、単細胞および輸送なし多細胞と比べて、絶滅回避・最終可妊 Agent 数・死亡抑制で上回るか。  
+**証拠レベル:** 機構確認および手組 Founder 間の生態対照比較（同一世界での混在競争、変異による自発的多細胞進化、多様性維持、OEE の証拠ではない）。
+
+### 追加した契約（opt-in・既存完全互換）
+
+- **`ResourceGridConfig.regen_maps` / `regen_switch_interval`:** 既定 `None` で既存全経路と完全互換。`regen_map` との併用および片方のみの指定は明示的に拒否する。`ResourceGrid.regenerate(control_interval=start)` が `(control_interval // regen_switch_interval) % len(regen_maps)` で現在フェーズの再生マップを適用する（既存在庫の強制消去は行わず、自然な枯渇・再生のみで収支保存則を維持）。`snapshot()["resources"]` に `regen_maps`, `regen_switch_interval`, `active_regen_phase` を記録する。
+
+### 実験条件と実行結果（`outputs\fluctuating_patchy_20261213`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.fluctuating_ecology --out-dir outputs\fluctuating_patchy_20261213 --control-steps 200 --switch-interval 20 --timeout-seconds 120`
+- **共通条件:** `9×9` グリッド（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `switch_interval=20`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`、`DeathConfig(kill_at_zero_energy=True, max_age=None)`、`SeparationConfig(1.5, 0.8)`、無変異、`seed=0`、`200` 制御区間、`max_cells=64`、`timeout_seconds=120.0`（運用保護のみ）。
+- **技術的検証:** 全 6 条件 `status=completed`（発散・タイムアウト 0 件）、全 6 件で独立再実行完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 8.53\times 10^{-13}$・Cell エネルギー $\le 1.40\times 10^{-12}$、分化 2 条件とも `profile1_agent_births = 0`。
+
+| 条件 | 結果 | `agent_birth` | `agent_death` | `buds` | `cell_deaths` | 最大世代 | 最終 P0/P1 | 最終 Agent（不妊 `noP0`） | 累計摂取 | 累計輸送 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `flip_unicell` | **絶滅（t=163）** | 37 | 38 | 0 | 38 | 6 | 0 / 0 | **0**（0） | 332.8 | 0.0 |
+| `flip_omnipotent_transfer` | 生存 | 21 | 19 | 12 | 28 | 4 | 6 / 0 | 3（0） | 608.6 | 198.0 |
+| `flip_soma_lower_maint_transfer` | 生存 | 14 | 11 | 13 | 20 | 4 | 4 / 4 | **4**（0） | 514.3 | 125.8 |
+| `flip_omnipotent_no_transfer` | 生存 | 46 | 45 | 99 | 142 | 4 | 4 / 0 | 2（0） | 730.3 | 0.0 |
+| `flip_soma_no_transfer` | **機能的絶滅** | 6 | 4 | 16 | 17 | 4 | 0 / 6 | 3（**3 全件不妊**） | 387.8 | 0.0 |
+| `static_unicell_control` | 生存 | 44 | 42 | 0 | 42 | 7 | 3 / 0 | 3（0） | 347.1 | 0.0 |
+
+- **観察（事実）:**
+  - **単細胞の絶滅と静的対照との切り分け:** 同一の `capacity=2.0, energy_max=6.0` でも静的市松（`static_unicell_control`）では単細胞が 200 区間生存（最終 3 Agent・最大世代 7）したのに対し、周期反転ありの単細胞（`flip_unicell`）は区間 163 で絶滅した。
+  - **結合輸送あり多細胞・役割分化の生存と継続再生産:** 反転環境でも `flip_omnipotent_transfer`（最終 3 Agent / 6 Cell、`cell_deaths=28`, `xfer=198.0`）および `flip_soma_lower_maint_transfer`（全 6 条件中最多の可妊 4 Agent / 8 Cell、`P0/P1=4/4`, `noP0=0`, 最少の `cell_deaths=20`, `agent_deaths=11`, `xfer=125.8`）は 200 区間生存し、区間 120〜200 にかけても新規 `agent_birth` が継続した（静的市松のときのような区間 75 での完全停止は起きなかった）。
+  - **輸送なし対照での破綻:** 反転＋輸送なしの分化条件（`flip_soma_no_transfer`）では `Profile 0` が全滅（`P0/P1=0/6`）し、区間 60 以降は出生 0・残存 3 Agent すべて不妊体細胞ペアとなる機能的絶滅に至った。反転＋輸送なしの全能多細胞（`flip_omnipotent_no_transfer`）も `cell_deaths=142`・`buds=99`（輸送ありの 5〜7 倍の細胞死）の末に最終 2 Agent まで縮小した。
+- **解釈（観察との分離）と限界:**
+  - 多細胞性を名指しで優遇せず「空間不均一な資源の時間反転」という世界法則だけで、**単細胞は絶滅し、異色タイルにまたがる結合輸送あり多細胞および生殖-体細胞分化個体が生き残って再生産を続ける生態的逆転**が初めて観測された。
+  - 手組 Founder・無変異・単一 seed・単独培養の条件比較であり、同一環境での直接混在競争や変異からの自発的多細胞獲得・維持は次段階の検証課題である。
+- **成果物:** `outputs\fluctuating_patchy_20261213\summary.json`、`fluctuating_comparison.png`、`final_spatial_snapshots.png`、および各条件ディレクトリ。
+- **テストと確認コマンド:** `tests\test_shared_lifecycle.py`（3 件追加、計 52 件）、`tests\test_fluctuating_ecology.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **714 passed**（回帰なし）。
+
+
 
 
 
