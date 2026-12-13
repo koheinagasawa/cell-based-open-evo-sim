@@ -341,6 +341,45 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `tests\test_shared_lifecycle.py`（5 件追加、計 45 件）、`tests\test_shared_lifecycle_ecology.py`（4 件）、`tests\test_multicellular_ecology.py`（新規 3 件）→ 対象 52 件全件 pass。
   - 全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **702 passed, 1 failed**（未変更の既存環境依存性能ゲート `tests\test_performance_gate.py::TestPerformanceGate::test_100_cells_200_steps_within_budget` が負荷下 `32.54s > 10s` で 1 件失敗。単独再実行 `python -m pytest tests/test_performance_gate.py -q` は `2 passed in 10.86s`）。
 
+---
+
+## 長期ブランチ第2診断: Profile 役割分化（生殖細胞 `Profile 0` vs 体細胞 `Profile 1`）
+
+**状態:** 承認済み・実行済み  
+**問い:** 結合エネルギー輸送（`k=0.2`）＋不均一有限資源（市松 `0.9 / 0.1`）の共有環境において、同一 CPPN を共有しつつ `bud` 誕生の `Profile 1` 細胞を「非生殖の体細胞（Interpreter で `"reproduce"` スロットを除外）」へ分化したとき、またそこに体細胞維持費の特化コスト差（`0.25` vs `0.40`）を別条件で加えたとき、全能多細胞・輸送なし対照・単細胞と比べて、身体維持・死亡率・`agent_birth`・不妊化（`Profile 0` 喪失）はどう変化するか。  
+**証拠レベル:** 機構確認および固定 Interpreter 規則・手組 Founder 間の生態対照比較（Profile 分化の進化的獲得、混在競争での優占、Exaptation、OEE の証拠ではない）。
+
+### 追加した契約（opt-in・既存完全互換）
+
+- **`profile_one_reproduce_enabled: bool = True`:** `SharedLifecycleInterpreter`・`_build_lifecycle_interpreter`・`LifecycleAgent`・`SharedLifecycleWorld` に追加。`False` 指定には明示的な `birth_profile` を必須とし、`Profile 1` の Interpreter のみ `slot_defs` から `"reproduce"` を除外する（18 入力・11 出力 Raw Vector 検証は維持）。子孫 Agent へ継承され、`snapshot()["agents"]` と `agent_lineage` に記録される。`Profile 0` 死亡後に `Profile 1` のみ残存した Agent は Profile 書換えを行わず不妊のまま存続する。
+- **`EnergyCostConfig.profile_maintenance_costs`（既定 `None`）:** 任意の `(profile -> maintenance_cost)` マッピング（キーは `0` / `1`、値は非負有限実数）を受け付け、ソート済みタプルとして保持する。`_apply_metabolism()` と `_reserve_spawn()` の双方で `maintenance_cost_for(cell.profile)` を適用し、エネルギー収支保存則を厳密に保つ。
+
+### 実験条件と実行結果（`outputs\profile_differentiation_20261213`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.profile_differentiation_ecology --out-dir outputs\profile_differentiation_20261213 --control-steps 200 --timeout-seconds 120 --transfer-rate 0.2 --soma-maintenance 0.25`
+- **共通条件:** 市松 `9×9` グリッド（`rich=0.9`, `poor=0.1`, `capacity=4.0`, `max_intake=1.5`, `initial_fill=1.0`）、`DeathConfig(kill_at_zero_energy=True, max_age=None)`、`SeparationConfig(1.5, 0.8)`、無変異、`seed=0`、`200` 制御区間、`max_cells=64`、`timeout_seconds=120.0`（運用保護のみ）。
+- **技術的検証:** 全 6 条件 `status=completed`（発散・タイムアウト 0 件）、全 6 件で独立再実行完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 1.59\times 10^{-12}$・Cell エネルギー $\le 4.49\times 10^{-12}$、全分化条件で `profile1_agent_births = 0`（全 `agent_birth` が `Profile 0` 由来）。
+
+| 条件 | 設定概要 | `agent_birth` | `agent_death` | `buds` | `cell_deaths` | 最大世代 | 最終 P0/P1 | 最終 Agent（不妊 `noP0`） | 累計摂取 | 累計輸送 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `omnipotent_multicell_transfer` | `birth_profile=0`, `k=0.2` | 42 | 34 | 26 | 52 | 5 | 17 / 0 | 9（0） | 1416.9 | 255.9 |
+| `soma_interp_only_transfer` | `birth_profile=1`, `m=0.4`, `k=0.2` | 24 | 21 | 18 | 35 | 5 | 4 / 4 | 4（0） | 1070.9 | 260.8 |
+| `soma_lower_maint_transfer` | `birth_profile=1`, `m1=0.25`, `k=0.2` | 16 | 10 | 11 | 15 | 4 | 7 / 6 | 7（0） | 1026.2 | 243.9 |
+| `soma_interp_no_transfer` | `birth_profile=1`, `m=0.4`, `k=0.0` | 24 | 17 | 98 | 107 | 5 | 3 / 13 | 8（**5**） | 1516.0 | 0.0 |
+| `soma_lower_maint_no_transfer` | `birth_profile=1`, `m1=0.25`, `k=0.0` | 50 | 38 | 84 | 114 | 5 | 6 / 15 | 13（**7**） | 1382.4 | 0.0 |
+| `unicell_baseline_transfer` | 単細胞, `k=0.2` | 117 | 105 | 0 | 105 | 8 | 13 / 0 | 13（0） | 1100.0 | 0.0 |
+
+- **観察（事実）:**
+  - **輸送なしでの不妊化（`P1--P1` 体細胞占有）:** `k=0.0` の分化 2 条件では、貧栄養側の `Profile 0` が餓死した後に残存 `Profile 1` が再び `Profile 1` を出芽する過程が進行し、最終時点で `5/8`（`soma_interp_no_transfer`）および `7/13`（`soma_lower_maint_no_transfer`）の Agent が `Profile 0` を欠く不妊個体となった（`buds=84〜98`, `cell_deaths=107〜114`）。
+  - **結合輸送による不妊化抑止と生殖-体細胞ペア維持:** `k=0.2` の分化 2 条件では累計輸送 `243.9〜260.8` により、一時的 `noP0` 最大 `1` に留まり最終時点で不妊 Agent は `0`（全結合体が `Profile 0 -- Profile 1` ペアを維持）。
+  - **純粋 Interpreter 制約 vs 維持費特化コスト差の切り分け:** 維持費同一（`0.4`）で `Profile 1` 生殖のみ外した `soma_interp_only_transfer` は、全能多細胞より最終 Agent 数（`4` vs `9`）・`agent_birth`（`24` vs `42`）・累計摂取（`1070.9` vs `1416.9`）が低下した。一方、体細胞維持費を `0.25` とした `soma_lower_maint_transfer` では最終 Agent 数 `7`・総 Cell `13` へ回復し、死亡数は全 6 条件で最少（`cell_deaths=15`, `agent_deaths=10`）となったが、区間 75 以降は出生・死亡とも 0 の静的平衡に留まった。
+- **解釈（観察との分離）と限界:**
+  - 生殖と栄養収集を別 Profile へ分離した構造は、**同 Agent 内結合輸送があって初めて生殖細胞の維持・不妊化回避として機能する**ことが対照比較で確認された。一方、単一の固定環境・`max_age=None` 下では、特化体細胞は「低死亡・静的維持」へ寄る反面、生殖回転数では全能多細胞や単細胞を上回っていない。
+  - 手組 Founder・固定 Interpreter 規則・無変異・単独培養の結果であり、Profile 規則の進化的獲得・混在競争・多様性維持・OEE を示すものではない。
+- **成果物:** `outputs\profile_differentiation_20261213\summary.json`、`profile_differentiation_comparison.png`、`final_spatial_snapshots.png`、および各条件ディレクトリ。
+- **テストと確認コマンド:** `tests\test_shared_lifecycle.py`（4 件追加、計 49 件）、`tests\test_profile_differentiation_ecology.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **709 passed**（回帰なし）。
+
+
 
 
 

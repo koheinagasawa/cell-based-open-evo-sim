@@ -43,6 +43,9 @@ METRIC_COLUMNS = (
     "occupancy_ratio",
     "mean_cells_per_agent",
     "max_cells_per_agent",
+    "profile0_cells",
+    "profile1_cells",
+    "agents_without_profile0",
     "total_resource",
     "cell_energy",
     "intake",
@@ -315,10 +318,14 @@ def _execute_world(
     control_steps: int,
     timeout_seconds: float,
     bond_energy_transfer_rate: float = 0.0,
+    birth_profile: int | None = None,
+    profile_one_reproduce_enabled: bool = True,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
     world = SharedLifecycleWorld(
         genome.copy(),
         seed=seed,
+        birth_profile=birth_profile,
+        profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -390,6 +397,21 @@ def _execute_world(
             series["max_cells_per_agent"].append(
                 float(max((len(a.cells) for a in world.agents.values()), default=0))
             )
+            series["profile0_cells"].append(
+                float(sum(1 for c in world.cells if c.profile == 0))
+            )
+            series["profile1_cells"].append(
+                float(sum(1 for c in world.cells if c.profile == 1))
+            )
+            series["agents_without_profile0"].append(
+                float(
+                    sum(
+                        1
+                        for a in world.agents.values()
+                        if all(c.profile != 0 for c in a.cells)
+                    )
+                )
+            )
             series["total_resource"].append(float(bal["resource_after"]))
             series["cell_energy"].append(float(bal["cell_energy_after"]))
             series["intake"].append(float(bal["intake"]))
@@ -438,6 +460,8 @@ def run_single_ecology(
     out_dir: Path,
     verify_replay: bool = False,
     bond_energy_transfer_rate: float = 0.0,
+    birth_profile: int | None = None,
+    profile_one_reproduce_enabled: bool = True,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -461,6 +485,8 @@ def run_single_ecology(
         control_steps=control_steps,
         timeout_seconds=timeout_seconds,
         bond_energy_transfer_rate=bond_energy_transfer_rate,
+        birth_profile=birth_profile,
+        profile_one_reproduce_enabled=profile_one_reproduce_enabled,
     )
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
@@ -486,6 +512,8 @@ def run_single_ecology(
         "separation_config": asdict(separation_config),
         "mutation_config": None if mutation_config is None else asdict(mutation_config),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
+        "birth_profile": birth_profile,
+        "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
         "initial_energy": float(initial_energy),
         "energy_max": float(energy_max),
         "max_cells": int(max_cells),
@@ -539,6 +567,8 @@ def run_single_ecology(
             control_steps=control_steps,
             timeout_seconds=timeout_seconds,
             bond_energy_transfer_rate=bond_energy_transfer_rate,
+            birth_profile=birth_profile,
+            profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         )
         if replay_reason == "timeout":
             replay_exact_match = None
@@ -588,6 +618,19 @@ def run_single_ecology(
     agent_birth_events = [
         e for e in world.events if e["event"] == "agent_birth" and e["status"] == "born"
     ]
+    cell_profile_by_id: dict[str, int] = {"cell-000000": 0}
+    profile1_agent_births = 0
+    for ev in world.events:
+        if ev["event"] == "bud" and ev.get("status") == "born":
+            cell_profile_by_id[ev["child_cell_id"]] = int(ev["child_profile"])
+        elif ev["event"] == "agent_birth" and ev.get("status") == "born":
+            if cell_profile_by_id.get(ev["parent_cell_id"], 0) == 1:
+                profile1_agent_births += 1
+            cell_profile_by_id[ev["child_cell_id"]] = int(ev["child_profile"])
+    if not profile_one_reproduce_enabled and profile1_agent_births > 0:
+        raise RuntimeError(
+            f"unexpected Profile 1 agent_birth ({profile1_agent_births}) while reproduce disabled"
+        )
     post_initial_births = sum(
         1
         for e in agent_birth_events
@@ -650,6 +693,17 @@ def run_single_ecology(
         "max_occupancy_ratio": float(max(series["occupancy_ratio"], default=0.0)),
         "final_cells": int(len(world.cells)),
         "final_active_agents": int(len(world.agents)),
+        "final_profile0_cells": int(sum(1 for c in world.cells if c.profile == 0)),
+        "final_profile1_cells": int(sum(1 for c in world.cells if c.profile == 1)),
+        "final_agents_without_profile0": int(
+            sum(1 for a in world.agents.values() if all(c.profile != 0 for c in a.cells))
+        ),
+        "max_agents_without_profile0": int(
+            max(series["agents_without_profile0"], default=0.0)
+        ),
+        "profile1_agent_births": int(profile1_agent_births),
+        "birth_profile": birth_profile,
+        "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
         "initial_energy": float(initial_energy),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "cumulative_intake": float(cum["intake"]),

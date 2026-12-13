@@ -2342,6 +2342,237 @@ def test_bond_transfer_and_regen_map_deterministic_replay():
     assert_balance_conservation(w1)
 
 
+def test_profile_one_reproduce_disabled_and_profile_maintenance_validation():
+    g = make_lifecycle_genome()
+    with pytest.raises(ValueError, match="profile_one_reproduce_enabled"):
+        SharedLifecycleWorld(g, birth_profile=1, profile_one_reproduce_enabled=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="birth_profile"):
+        SharedLifecycleWorld(g, profile_one_reproduce_enabled=False)
+
+    # Invalid profile_maintenance_costs inputs are rejected explicitly.
+    for bad in (
+        {2: 0.2},
+        {-1: 0.2},
+        {True: 0.2},
+        {1: -0.1},
+        {1: float("nan")},
+        {1: False},
+        ((1, 0.2), (1, 0.3)),
+        "invalid",
+    ):
+        with pytest.raises(ValueError, match="profile_maintenance_costs"):
+            EnergyCostConfig(maintenance_cost=0.4, profile_maintenance_costs=bad)  # type: ignore[arg-type]
+
+    cfg_both = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={1: 0.25, 0: 0.4},
+    )
+    assert cfg_both.profile_maintenance_costs == ((0, 0.4), (1, 0.25))
+    assert cfg_both.maintenance_cost_for(0) == pytest.approx(0.4)
+    assert cfg_both.maintenance_cost_for(1) == pytest.approx(0.25)
+
+    cfg_partial = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={1: 0.25},
+    )
+    assert cfg_partial.maintenance_cost_for(0) == pytest.approx(0.4)
+    assert cfg_partial.maintenance_cost_for(1) == pytest.approx(0.25)
+
+
+def test_profile_one_soma_blocks_reproduce_inherits_rule_and_becomes_sterile_if_seed_dies():
+    g_step1 = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    world = SharedLifecycleWorld(
+        g_step1,
+        seed=0,
+        birth_profile=1,
+        profile_one_reproduce_enabled=False,
+        initial_energy=20.0,
+        energy_max=20.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.4,
+            bud_cost=1.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=4.0,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=2),
+    )
+    # Step 1: seed (profile 0) buds c1 (profile 1) and reproduces agent-000001 (seed c2, profile 0).
+    world.step()
+    assert len(world.agents) == 2
+    c0, c1, c2 = world.cells
+    assert (c0.profile, c1.profile, c2.profile) == (0, 1, 0)
+    a0 = world.get_agent("agent-000000")
+    a1 = world.get_agent("agent-000001")
+    assert a0.profile_one_reproduce_enabled is False
+    assert a1.birth_profile == 1
+    assert a1.profile_one_reproduce_enabled is False
+    snap = world.snapshot()
+    assert all(a["profile_one_reproduce_enabled"] is False for a in snap["agents"])
+    assert all(
+        e["profile_one_reproduce_enabled"] is False for e in snap["agent_lineage"]
+    )
+
+    # Step 2: only cells with dev_x >= 1 (c1, profile=1) drive reproduce_gate > 0.5;
+    # c0 hits max_age=2 and dies; c1 must emit NO agent_birth and omit "reproduce" slot.
+    g_repro_all = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, -1.0),
+    )
+    a0.genome = g_repro_all
+    c0.genome = g_repro_all
+    c1.genome = g_repro_all
+    quiet = make_lifecycle_genome()
+    a1.genome = quiet
+    c2.genome = quiet
+
+    world.step()
+    # c0 died at age 2 (also rejecting its reserved reproduce as parent_dead); c1 survives as agent-000000.
+    assert "reproduce" not in c1.output_slots
+    assert not any(
+        e["event"] == "agent_birth" and e["parent_cell_id"] == c1.id
+        for e in world.events
+    )
+    assert c0.id not in [c.id for c in world.cells]
+    assert c1.id in [c.id for c in world.cells]
+    assert c1.profile == 1  # Never rewritten after seed death.
+    assert len(world.agents) == 2
+
+    # Step 3: c1 alone in agent-000000 (sterile soma) still produces zero agent_birth.
+    world.death_config = DeathConfig(kill_at_zero_energy=True, max_age=10)
+    world.step()
+    assert not any(
+        e["event"] == "agent_birth" and e["parent_cell_id"] == c1.id
+        for e in world.events
+    )
+    assert len(world.agents) == 2
+    assert_balance_conservation(world)
+
+
+def test_profile_maintenance_costs_apply_per_profile_and_conserve_energy():
+    g_bud = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={0: 0.4, 1: 0.25},
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    world = SharedLifecycleWorld(
+        g_bud,
+        seed=0,
+        birth_profile=1,
+        profile_one_reproduce_enabled=False,
+        initial_energy=10.0,
+        energy_max=10.0,
+        cost_config=cost_cfg,
+    )
+    # Step 1: seed (profile 0) pays 0.4 -> 9.6, buds c1 (profile 1, cost 1.0) -> 4.3 each.
+    world.step()
+    c0, c1 = world.cells
+    assert (c0.profile, c1.profile) == (0, 1)
+    assert c0.energy == pytest.approx(4.3, abs=1e-12)
+    assert c1.energy == pytest.approx(4.3, abs=1e-12)
+
+    # Step 2: quiet genome; c0 pays 0.4 (-> 3.9), c1 pays 0.25 (-> 4.05).
+    quiet = make_lifecycle_genome()
+    world.root_agent.genome = quiet
+    c0.genome = quiet
+    c1.genome = quiet
+    world.step()
+    assert c0.energy == pytest.approx(3.9, abs=1e-12)
+    assert c1.energy == pytest.approx(4.05, abs=1e-12)
+    assert world.balance_history[-1]["maintenance_paid"] == pytest.approx(0.65, abs=1e-12)
+    assert_balance_conservation(world)
+
+    # Step 3: verify _reserve_spawn uses Profile 1's maintenance (0.25), not 0.40:
+    # Redistribute total energy 7.95 conservatively as c0=6.65, c1=1.30.
+    # For c1 (profile=1), 1.30 - 0.25 = 1.05 >= bud_cost (1.0), whereas 1.30 - 0.40 = 0.90 < 1.0!
+    c0.energy = 6.65
+    c1.energy = 1.30
+    g_c1_bud = make_lifecycle_genome(
+        bud_gate=0.0,
+        bud_direction=(1.0, 0.0),
+        connections=(ConnectionGene(0, 22, 1.0),),
+    )
+    world.root_agent.genome = g_c1_bud
+    c0.genome = g_c1_bud
+    c1.genome = g_c1_bud
+    world.step()
+    assert len(world.cells) == 3
+    assert world.cells[2].profile == 1
+    assert_balance_conservation(world)
+
+
+def test_profile_soma_with_bond_transfer_deterministic_replay():
+    regen_map = tuple(
+        tuple(0.9 if (ix + iy) % 2 == 0 else 0.1 for ix in range(5))
+        for iy in range(5)
+    )
+    res_cfg = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=4.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.5,
+        regen_map=regen_map,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={0: 0.4, 1: 0.25},
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+
+    def run_world() -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g.copy(),
+            seed=23,
+            birth_profile=1,
+            profile_one_reproduce_enabled=False,
+            initial_energy=6.0,
+            energy_max=8.0,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(8):
+            w.step()
+        return w
+
+    w1 = run_world()
+    w2 = run_world()
+    assert w1.snapshot() == w2.snapshot()
+    assert w1.events == w2.events
+    assert w1.balance_history == w2.balance_history
+    assert_balance_conservation(w1)
+
+    # Every born agent_birth event must originate from a Profile 0 (seed) cell.
+    born_profiles: dict[str, int] = {"cell-000000": 0}
+    for ev in w1.events:
+        if ev["event"] == "bud" and ev["status"] == "born":
+            born_profiles[ev["child_cell_id"]] = ev["child_profile"]
+        elif ev["event"] == "agent_birth" and ev["status"] == "born":
+            assert born_profiles[ev["parent_cell_id"]] == 0
+            born_profiles[ev["child_cell_id"]] = ev["child_profile"]
+
+
+
 
 
 

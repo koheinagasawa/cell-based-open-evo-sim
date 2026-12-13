@@ -286,6 +286,9 @@ class EnergyCostConfig:
     bud_cost: float = 1.0
     reproduce_cost: float = 1.0
     reproduce_min_energy: float | None = None
+    profile_maintenance_costs: (
+        Mapping[int, float] | Sequence[tuple[int, float]] | None
+    ) = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -313,6 +316,56 @@ class EnergyCostConfig:
         if min_energy < repro_cost:
             raise ValueError("reproduce_min_energy must be >= reproduce_cost")
         object.__setattr__(self, "reproduce_min_energy", min_energy)
+        if self.profile_maintenance_costs is not None:
+            raw = self.profile_maintenance_costs
+            if isinstance(raw, Mapping):
+                items = list(raw.items())
+            elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                items = []
+                for entry in raw:
+                    if (
+                        isinstance(entry, (str, bytes))
+                        or not isinstance(entry, Sequence)
+                        or len(entry) != 2
+                    ):
+                        raise ValueError(
+                            "profile_maintenance_costs entries must be (profile, cost) pairs"
+                        )
+                    items.append((entry[0], entry[1]))
+            else:
+                raise ValueError(
+                    "profile_maintenance_costs must be a mapping or sequence of (profile, cost) pairs"
+                )
+            normalized: dict[int, float] = {}
+            for profile_key, cost_val in items:
+                if (
+                    not isinstance(profile_key, Integral)
+                    or isinstance(profile_key, bool)
+                    or int(profile_key) not in (0, 1)
+                ):
+                    raise ValueError(
+                        "profile_maintenance_costs keys must be supported profile IDs (0 or 1)"
+                    )
+                key_int = int(profile_key)
+                if key_int in normalized:
+                    raise ValueError(
+                        f"duplicate profile_maintenance_costs key: {key_int}"
+                    )
+                normalized[key_int] = _require_finite_real(
+                    cost_val, "profile_maintenance_costs"
+                )
+            object.__setattr__(
+                self,
+                "profile_maintenance_costs",
+                tuple(sorted(normalized.items())),
+            )
+
+    def maintenance_cost_for(self, profile: int) -> float:
+        if self.profile_maintenance_costs is not None:
+            for key, cost in self.profile_maintenance_costs:
+                if key == profile:
+                    return cost
+        return self.maintenance_cost
 
 
 @dataclass(frozen=True)
@@ -350,18 +403,23 @@ class SeparationConfig:
 
 
 class SharedLifecycleInterpreter(SlotBasedInterpreter):
-    """Map an 11-element Raw Vector to State, bud, contraction, and reproduce."""
+    """Map an 11-element Raw Vector to State, bud, contraction, and optional reproduce."""
 
-    def __init__(self, *, allow_profile_one: bool = False) -> None:
-        super().__init__(
-            {
-                "state": slice(0, 4),
-                "bud": slice(4, 7),
-                "contraction": 7,
-                "reproduce": slice(8, 11),
-            }
-        )
+    def __init__(
+        self, *, allow_profile_one: bool = False, reproduce_enabled: bool = True
+    ) -> None:
+        if not isinstance(reproduce_enabled, bool):
+            raise ValueError("reproduce_enabled must be a boolean")
+        slot_defs: dict[str, slice | int] = {
+            "state": slice(0, 4),
+            "bud": slice(4, 7),
+            "contraction": 7,
+        }
+        if reproduce_enabled:
+            slot_defs["reproduce"] = slice(8, 11)
+        super().__init__(slot_defs)
         self._allowed_profiles = (0, 1) if allow_profile_one else (0,)
+        self._reproduce_enabled = reproduce_enabled
 
     def interpret(self, output, profile=0) -> dict:
         if profile not in self._allowed_profiles:
@@ -379,6 +437,7 @@ class SharedLifecycleInterpreter(SlotBasedInterpreter):
 def _build_lifecycle_interpreter(
     birth_profile: int | None,
     profile_one_contraction_slot: int,
+    profile_one_reproduce_enabled: bool = True,
 ) -> tuple[int, ProfiledInterpreter]:
     if birth_profile is not None and (
         not isinstance(birth_profile, Integral)
@@ -392,15 +451,25 @@ def _build_lifecycle_interpreter(
         or profile_one_contraction_slot not in (0, 7)
     ):
         raise ValueError("profile_one_contraction_slot must be 0 or 7")
+    if not isinstance(profile_one_reproduce_enabled, bool):
+        raise ValueError("profile_one_reproduce_enabled must be a boolean")
+    if not profile_one_reproduce_enabled and birth_profile is None:
+        raise ValueError(
+            "disabling reproduce for Profile 1 requires an explicit birth_profile"
+        )
 
     resolved_birth_profile = 0 if birth_profile is None else int(birth_profile)
     mapping = SharedLifecycleInterpreter(allow_profile_one=birth_profile is not None)
     profiles = {0: mapping} if birth_profile is None else {0: mapping, 1: mapping}
-    if int(profile_one_contraction_slot) == 0:
+    if int(profile_one_contraction_slot) == 0 or not profile_one_reproduce_enabled:
         if birth_profile is None:
             raise ValueError("remapping Profile 1 requires an explicit birth_profile")
-        alternate = SharedLifecycleInterpreter(allow_profile_one=True)
-        alternate.slot_defs["contraction"] = 0
+        alternate = SharedLifecycleInterpreter(
+            allow_profile_one=True,
+            reproduce_enabled=profile_one_reproduce_enabled,
+        )
+        if int(profile_one_contraction_slot) == 0:
+            alternate.slot_defs["contraction"] = 0
         profiles[1] = alternate
     return resolved_birth_profile, ProfiledInterpreter(profiles, default_profile=0)
 
@@ -417,6 +486,7 @@ class LifecycleAgent(Agent):
         generation: int = 0,
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
+        profile_one_reproduce_enabled: bool = True,
     ) -> None:
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -446,7 +516,9 @@ class LifecycleAgent(Agent):
                     "generation > 0 agent requires a nonempty string parent_agent_id"
                 )
         resolved_birth_profile, interpreter = _build_lifecycle_interpreter(
-            birth_profile, profile_one_contraction_slot
+            birth_profile,
+            profile_one_contraction_slot,
+            profile_one_reproduce_enabled,
         )
         self._agent_order = int(agent_order)
         self._parent_agent_id = parent_agent_id
@@ -456,6 +528,7 @@ class LifecycleAgent(Agent):
         )
         self._birth_profile = resolved_birth_profile
         self._profile_one_contraction_slot = int(profile_one_contraction_slot)
+        self._profile_one_reproduce_enabled = profile_one_reproduce_enabled
         super().__init__(genome, interpreter, id=f"agent-{self._agent_order:06d}")
 
     @property
@@ -478,6 +551,10 @@ class LifecycleAgent(Agent):
     def profile_one_contraction_slot(self) -> int:
         return self._profile_one_contraction_slot
 
+    @property
+    def profile_one_reproduce_enabled(self) -> bool:
+        return self._profile_one_reproduce_enabled
+
     def inherit_offspring(
         self, agent_order: int, *, genome: CPPNGenome | None = None
     ) -> LifecycleAgent:
@@ -489,6 +566,7 @@ class LifecycleAgent(Agent):
             generation=self.generation + 1,
             birth_profile=self._raw_birth_profile,
             profile_one_contraction_slot=self._profile_one_contraction_slot,
+            profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
         )
 
 
@@ -605,6 +683,7 @@ class SharedLifecycleWorld(World):
         drive_off: bool = False,
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
+        profile_one_reproduce_enabled: bool = True,
         initial_energy: float = 63.0,
         energy_max: float | None = None,
         max_cells: int = 64,
@@ -692,6 +771,7 @@ class SharedLifecycleWorld(World):
             generation=0,
             birth_profile=birth_profile,
             profile_one_contraction_slot=profile_one_contraction_slot,
+            profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         )
         self.events: list[dict] = []
         self.balance_history: list[dict] = []
@@ -864,6 +944,7 @@ class SharedLifecycleWorld(World):
             "birth_control_interval": int(birth_control_interval),
             "birth_profile": agent.birth_profile,
             "profile_one_contraction_slot": agent.profile_one_contraction_slot,
+            "profile_one_reproduce_enabled": agent.profile_one_reproduce_enabled,
             "genome_hash": _genome_hash(agent.genome),
             "mutation_count": len(mutations),
             "mutations": [_copy_mutation_record(m) for m in mutations],
@@ -948,7 +1029,9 @@ class SharedLifecycleWorld(World):
             )
         else:
             max_after_transfer = max_after_intake
-        max_possible_energy = max_after_transfer - self.cost_config.maintenance_cost
+        max_possible_energy = max_after_transfer - self.cost_config.maintenance_cost_for(
+            parent.profile
+        )
         reason = None
         if kind == "bud" and degree >= 4:
             reason = "degree_limit"
@@ -1215,9 +1298,9 @@ class SharedLifecycleWorld(World):
             "action_paid": 0.0,
             "action_shortfall": 0.0,
         }
-        maint_due = self.cost_config.maintenance_cost
         action_rate = self.cost_config.contraction_cost_rate
         for cell in self.cells:
+            maint_due = self.cost_config.maintenance_cost_for(cell.profile)
             energy = float(cell.energy)
             maint_paid = min(energy, maint_due)
             maint_shortfall = maint_due - maint_paid
@@ -1642,6 +1725,7 @@ class SharedLifecycleWorld(World):
                     "generation": agent.generation,
                     "birth_profile": agent.birth_profile,
                     "profile_one_contraction_slot": agent.profile_one_contraction_slot,
+                    "profile_one_reproduce_enabled": agent.profile_one_reproduce_enabled,
                     "cell_ids": [
                         c.id for c in sorted(agent.cells, key=lambda c: c.birth_order)
                     ],
