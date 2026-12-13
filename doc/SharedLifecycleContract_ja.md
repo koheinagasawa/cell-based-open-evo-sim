@@ -416,6 +416,42 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **成果物:** `outputs\fluctuating_patchy_20261213\summary.json`、`fluctuating_comparison.png`、`final_spatial_snapshots.png`、および各条件ディレクトリ。
 - **テストと確認コマンド:** `tests\test_shared_lifecycle.py`（3 件追加、計 52 件）、`tests\test_fluctuating_ecology.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **714 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第4診断: 環境変動 vs 静的環境での複数 seed 変異あり自律生態比較
+
+**状態:** 承認済み・実行済み  
+**問い:** 外部順位選択なし・生殖時 CPPN 変異あり（`MutationConfig`）の共有有限環境において、反転市松（`switch_interval=20`）と静的市松で、(1) 多細胞 Founder（全能および `Profile 0/1` 分化）の生存率・身体規模（`mean_cells_per_agent`, `max_cells_per_agent`, `buds`）に環境差が生じるか、(2) 単細胞 Founder（`bud_gate=0.0`）から変異によって多細胞化（`bud > 0`）が自発的に出現・定着するか。  
+**証拠レベル:** 複数 seed（5 seeds）での遺伝的変異と暗黙選択への応答の観察（ランダム初期個体からの生殖獲得、同一世界での混在競争、構造変異、累積進化・OEE の証拠ではない）。
+
+### 実験条件と実行結果（`outputs\fluctuating_evolution_20261213`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.fluctuating_evolution --out-dir outputs\fluctuating_evolution_20261213 --control-steps 300 --switch-interval 20 --seeds 0,1,2,3,4 --timeout-seconds 120`
+- **共通条件（シミュレーション本体無変更）:** `9×9` グリッド（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`、`k=0.2`、`DeathConfig(kill_at_zero_energy=True, max_age=None)`、`SeparationConfig(1.5, 0.8)`、`MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`、`max_cells=64`、`300` 制御区間（3,000 物理ステップ）、`timeout_seconds=120.0`（運用保護のみ）。
+- **技術的検証:** 全 26 run（変異 5 群×5 seed＋無変異クローン 1 run）が `status=completed`（発散・タイムアウト 0 件）、全 26 件で独立再実行完全一致（`all_replays_matched=True`）、全件で収支保存誤差 $< 10^{-8}$、`flip_soma_mutate` 全 5 seed で `profile1_agent_births = 0`。
+
+| 群（条件） | 生存（可妊） | 絶滅区間 | 平均最終 Agent | 平均最終 Cell | 生存平均 C/A | 最大 C/A | 平均 `birth` | 平均 `bud` | 平均最大世代 | `bud>0` seed | `3+` 細胞 seed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `flip_multicell_mutate` | **5/5**（5/5） | — | 5.20 | 10.00 | 1.93 | 2 | 27.0 | 17.4 | 4.0 | 5/5 | 0/5 |
+| `static_multicell_mutate` | **5/5**（5/5） | — | 4.40 | 8.60 | 1.95 | 2 | 26.6 | 35.4 | 4.2 | 5/5 | 0/5 |
+| `flip_soma_mutate`（`m1=0.25`） | **5/5**（5/5） | — | **5.40** | **10.40** | **1.97** | 2 | 16.0 | 11.2 | 3.8 | 5/5 | 0/5 |
+| `flip_unicell_mutate` | **1/5**（1/5） | 98, 150, 172, 188 | 2.00 | 4.60 | 2.30 | **10** | 66.6 | 14.8 | 6.6 | 2/5 | 2/5 |
+| `static_unicell_mutate` | **4/5**（4/5） | 91 | 2.60 | 2.80 | 1.08 | 3 | 42.6 | 4.2 | 6.4 | 1/5 | 1/5 |
+| `flip_multicell_clone` | **0/1**（0/1） | 298 | 0.00 | 0.00 | 0.00 | 2 | 31.0 | 14.0 | 4.0 | 1/1 | 0/1 |
+
+- **観察（事実）:**
+  - **多細胞 vs 単細胞の複数 seed 生存率差:** 反転環境（300 区間）で変異あり単細胞（`flip_unicell_mutate`）は **1/5（20%）** しか生存できなかった（静的対照 `static_unicell_mutate` は **4/5 = 80%**）のに対し、変異あり多細胞は全能（`flip_multicell_mutate`）**5/5（100%）**・生殖-体細胞分化（`flip_soma_mutate`）**5/5（100%、平均最終 Agent `5.40`・Cell `10.40`・平均 C/A `1.97` で全群最高、全件可妊）** が生存した。
+  - **無変異クローン vs 変異あり多細胞:** 300 区間まで延長すると、無変異の `flip_multicell_clone` は区間 298 で絶滅（`0/1`）した一方、変異ありの多細胞 2 群は計 **10/10** が生存し、最終時点の生存 Agent はすべて固有の遺伝子型を持っていた（`mean_unique_genomes_final = 5.2 / 5.4`）。
+  - **単細胞 Founder からの自発的多細胞化（`flip_unicell_mutate` seed 1 の系統追跡）:** `flip_unicell_mutate` で唯一生存した seed 1（最終 10 Agent / 23 Cell、形態分布 `{1: 8, 7: 1, 8: 1}`、`max_c/a=10`, `buds=68`, `xfer=72.6`, `gen=9`）の `lineage.json` を追跡すると、単細胞系統が区間 238 まで存続した後、2 つの独立な枝（`agent-000091` gen 6・区間 238、および `agent-000122` gen 5・区間 295）で node 22（`bud_gate`, bias $\approx 0.04$）の活性化関数が `tanh → gaussian` へ変異したことで `gaussian(0.04) ≈ 0.998 > 0.5` となり、7〜8 細胞（最大 10 細胞）の結合体へ移行して区間 300 まで存続した。なお seed 3 も `buds=6, max_c/a=3` を一時的に生じたが区間 150 で絶滅し、`static_unicell_mutate` でも seed 3 のみ 1 個体が 2 細胞化（最終 `{1: 2, 2: 1}`）した。
+  - **多細胞 Founder の身体規模固定:** `flip_multicell_mutate`・`static_multicell_mutate`・`flip_soma_mutate` の全 15 run で `max_c/a = 2`（3 細胞化 0/15）に留まり、`bud_gate = 1.0 - mask[0]` の 2 細胞上限を破る変異は 300 区間内に出現しなかった。
+- **解釈（観察との分離）と限界:**
+  - 反転環境での「単細胞低生存（1/5）vs 結合輸送あり多細胞・分化高生存（5/5・5/5）」および静的対照（単細胞 4/5）との乖離は、単一 seed の偶然ではなく複数 seed で再現した。また、無変異クローン（区間 298 絶滅）に対して変異あり多細胞が 10/10 生存した点は、パラメータ変異による系統のばらつきが反転環境での後期絶滅回避に寄与し得ることを示唆する（ただし無変異は 1 seed 対照）。
+  - `flip_unicell_mutate` seed 1 の 7〜8 細胞化は「単細胞 Founder から変異で実際に結合多細胞体が自発出現し、結合輸送を伴って存続した」具体例ではあるが、単細胞系統自体が区間 238 まで生き延びた後に 1 回の `gaussian` 活性化変異で起きた現象であり、「反転環境が単細胞からの多細胞進化を安定的に駆動した」と一般化するには至らない（5 seed 中 1 生存、かつ生存 10 Agent 中 8 個体は 1 細胞）。
+  - 固定構造パラメータ変異・単独培養の結果であり、同一世界での直接混在競争、`birth_profile` 変異、構造変異、累積進化・OEE を示すものではない。
+- **成果物:** `outputs\fluctuating_evolution_20261213\summary.json`、`evolution_comparison.png`、`evolution_summary.png`、および全 26 run ディレクトリ。
+- **テストと確認コマンド:** `tests\test_fluctuating_evolution.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest tests -q` → **716 passed**（回帰なし）。
+
+
 
 
 
