@@ -490,6 +490,48 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - `summary.json` と `comparison.png`、各条件（例 `UM_RL`）とその `replay` 配下に `metadata.json`、`initial_snapshot.json`、`metrics.csv` / `metrics.npz`、`events.json`、`lineage.json`、`balance_history.json`、`final_snapshot.json` を保存。`founder_0` / `founder_1` は位置ではなく登録順を表す。実験時の HEAD は `334a4e8` で未コミットの実装を含む。対象ソースの SHA-256 と環境は各 `metadata.json` に記録した。
 - `tests\test_shared_lifecycle.py` と `tests\test_co_culture.py` に計9件追加。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **725 passed**。
 
+---
+
+## 長期ブランチ第6診断: 自律生態における `birth_profile` 変異と役割分化の暗黙選択
+
+**状態:** 承認済み・実行済み（全 30 run + 30 独立再実行完走・完全一致）  
+**問い:** 反転市松（`switch_interval=20`, `k=0.2`）・`Profile 1` 非生殖固定の共有有限環境において、全能多細胞始祖（`birth_profile=0`）から出発したとき、生殖時の `birth_profile` 変異（`0 ↔ 1`, 確率 `0.10`）によって生殖-体細胞分化（`birth_profile=1`）が自律的に出現・継承・定着するか。また、その定着比率は体細胞維持費優位（`m1=0.25` vs `m1=0.40`）に依存するか。  
+**証拠レベル:** 複数 seed（5 seeds）での `birth_profile` 遺伝的変異・継承・コスト条件依存の暗黙選択応答の比較（Interpreter スロット割当の進化、単細胞からの同時多細胞化、CPPN 構造変異、混在競争での優占、累積進化・OEE の証拠ではない）。
+
+### 追加した生殖時 `birth_profile` 変異契約（opt-in・既存完全互換）
+
+- **`LifecycleAgent.inherit_offspring(..., flip_birth_profile: bool = False)`:** `bool` を検証し、`True` のとき明示的 `birth_profile`（`0` / `1`）を `1 - self._birth_profile` へ反転する（レガシー `birth_profile=None` に対する `True` は `ValueError` で拒否）。`False` のときは親の `_raw_birth_profile` をそのまま継承する。
+- **`SharedLifecycleWorld(..., birth_profile_mutation_prob: float = 0.0)`:** `bool` 不可・有限実数・`[0.0, 1.0]` を検証し、`prob > 0.0` かつ `birth_profile is None` を拒否する。既定 `0.0` では乱数を一切引かず既存全経路と完全互換。
+- **独立 RNG ストリームと不変条件:** `reproduce` 成立時、`prob > 0.0` のみ CPPN 変異（`0x4D555441`）と独立した `SeedSequence([self.seed, 0x4250524F, int(child_agent_order)])` から 1 回引き、`< prob` で `flip_birth_profile=True` とする。子孫の種 Cell 自身は常に `Profile 0`（`profile_one_reproduce_enabled=False` 下でも生殖可能、`bud` の子 Cell のみ `agent.birth_profile` と維持費 `m1` を適用）、成熟 Cell の Profile 固定、4 境界、収支保存則、および CPPN `mutations` / `mutation_count` との分離を維持する。
+- **記録と三者整合性チェック:** `agent_birth` イベントに `birth_profile_mutated: bool`、`snapshot()` に `birth_profile_mutation_prob`、`experiments\shared_lifecycle\ecology.py` の `METRIC_COLUMNS` に `birth_profile0_agents` / `birth_profile1_agents` / `cumulative_birth_profile_mutations`（毎区間は `world.agents` とイベント増分カウンタから計算）を追記した。`run_single_ecology()` 終了時に、始祖（`parent_agent_id is None`）を除く `lineage` の親子 `birth_profile` 反転集合・`agent_birth` イベントのフラグ集合・時系列末尾カウンタの三者一致を検証する。
+
+### 実験条件と実行結果（`outputs\birth_profile_evolution_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.birth_profile_evolution --out-dir outputs\birth_profile_evolution_v1 --control-steps 300 --switch-interval 20 --seeds 0,1,2,3,4 --bp-mutation-prob 0.10 --timeout-seconds 120`（再実行時は別の空の出力先を指定）。
+- **共通条件:** 第 4 診断と同一の反転市松 `9×9`（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `switch_interval=20`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`, `k=0.2`, `m0=0.4`, `contraction_cost_rate=0.2`, `bud_cost=1.0`, `reproduce_cost=2.0`, `reproduce_min_energy=4.0`, `DeathConfig(True, None)`, `SeparationConfig(1.5, 0.8)`, `profile_one_reproduce_enabled=False`、手組多細胞始祖 `minimal_multicellular_reproducer_genome()`、`seeds=(0,1,2,3,4)`、`300` 制御区間（3,000 物理ステップ）、`max_cells=64`、`timeout_seconds=120.0`（運用保護のみ）。CPPN 変異あり条件は `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`。
+- **技術的検証:** 全 30 run が `status=completed`（発散・タイムアウト 0 件）、全 30 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 1.31\times 10^{-12}$・Cell エネルギー $\le 4.15\times 10^{-12}$（許容 `1e-8`）、全 30 run で `profile1_agent_births = 0`、三者整合性チェック全件通過。
+
+| 条件 | 設定概要 | 生存（可妊） | 絶滅区間 | 平均最終 Agent（`bp0 / bp1`） | 生存平均 `bp1` 比率（合算） | `bp1` 出生 / 最終残存 / 過半数 seed | 平均反転数（`0→1 / 1→0`） | 最終 P0/P1 Cell（`noP0`） | 平均 `birth` / 最大世代 |
+|---|---|---|---:|---|---|---|---:|---|---:|
+| `bp_only_lower_maint` | `bp_prob=0.10`, CPPN固定, `m1=0.25` | **3/5**（3/5） | 298, 298 | 2.40（1.60 / 0.80） | 0.333（0.333） | 5 / 2 / **1** | 2.80（2.20 / 0.60） | 4.00 / 0.80（0.00） | 32.0 / 4.00（max 4） |
+| `bp_only_equal_maint` | `bp_prob=0.10`, CPPN固定, `m1=0.40` | **1/5**（1/5） | 298×4 | 0.60（0.40 / 0.20） | 0.333（0.333） | 5 / 1 / 0 | 2.60（2.40 / 0.20） | 1.00 / 0.20（0.00） | 29.2 / 4.00（max 4） |
+| `bp_cppn_lower_maint` | `bp_prob=0.10`, CPPN変異, `m1=0.25` | **5/5**（5/5） | — | **5.60**（4.80 / 0.80） | **0.156**（**0.143**） | 5 / **3** / 0 | 2.80（2.60 / 0.20） | 10.00 / 0.80（0.00） | 30.6 / 4.60（max 7） |
+| `bp_cppn_equal_maint` | `bp_prob=0.10`, CPPN変異, `m1=0.40` | **5/5**（5/5） | — | 5.40（5.20 / 0.20） | 0.067（0.037） | 5 / 1 / 0 | 2.80（2.60 / 0.20） | 10.40 / 0.20（0.00） | 28.0 / 4.20（max 5） |
+| `fixed_bp0_cppn` | `bp_prob=0.0`, CPPN変異, 始祖 `bp=0` | 5/5（5/5） | — | 5.20（5.20 / 0.00） | 0.000（0.000） | 0 / 0 / 0 | 0.00（0.00 / 0.00） | 10.00 / 0.00（0.00） | 27.0 / 4.00（max 5） |
+| `fixed_bp1_cppn` | `bp_prob=0.0`, CPPN変異, 始祖 `bp=1`, `m1=0.25` | 5/5（5/5） | — | 5.40（0.00 / 5.40） | 1.000（1.000） | 5 / 5 / 5 | 0.00（0.00 / 0.00） | 5.00 / 5.40（0.40） | 16.0 / 3.80（max 6） |
+
+- **観察（事実）:**
+  - **CPPN 固定での生存差と `bp=1` 系統継承:** `bp_only_equal_maint`（`m1=0.40`）では 5 seed 中 4 件が第 4 診断の無変異クローンと同じ区間 298 で絶滅（生存 1/5）した一方、`bp_only_lower_maint`（`m1=0.25`）では **3/5**（seed 0, 1, 4）が生存した。特に `bp_only_lower_maint` seed 4 では区間 19 の反転後に `bp=1` が累計 14 Agent（うち `1→1` の親子継承が **13 件**）生まれ、最終時点で **4 Agent 中 3 個体（75%、うち 2 個体が継承子孫）** を占めた（同じ seed 4 の `m1=0.40` では `1→1` 継承 1 件・最終 `bp1=1/3`）。なお `bp_only_lower_maint` seed 1 は `0→1` が 5 回・`1→0` が 1 回起きた末に区間 298 絶滅を回避したが、最終残存は `bp=0` の 4 Agent のみだった。
+  - **CPPN 変異併用での維持費依存の `bp=1` 残存差:** `bp_cppn_lower_maint` と `bp_cppn_equal_maint` はともに 5/5 生存・全 5 seed で `bp=1` 出生・平均反転数 `2.80`（`0→1: 2.60`, `1→0: 0.20`）と変異供給は同一だったが、最終 `bp=1` 残存は `m1=0.25` で **3/5 seed・合算 14.3%（4/28 Agent）** に対し、`m1=0.40` では **1/5 seed・合算 3.7%（1/27 Agent）** に留まった。特に seed 4 では同一の初出区間（t=12）から、`m1=0.25` では累計 15 Agent（`1→1` 継承 **13 件**、最終残存 1 個体も継承子孫）が生まれた一方、`m1=0.40` では `1→1` 継承 2 件・最終残存 0 で消失した。
+  - **不完全定着と生殖回転トレードオフ:** `bp_cppn_lower_maint` の全 5 seed でも `bp=1` が過半数に達した run はなく（`dom=0/5`, 最大 33%）、seed 0（最終 `bp1=2`）・seed 1（最終 `bp1=1`）の最終残存 `bp=1` は新規変異個体だった。固定対照でも `fixed_bp0_cppn`（平均 `births=27.0`）は `fixed_bp1_cppn`（平均 `births=16.0`, seed 4 で `noP0=2` の不妊個体も発生）より高い生殖回転数を示した。
+- **解釈（観察との分離）と限界:**
+  - `m1=0.25` と `m1=0.40` の対照比較により、`birth_profile` 変異で生じた `Profile 1` 体細胞分化は、体細胞維持費優位がある条件では複数 seed で生存率向上・`1→1` 系統継承・最終残存比率増加として現れ、維持費優位がない条件では大半の seed で排除・絶滅に向かう傾向が観察された。
+  - 一方、300 区間（最大世代 3〜7）・5 seed・`m1=0.25` の範囲では、`bp=0` の 2 細胞生殖回転の速さと混在する形になり、`bp=1` が全集団を置き換えて固定化する（優占する）には至っていない。手組多細胞始祖と固定の非生殖 Interpreter を前提としており、Interpreter 自体の進化、単細胞からの同時多細胞化、構造変異、累積進化・OEE は実証しない。
+- **成果物と検証:**
+  - `outputs\birth_profile_evolution_v1\summary.json`、`birth_profile_comparison.png`、`birth_profile_summary.png`、および全 30 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `dd3f935` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（4 件追加、計 62 件）および `tests\test_birth_profile_evolution.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **732 passed**（回帰なし）。
+
+
 
 
 

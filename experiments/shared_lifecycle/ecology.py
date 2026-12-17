@@ -46,6 +46,8 @@ METRIC_COLUMNS = (
     "profile0_cells",
     "profile1_cells",
     "agents_without_profile0",
+    "birth_profile0_agents",
+    "birth_profile1_agents",
     "total_resource",
     "cell_energy",
     "intake",
@@ -61,6 +63,7 @@ METRIC_COLUMNS = (
     "cumulative_agent_deaths",
     "cumulative_buds",
     "cumulative_cell_deaths",
+    "cumulative_birth_profile_mutations",
     "max_generation",
     "unique_genomes_alive",
 )
@@ -320,6 +323,7 @@ def _execute_world(
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool = True,
+    birth_profile_mutation_prob: float = 0.0,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_snapshot: dict | None = None,
@@ -331,6 +335,7 @@ def _execute_world(
         seed=seed,
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+        birth_profile_mutation_prob=birth_profile_mutation_prob,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -362,6 +367,7 @@ def _execute_world(
     cum_agent_deaths = 0
     cum_buds = 0
     cum_cell_deaths = 0
+    cum_bp_mutations = 0
 
     try:
         for _ in range(control_steps):
@@ -370,6 +376,8 @@ def _execute_world(
                 ev_type = ev["event"]
                 if ev_type == "agent_birth" and ev.get("status") == "born":
                     cum_agent_births += 1
+                    if ev.get("birth_profile_mutated"):
+                        cum_bp_mutations += 1
                 elif ev_type == "agent_death":
                     cum_agent_deaths += 1
                 elif ev_type == "bud" and ev.get("status") == "born":
@@ -425,6 +433,12 @@ def _execute_world(
                     )
                 )
             )
+            series["birth_profile0_agents"].append(
+                float(sum(1 for a in world.agents.values() if a.birth_profile == 0))
+            )
+            series["birth_profile1_agents"].append(
+                float(sum(1 for a in world.agents.values() if a.birth_profile == 1))
+            )
             series["total_resource"].append(float(bal["resource_after"]))
             series["cell_energy"].append(float(bal["cell_energy_after"]))
             series["intake"].append(float(bal["intake"]))
@@ -442,6 +456,9 @@ def _execute_world(
             series["cumulative_agent_deaths"].append(float(cum_agent_deaths))
             series["cumulative_buds"].append(float(cum_buds))
             series["cumulative_cell_deaths"].append(float(cum_cell_deaths))
+            series["cumulative_birth_profile_mutations"].append(
+                float(cum_bp_mutations)
+            )
             series["max_generation"].append(float(max_gen))
             series["unique_genomes_alive"].append(float(len(unique_alive_hashes)))
             if founders:
@@ -488,6 +505,7 @@ def run_single_ecology(
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool = True,
+    birth_profile_mutation_prob: float = 0.0,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -513,6 +531,7 @@ def run_single_ecology(
         bond_energy_transfer_rate=bond_energy_transfer_rate,
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+        birth_profile_mutation_prob=birth_profile_mutation_prob,
     )
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
@@ -540,6 +559,7 @@ def run_single_ecology(
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "birth_profile": birth_profile,
         "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
+        "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
         "initial_energy": float(initial_energy),
         "energy_max": float(energy_max),
         "max_cells": int(max_cells),
@@ -595,6 +615,7 @@ def run_single_ecology(
             bond_energy_transfer_rate=bond_energy_transfer_rate,
             birth_profile=birth_profile,
             profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+            birth_profile_mutation_prob=birth_profile_mutation_prob,
         )
         if replay_reason == "timeout":
             replay_exact_match = None
@@ -684,6 +705,56 @@ def run_single_ecology(
     unique_final = len({e["genome_hash"] for e in lineage if e["id"] in alive_ids})
     total_mutations = sum(int(e["mutation_count"]) for e in lineage)
 
+    # Independent 3-way cross-check between lineage parent/child birth_profile diffs,
+    # agent_birth event flags, and the incremental per-step metric counter.
+    lineage_by_id = {e["id"]: e for e in lineage}
+    lineage_flipped_ids: set[str] = set()
+    bp_0_to_1 = 0
+    bp_1_to_0 = 0
+    for entry in lineage:
+        parent_id = entry["parent_agent_id"]
+        if parent_id is None:
+            continue
+        parent_bp = int(lineage_by_id[parent_id]["birth_profile"])
+        child_bp = int(entry["birth_profile"])
+        if child_bp != parent_bp:
+            lineage_flipped_ids.add(entry["id"])
+            if parent_bp == 0 and child_bp == 1:
+                bp_0_to_1 += 1
+            elif parent_bp == 1 and child_bp == 0:
+                bp_1_to_0 += 1
+    event_flipped_ids = {
+        e["child_agent_id"]
+        for e in agent_birth_events
+        if e.get("birth_profile_mutated")
+    }
+    if lineage_flipped_ids != event_flipped_ids:
+        raise RuntimeError(
+            f"birth_profile mutation mismatch between lineage ({len(lineage_flipped_ids)}) "
+            f"and agent_birth events ({len(event_flipped_ids)})"
+        )
+    series_bp_mutations = (
+        int(series["cumulative_birth_profile_mutations"][-1])
+        if series["cumulative_birth_profile_mutations"]
+        else 0
+    )
+    if status == "completed" and series_bp_mutations != len(lineage_flipped_ids):
+        raise RuntimeError(
+            f"cumulative_birth_profile_mutations ({series_bp_mutations}) disagrees with "
+            f"lineage flips ({len(lineage_flipped_ids)})"
+        )
+
+    final_bp0_agents = sum(1 for a in world.agents.values() if a.birth_profile == 0)
+    final_bp1_agents = sum(1 for a in world.agents.values() if a.birth_profile == 1)
+    bp1_birth_intervals = [
+        int(e["birth_control_interval"])
+        for e in lineage
+        if int(e["birth_profile"]) == 1
+    ]
+    first_bp1_birth_interval = (
+        min(bp1_birth_intervals) if bp1_birth_intervals else None
+    )
+
     extinction_interval: int | None = None
     for idx, count in enumerate(series["cells"]):
         if count == 0.0:
@@ -730,6 +801,16 @@ def run_single_ecology(
         "profile1_agent_births": int(profile1_agent_births),
         "birth_profile": birth_profile,
         "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
+        "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
+        "birth_profile_mutations_total": int(len(lineage_flipped_ids)),
+        "birth_profile_0_to_1": int(bp_0_to_1),
+        "birth_profile_1_to_0": int(bp_1_to_0),
+        "final_bp0_agents": int(final_bp0_agents),
+        "final_bp1_agents": int(final_bp1_agents),
+        "final_bp1_agent_fraction": (
+            float(final_bp1_agents / len(world.agents)) if world.agents else 0.0
+        ),
+        "first_bp1_birth_interval": first_bp1_birth_interval,
         "initial_energy": float(initial_energy),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "cumulative_intake": float(cum["intake"]),

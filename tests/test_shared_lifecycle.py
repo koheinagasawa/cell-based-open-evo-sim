@@ -2859,6 +2859,230 @@ def test_fluctuating_regen_maps_deterministic_replay():
     assert_balance_conservation(w1)
 
 
+def test_birth_profile_mutation_validation():
+    g = make_lifecycle_genome(reproduce_gate=1.0)
+    for bad in (True, False, -0.01, 1.01, float("nan"), float("inf"), "0.1"):
+        with pytest.raises(ValueError, match="birth_profile_mutation_prob"):
+            SharedLifecycleWorld(
+                g.copy(),
+                birth_profile=0,
+                birth_profile_mutation_prob=bad,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="birth_profile"):
+        SharedLifecycleWorld(
+            g.copy(),
+            birth_profile=None,
+            birth_profile_mutation_prob=0.1,
+        )
+
+    legacy_agent = LifecycleAgent(g.copy(), birth_profile=None)
+    with pytest.raises(ValueError, match="flip_birth_profile"):
+        legacy_agent.inherit_offspring(1, flip_birth_profile=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="birth_profile"):
+        legacy_agent.inherit_offspring(1, flip_birth_profile=True)
+
+
+def test_inherit_offspring_flip_birth_profile_cases():
+    g = make_lifecycle_genome(reproduce_gate=1.0)
+
+    # Unmutated bp=1 keeps 1; flipped bp=1 becomes explicit 0 (not legacy None).
+    agent_bp1 = LifecycleAgent(
+        g.copy(), birth_profile=1, profile_one_reproduce_enabled=False
+    )
+    kept_bp1 = agent_bp1.inherit_offspring(1, flip_birth_profile=False)
+    flipped_to_0 = agent_bp1.inherit_offspring(2, flip_birth_profile=True)
+    assert kept_bp1.birth_profile == 1
+    assert kept_bp1.profile_one_reproduce_enabled is False
+    assert flipped_to_0.birth_profile == 0
+    assert flipped_to_0.profile_one_reproduce_enabled is False
+    # Explicit 0 still supports flipping back to 1.
+    flipped_back_to_1 = flipped_to_0.inherit_offspring(3, flip_birth_profile=True)
+    assert flipped_back_to_1.birth_profile == 1
+
+    # Legacy birth_profile=None preserves None (Profile 1 disallowed) when unflipped.
+    legacy = LifecycleAgent(g.copy(), birth_profile=None)
+    legacy_child = legacy.inherit_offspring(1, flip_birth_profile=False)
+    assert legacy_child.birth_profile == 0
+    with pytest.raises(ValueError, match="birth_profile"):
+        legacy_child.inherit_offspring(2, flip_birth_profile=True)
+
+
+def test_birth_profile_mutation_prob_one_alternates_generations_and_preserves_invariants():
+    # Bud once when isolated (bud_gate = 1 - mask[0]), and reproduce every interval
+    # when energy allows so gen 0 -> gen 1 (bp=1) -> gen 2 (bp=0) all occur.
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=9,
+        height=9,
+        cell_size=1.0,
+        capacity=8.0,
+        regen_per_interval=4.0,
+        max_intake_per_cell=4.0,
+        initial_fill=1.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={0: 0.4, 1: 0.25},
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    world = SharedLifecycleWorld(
+        g.copy(),
+        seed=5,
+        birth_profile=0,
+        profile_one_reproduce_enabled=False,
+        birth_profile_mutation_prob=1.0,
+        initial_energy=6.0,
+        energy_max=8.0,
+        max_cells=32,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True),
+        separation_config=SeparationConfig(distance=1.5, speed=0.8),
+        bond_energy_transfer_rate=0.2,
+    )
+    for _ in range(10):
+        world.step()
+
+    assert world.snapshot()["birth_profile_mutation_prob"] == 1.0
+    assert_balance_conservation(world)
+
+    lineage_by_id = {entry["id"]: entry for entry in world.agent_lineage}
+    gen1_agents = [e for e in world.agent_lineage if e["generation"] == 1]
+    gen2_agents = [e for e in world.agent_lineage if e["generation"] == 2]
+    assert len(gen1_agents) >= 1
+    assert len(gen2_agents) >= 1
+
+    # With prob=1.0 from founder bp=0: gen 1 is bp=1 and gen 2 flips back to bp=0.
+    for entry in gen1_agents:
+        assert entry["birth_profile"] == 1
+        assert entry["mutation_count"] == 0
+        assert entry["mutations"] == []
+    for entry in gen2_agents:
+        assert entry["birth_profile"] == 0
+        assert entry["mutation_count"] == 0
+        assert entry["mutations"] == []
+
+    born_agents = events_by(world, "agent_birth", "born")
+    assert len(born_agents) >= 2
+    cell_profile_by_id = {"cell-000000": 0}
+    for ev in world.events:
+        if ev["event"] == "bud" and ev.get("status") == "born":
+            cell_profile_by_id[ev["child_cell_id"]] = int(ev["child_profile"])
+        elif ev["event"] == "agent_birth" and ev.get("status") == "born":
+            assert cell_profile_by_id[ev["parent_cell_id"]] == 0
+            assert ev["child_profile"] == 0
+            assert ev["birth_profile_mutated"] is True
+            parent_bp = lineage_by_id[ev["parent_agent_id"]]["birth_profile"]
+            assert ev["child_birth_profile"] == 1 - parent_bp
+            assert ev["mutation_count"] == 0
+            cell_profile_by_id[ev["child_cell_id"]] = 0
+
+    # Verify gen-1 seed cells stayed Profile 0 while their bud children received Profile 1,
+    # and founder (bp=0) cells stayed Profile 0 throughout.
+    gen1_ids = {e["id"] for e in gen1_agents}
+    gen1_cells = [c for c in world.cells if c.agent_id in gen1_ids]
+    assert any(c.is_seed and c.profile == 0 for c in gen1_cells)
+    assert any((not c.is_seed) and c.profile == 1 for c in gen1_cells)
+    founder_cells = [c for c in world.cells if c.agent_id == "agent-000000"]
+    assert all(c.profile == 0 for c in founder_cells)
+
+    # Verify per-profile maintenance cost applied strictly per Cell profile on an active step:
+    p0_before = sum(1 for c in world.cells if c.profile == 0)
+    p1_before = sum(1 for c in world.cells if c.profile == 1)
+    assert p0_before >= 1 and p1_before >= 1
+    assert world.cost_config.maintenance_cost_for(0) == pytest.approx(0.4)
+    assert world.cost_config.maintenance_cost_for(1) == pytest.approx(0.25)
+    world.step()
+    last_bal = world.balance_history[-1]
+    assert last_bal["maintenance_due"] == pytest.approx(
+        0.4 * p0_before + 0.25 * p1_before
+    )
+    assert_balance_conservation(world)
+
+
+def test_birth_profile_mutation_rng_decoupled_from_cppn_and_deterministic():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=6.0,
+        regen_per_interval=3.0,
+        max_intake_per_cell=3.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        profile_maintenance_costs={0: 0.4, 1: 0.25},
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    mut_cfg = MutationConfig(0.5, 0.5, 0.1, 0.2, 0.2)
+
+    def make_world(bp_prob: float) -> SharedLifecycleWorld:
+        return SharedLifecycleWorld(
+            g.copy(),
+            seed=19,
+            birth_profile=0,
+            profile_one_reproduce_enabled=False,
+            birth_profile_mutation_prob=bp_prob,
+            initial_energy=6.0,
+            energy_max=8.0,
+            max_cells=32,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            mutation_config=mut_cfg,
+            bond_energy_transfer_rate=0.2,
+        )
+
+    w_fixed = make_world(0.0)
+    w_flip = make_world(1.0)
+    for _ in range(3):
+        w_fixed.step()
+        w_flip.step()
+
+    assert w_fixed.snapshot()["birth_profile_mutation_prob"] == 0.0
+    fixed_births = events_by(w_fixed, "agent_birth", "born")
+    flip_births = events_by(w_flip, "agent_birth", "born")
+    assert len(fixed_births) >= 1 and len(flip_births) >= 1
+    assert fixed_births[0]["birth_profile_mutated"] is False
+    assert fixed_births[0]["child_birth_profile"] == 0
+    assert flip_births[0]["birth_profile_mutated"] is True
+    assert flip_births[0]["child_birth_profile"] == 1
+    # Decoupled RNG stream: first offspring gets identical CPPN mutations and genome hash.
+    assert flip_births[0]["mutations"] == fixed_births[0]["mutations"]
+    assert flip_births[0]["genome_hash"] == fixed_births[0]["genome_hash"]
+
+    # Independent worlds with probabilistic mutation replay identically.
+    w_det_a = make_world(0.5)
+    w_det_b = make_world(0.5)
+    for _ in range(10):
+        w_det_a.step()
+        w_det_b.step()
+    assert w_det_a.snapshot() == w_det_b.snapshot()
+    assert w_det_a.events == w_det_b.events
+    assert w_det_a.balance_history == w_det_b.balance_history
+    assert w_det_a.agent_lineage == w_det_b.agent_lineage
+    assert_balance_conservation(w_det_a)
+
+
+
 
 
 

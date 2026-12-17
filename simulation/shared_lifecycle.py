@@ -641,15 +641,29 @@ class LifecycleAgent(Agent):
         return self._profile_one_reproduce_enabled
 
     def inherit_offspring(
-        self, agent_order: int, *, genome: CPPNGenome | None = None
+        self,
+        agent_order: int,
+        *,
+        genome: CPPNGenome | None = None,
+        flip_birth_profile: bool = False,
     ) -> LifecycleAgent:
         """Create an independent offspring Agent inheriting genotype and rules."""
+        if not isinstance(flip_birth_profile, bool):
+            raise ValueError("flip_birth_profile must be a boolean")
+        if flip_birth_profile:
+            if self._raw_birth_profile is None:
+                raise ValueError(
+                    "flipping birth_profile requires an explicit birth_profile"
+                )
+            next_birth_profile: int | None = 1 - self._birth_profile
+        else:
+            next_birth_profile = self._raw_birth_profile
         return LifecycleAgent(
             self.genome.copy() if genome is None else genome,
             agent_order=agent_order,
             parent_agent_id=self.id,
             generation=self.generation + 1,
-            birth_profile=self._raw_birth_profile,
+            birth_profile=next_birth_profile,
             profile_one_contraction_slot=self._profile_one_contraction_slot,
             profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
         )
@@ -777,6 +791,7 @@ class SharedLifecycleWorld(World):
         death_config: DeathConfig | None = None,
         separation_config: SeparationConfig | None = None,
         mutation_config: MutationConfig | None = None,
+        birth_profile_mutation_prob: float = 0.0,
         bond_energy_transfer_rate: float = 0.0,
         second_genome: CPPNGenome | None = None,
         founder_positions: (
@@ -864,6 +879,15 @@ class SharedLifecycleWorld(World):
             mutation_config, MutationConfig
         ):
             raise ValueError("mutation_config must be a MutationConfig or None")
+        bp_mut_prob = _require_finite_real(
+            birth_profile_mutation_prob, "birth_profile_mutation_prob"
+        )
+        if bp_mut_prob > 1.0:
+            raise ValueError("birth_profile_mutation_prob must be within [0, 1]")
+        if bp_mut_prob > 0.0 and birth_profile is None:
+            raise ValueError(
+                "mutating birth_profile requires an explicit birth_profile"
+            )
         transfer_rate = _require_finite_real(
             bond_energy_transfer_rate, "bond_energy_transfer_rate"
         )
@@ -872,6 +896,7 @@ class SharedLifecycleWorld(World):
 
         self.max_cells = int(max_cells)
         self._energy_max = max_energy
+        self.birth_profile_mutation_prob = bp_mut_prob
         self.bond_energy_transfer_rate = transfer_rate
         self.resource_grid = (
             None if resource_config is None else ResourceGrid(resource_config)
@@ -1092,6 +1117,14 @@ class SharedLifecycleWorld(World):
         # Stream tag 0x4D555441 ('MUTA') decouples offspring mutation draws from
         # position-derived Cell RNGs while remaining deterministic per seed/order.
         ss = np.random.SeedSequence([self.seed, 0x4D555441, int(child_agent_order)])
+        return np.random.Generator(np.random.PCG64(ss))
+
+    def _birth_profile_mutation_rng(
+        self, child_agent_order: int
+    ) -> np.random.Generator:
+        # Stream tag 0x4250524F ('BPRO') decouples birth_profile flips from CPPN
+        # mutation draws so toggling bp mutation never perturbs genome RNG streams.
+        ss = np.random.SeedSequence([self.seed, 0x4250524F, int(child_agent_order)])
         return np.random.Generator(np.random.PCG64(ss))
 
     @property
@@ -1318,6 +1351,7 @@ class SharedLifecycleWorld(World):
         child_velocity = parent_vel_before + half_kick
         parent_vel_after = parent_vel_before - half_kick
 
+        mutated_genome: CPPNGenome | None = None
         mutation_records: tuple[dict, ...] = ()
         if self.mutation_config is not None:
             mutated_genome, raw_records = parent_agent.genome.mutate(
@@ -1327,11 +1361,16 @@ class SharedLifecycleWorld(World):
             mutation_records = tuple(
                 _serialize_mutation_record(r) for r in raw_records
             )
-            child_agent = parent_agent.inherit_offspring(
-                self._next_agent_order, genome=mutated_genome
-            )
-        else:
-            child_agent = parent_agent.inherit_offspring(self._next_agent_order)
+        birth_profile_mutated = False
+        if self.birth_profile_mutation_prob > 0.0:
+            bp_rng = self._birth_profile_mutation_rng(self._next_agent_order)
+            if float(bp_rng.random()) < self.birth_profile_mutation_prob:
+                birth_profile_mutated = True
+        child_agent = parent_agent.inherit_offspring(
+            self._next_agent_order,
+            genome=mutated_genome,
+            flip_birth_profile=birth_profile_mutated,
+        )
         child_genome_hash = _genome_hash(child_agent.genome)
         child = self._new_cell(
             child_agent,
@@ -1372,6 +1411,7 @@ class SharedLifecycleWorld(World):
             child_cell_id=child.id,
             child_profile=child.profile,
             child_birth_profile=child_agent.birth_profile,
+            birth_profile_mutated=birth_profile_mutated,
             genome_hash=child_genome_hash,
             mutation_count=len(mutation_records),
             mutations=[_copy_mutation_record(m) for m in mutation_records],
@@ -1920,6 +1960,7 @@ class SharedLifecycleWorld(World):
                 "speed": self.separation_config.speed,
             },
             "bond_energy_transfer_rate": self.bond_energy_transfer_rate,
+            "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
             "last_interval_balance": (
                 None if not self.balance_history else dict(self.balance_history[-1])
             ),
