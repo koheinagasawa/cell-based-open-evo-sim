@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -236,11 +237,17 @@ class ResourceGrid:
         ):
             raise ValueError("resource grid amounts are out of valid bounds")
 
-    def harvest(self, cells: Sequence) -> tuple[float, dict[str, float]]:
+    def harvest(
+        self,
+        cells: Sequence,
+        *,
+        scarce_recipients: dict[tuple[int, int], list[str]] | None = None,
+    ) -> tuple[float, dict[str, float]]:
         """Passively transfer resource from tiles to occupying cells.
 
         Cells sharing a depleted tile split available resource proportionally to
         their capped demand in a deterministic, input-order-invariant way.
+        Optional observation records only actual recipients on undersupplied tiles.
         """
         per_cell: dict[str, float] = {}
         buckets: dict[tuple[int, int], list] = {}
@@ -288,6 +295,12 @@ class ResourceGrid:
                 if after - before > share:
                     after = float(np.nextafter(after, before))
                 actual = max(0.0, after - before)
+                if (
+                    scarce_recipients is not None
+                    and available < total_demand
+                    and actual > 0.0
+                ):
+                    scarce_recipients.setdefault(idx, []).append(c.id)
                 c.energy = after
                 per_cell[c.id] = actual
                 tile_taken += actual
@@ -765,14 +778,48 @@ class SharedLifecycleWorld(World):
         separation_config: SeparationConfig | None = None,
         mutation_config: MutationConfig | None = None,
         bond_energy_transfer_rate: float = 0.0,
+        second_genome: CPPNGenome | None = None,
+        founder_positions: (
+            tuple[tuple[float, float], tuple[float, float]] | None
+        ) = None,
     ):
-        if not isinstance(genome, CPPNGenome) or (
-            genome.input_size,
-            genome.output_size,
-        ) != (18, 11):
+        if (second_genome is None) != (founder_positions is None):
             raise ValueError(
-                "shared lifecycle requires a CPPN with 18 inputs and 11 outputs"
+                "second_genome and founder_positions must be supplied together"
             )
+        genomes = (genome,) if second_genome is None else (genome, second_genome)
+        for g in genomes:
+            if not isinstance(g, CPPNGenome) or (g.input_size, g.output_size) != (
+                18,
+                11,
+            ):
+                raise ValueError(
+                    "shared lifecycle requires a CPPN with 18 inputs and 11 outputs"
+                )
+        if founder_positions is not None:
+            if (
+                not isinstance(founder_positions, Sequence)
+                or len(founder_positions) != 2
+            ):
+                raise ValueError("founder_positions must contain two positions")
+            for pos in founder_positions:
+                if (
+                    not isinstance(pos, Sequence)
+                    or len(pos) != 2
+                    or any(
+                        not isinstance(x, Real)
+                        or isinstance(x, bool)
+                        or not math.isfinite(x)
+                        for x in pos
+                    )
+                ):
+                    raise ValueError(
+                        "founder_positions must contain finite 2D positions"
+                    )
+            if math.dist(*founder_positions) < 1.0:
+                raise ValueError(
+                    "founder_positions must be at least one diameter apart"
+                )
         if not isinstance(seed, Integral) or isinstance(seed, bool) or seed < 0:
             raise ValueError("seed must be a nonnegative integer")
         if not isinstance(drive_off, bool):
@@ -799,6 +846,8 @@ class SharedLifecycleWorld(World):
             or max_cells < 1
         ):
             raise ValueError("max_cells must be a positive integer")
+        if max_cells < len(genomes):
+            raise ValueError("max_cells must accommodate both founders")
         if resource_config is not None and not isinstance(
             resource_config, ResourceGridConfig
         ):
@@ -822,7 +871,6 @@ class SharedLifecycleWorld(World):
             raise ValueError("bond_energy_transfer_rate must be within [0, 0.25]")
 
         self.max_cells = int(max_cells)
-        self._initial_energy = init_energy
         self._energy_max = max_energy
         self.bond_energy_transfer_rate = transfer_rate
         self.resource_grid = (
@@ -836,19 +884,10 @@ class SharedLifecycleWorld(World):
             SeparationConfig() if separation_config is None else separation_config
         )
         self.mutation_config = mutation_config
-        self.root_agent = LifecycleAgent(
-            genome,
-            agent_order=0,
-            parent_agent_id=None,
-            generation=0,
-            birth_profile=birth_profile,
-            profile_one_contraction_slot=profile_one_contraction_slot,
-            profile_one_reproduce_enabled=profile_one_reproduce_enabled,
-        )
+        self._paired_founders = second_genome is not None
         self.events: list[dict] = []
         self.balance_history: list[dict] = []
         self._agent_lineage: dict[str, dict] = {}
-        self._register_agent_lineage(self.root_agent, birth_control_interval=0)
         self._initial_resource = (
             0.0 if self.resource_grid is None else self.resource_grid.total_resource
         )
@@ -870,8 +909,8 @@ class SharedLifecycleWorld(World):
         self.physics_steps = 0
         self.failed = False
         self.failure: dict | None = None
-        self._next_birth_order = 1
-        self._next_agent_order = 1
+        self._next_birth_order = len(genomes)
+        self._next_agent_order = len(genomes)
         self._phase = "initialization"
         self.drive_off = drive_off
         self._applied_commands: dict[str, float] = {}
@@ -885,19 +924,37 @@ class SharedLifecycleWorld(World):
         }
         self._candidate_ids: tuple[str, ...] | None = None
 
-        first = self._new_cell(
-            self.root_agent,
-            0,
-            (0.0, 0.0),
-            (0.0, 0.0),
-            self._initial_energy,
-            (0.0, 0.0),
-            is_seed=True,
-        )
-        self.root_agent.cells.append(first)
+        founders = []
+        cells = []
+        for order, g in enumerate(genomes):
+            agent = LifecycleAgent(
+                g.copy() if self._paired_founders else g,
+                agent_order=order,
+                birth_profile=birth_profile,
+                profile_one_contraction_slot=profile_one_contraction_slot,
+                profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+            )
+            self._register_agent_lineage(agent, birth_control_interval=0)
+            position = (
+                (0.0, 0.0) if founder_positions is None else founder_positions[order]
+            )
+            cell = self._new_cell(
+                agent,
+                order,
+                position,
+                (0.0, 0.0),
+                init_energy,
+                (0.0, 0.0),
+                is_seed=True,
+            )
+            agent.cells.append(cell)
+            founders.append(agent)
+            cells.append(cell)
+        self.root_agent = founders[0]
+        self._initial_energy = sum(float(c.energy) for c in cells)
         super().__init__(
-            [first],
-            agents=[self.root_agent],
+            cells,
+            agents=founders,
             seed=int(seed),
             energy_policy=ConstantMaintenance(0),
             reproduction_policy=_ReservedBudding(),
@@ -1024,6 +1081,12 @@ class SharedLifecycleWorld(World):
             "death_control_interval": None,
             "last_cell_id": None,
         }
+        if self._paired_founders:
+            self._agent_lineage[agent.id]["founder_agent_id"] = (
+                agent.id
+                if agent.parent_agent_id is None
+                else self._agent_lineage[agent.parent_agent_id]["founder_agent_id"]
+            )
 
     def _offspring_mutation_rng(self, child_agent_order: int) -> np.random.Generator:
         # Stream tag 0x4D555441 ('MUTA') decouples offspring mutation draws from
@@ -1656,9 +1719,22 @@ class SharedLifecycleWorld(World):
             self._phase = "intake"
             self._check_deadline()
             intake = 0.0
+            shared_scarce_tiles = 0
             if self.resource_grid is not None:
-                intake, _ = self.resource_grid.harvest(self.cells)
+                recipients = {} if self._paired_founders else None
+                intake, _ = self.resource_grid.harvest(
+                    self.cells, scarce_recipients=recipients
+                )
                 self._cumulative_totals["intake"] += intake
+                if recipients:
+                    roots = {
+                        c.id: self._agent_lineage[c.agent_id]["founder_agent_id"]
+                        for c in self.cells
+                    }
+                    shared_scarce_tiles = sum(
+                        len({roots[cid] for cid in ids}) == 2
+                        for ids in recipients.values()
+                    )
             self._phase = "bond_transfer"
             self._check_deadline()
             bond_energy_transferred = self._apply_bond_energy_transfer()
@@ -1716,6 +1792,8 @@ class SharedLifecycleWorld(World):
                 "reproduce_cost_paid": reproduce_cost_paid,
                 "death_energy_lost": death_energy_lost,
             }
+            if self._paired_founders:
+                interval_balance["shared_scarce_tiles"] = shared_scarce_tiles
             self.balance_history.append(interval_balance)
             self.time = start + 1
             self.last_completed_snapshot = self.snapshot()

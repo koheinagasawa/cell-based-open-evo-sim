@@ -320,9 +320,14 @@ def _execute_world(
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool = True,
+    second_genome: CPPNGenome | None = None,
+    founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
     world = SharedLifecycleWorld(
-        genome.copy(),
+        genome.copy() if second_genome is None else genome,
+        second_genome=second_genome,
+        founder_positions=founder_positions,
         seed=seed,
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
@@ -337,6 +342,14 @@ def _execute_world(
         bond_energy_transfer_rate=bond_energy_transfer_rate,
     )
     series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
+    if initial_snapshot is not None:
+        initial_snapshot.update(world.last_completed_snapshot)
+    founders = tuple(world.agents) if second_genome is not None else ()
+    if founders:
+        series["shared_scarce_tiles"] = []
+        for i in range(len(founders)):
+            series[f"founder_{i}_agents"] = []
+            series[f"founder_{i}_cells"] = []
     total_tiles = float(resource_config.width * resource_config.height)
 
     start_mono = time.monotonic()
@@ -431,6 +444,19 @@ def _execute_world(
             series["cumulative_cell_deaths"].append(float(cum_cell_deaths))
             series["max_generation"].append(float(max_gen))
             series["unique_genomes_alive"].append(float(len(unique_alive_hashes)))
+            if founders:
+                series["shared_scarce_tiles"].append(bal["shared_scarce_tiles"])
+                roots = {
+                    aid: world._agent_lineage[aid]["founder_agent_id"]
+                    for aid in world.agents
+                }
+                for i, root in enumerate(founders):
+                    series[f"founder_{i}_agents"].append(
+                        sum(r == root for r in roots.values())
+                    )
+                    series[f"founder_{i}_cells"].append(
+                        sum(roots[c.agent_id] == root for c in world.cells)
+                    )
     except (PhysicsFailure, TimeoutError, ValueError, FloatingPointError, TypeError) as exc:
         status = "failed"
         failure_reason = (

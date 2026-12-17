@@ -86,6 +86,82 @@ def test_world_rejects_wrong_genome_dimensions_and_invalid_options():
         SharedLifecycleWorld(g, profile_one_contraction_slot=0)
 
 
+def test_two_founders_have_independent_seeds_and_distinct_roots_after_death():
+    g = make_lifecycle_genome(reproduce_gate=1.0)
+    positions = ((-1.0, -1.0), (1.0, 1.0))
+    world = SharedLifecycleWorld(
+        g,
+        second_genome=g,
+        founder_positions=positions,
+        initial_energy=6.0,
+        death_config=DeathConfig(max_age=2),
+    )
+    first, second = world.agents.values()
+    assert world.root_agent is first
+    assert first.genome is not second.genome
+    assert first.interpreter is not second.interpreter
+    assert world.events == [] and not world.physics_solver.bonds
+    assert world.last_completed_snapshot == world.snapshot()
+    assert world.cumulative_balance["initial_energy"] == 12.0
+    for i, (agent, cell) in enumerate(
+        zip(world.agents.values(), world.cells, strict=True)
+    ):
+        assert agent.generation == 0 and agent.parent_agent_id is None
+        assert agent.cells == [cell] and cell.is_seed
+        assert cell.age == cell.profile == 0
+        assert cell.energy == cell.energy_max == 6.0
+        np.testing.assert_array_equal(cell.position, positions[i])
+        np.testing.assert_array_equal(cell.development_position, (0, 0))
+        np.testing.assert_array_equal(cell.velocity, (0, 0))
+        np.testing.assert_array_equal(cell.state, np.zeros(4))
+
+    world.step()
+    assert [e["child_cell_id"] for e in events_by(world, "agent_birth", "born")] == [
+        "cell-000002",
+        "cell-000003",
+    ]
+    world.step()
+    lineage = world.agent_lineage
+    assert [e["generation"] for e in lineage] == [0, 0, 1, 1, 2, 2]
+    assert [e["founder_agent_id"] for e in lineage] == [first.id, second.id] * 3
+    assert [e["alive"] for e in lineage] == [False, False, True, True, True, True]
+    assert_balance_conservation(world)
+
+
+def test_founder_positions_are_paired_validated_and_seed_rng_by_location():
+    g = make_lifecycle_genome()
+    positions = ((0.0, 0.0), (1.0, 0.0))
+    for kwargs in (
+        {"second_genome": g},
+        {"founder_positions": positions},
+        {"second_genome": g, "founder_positions": positions, "max_cells": 1},
+        {
+            "second_genome": CPPNGenome(
+                1, 1, (NodeGene(1, "identity", 0.0),), (), (1,)
+            ),
+            "founder_positions": positions,
+        },
+    ):
+        with pytest.raises(ValueError):
+            SharedLifecycleWorld(g, **kwargs)
+    for invalid in (
+        ((0, 0),),
+        ((0, 0), (1, 2, 3)),
+        ((0, 0), (np.nan, 0)),
+        ((0, 0), (0.999, 0)),
+        ((0, 0), (True, 0)),
+    ):
+        with pytest.raises(ValueError, match="founder_positions"):
+            SharedLifecycleWorld(g, second_genome=g, founder_positions=invalid)
+    solo = SharedLifecycleWorld(g, initial_energy=6.0)
+    assert solo.cumulative_balance["initial_energy"] == 6.0
+    assert "founder_agent_id" not in solo.agent_lineage[0]
+    paired = SharedLifecycleWorld(g, second_genome=g, founder_positions=positions[::-1])
+    np.testing.assert_array_equal(
+        paired.cells[1].rng.random(3), solo.cells[0].rng.random(3)
+    )
+
+
 def test_bud_only_grows_within_same_agent_with_bond_and_bud_events():
     g = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
     world = SharedLifecycleWorld(g, seed=3, birth_profile=1)
@@ -817,6 +893,65 @@ def test_same_tile_proportional_sharing_vs_adjacent_tile_spread_and_out_of_bound
     assert per_a["c2"] == pytest.approx(1.0 / 3.0)
     assert per_a["oob"] == 0.0
     assert per_a == pytest.approx(per_b)
+
+
+@pytest.mark.parametrize("stock, expected", [(1.0, 1), (2.0, 0), (0.0, 0)])
+def test_shared_scarce_tiles_require_two_actual_recipients_before_death(
+    stock, expected
+):
+    g = make_lifecycle_genome()
+    world = SharedLifecycleWorld(
+        g,
+        second_genome=g,
+        founder_positions=((-0.5, 0), (0.5, 0)),
+        initial_energy=1.0,
+        energy_max=2.0,
+        resource_config=ResourceGridConfig(1, 1, 3.0, 2.0, 0.0, 1.0, stock / 2.0),
+        death_config=DeathConfig(max_age=1),
+    )
+    world.step()
+    assert world.extinct
+    assert world.balance_history[0]["intake"] == stock
+    assert world.balance_history[0]["shared_scarce_tiles"] == expected
+    world.step()
+    assert world.balance_history[1]["shared_scarce_tiles"] == 0
+    assert_balance_conservation(world)
+
+
+def test_scarce_sharing_counts_tiles_not_agent_pairs_and_preserves_allocation():
+    def setup(second_demand):
+        world = SharedLifecycleWorld(
+            make_lifecycle_genome(reproduce_gate=1.0),
+            second_genome=make_lifecycle_genome(),
+            founder_positions=((-1.0, 0), (1.0, 0)),
+            initial_energy=6.0,
+            max_cells=3,
+            resource_config=ResourceGridConfig(1, 1, 5.0, 1.0, 0.0, 1.5),
+        )
+        world.step()
+        for cell, demand in zip(world.cells, (1.5, second_demand, 0.5), strict=True):
+            cell.energy = 6.0 - demand
+        return world
+
+    observed, plain = setup(1.0), setup(1.0)
+    recipients = {}
+    result = observed.resource_grid.harvest(
+        observed.cells, scarce_recipients=recipients
+    )
+    assert result == plain.resource_grid.harvest(plain.cells)
+    assert [c.energy for c in observed.cells] == [c.energy for c in plain.cells]
+    np.testing.assert_array_equal(
+        observed.resource_grid.amounts, plain.resource_grid.amounts
+    )
+    assert recipients == {(0, 0): [c.id for c in observed.cells]}
+    assert [result[1][c.id] for c in observed.cells] == pytest.approx(
+        [0.5, 1 / 3, 1 / 6]
+    )
+
+    for second_demand, expected in ((1.0, 1), (0.0, 0)):
+        world = setup(second_demand)
+        world.step()
+        assert world.balance_history[-1]["shared_scarce_tiles"] == expected
 
 
 def test_resource_world_deterministic_replay_and_snapshot_fields():
