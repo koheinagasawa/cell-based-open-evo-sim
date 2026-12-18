@@ -577,7 +577,7 @@ def test_lifecycle_agent_validation_and_membership_swap_detection():
         (),
         tuple(range(18, 26)),
     )
-    with pytest.raises(ValueError, match="18 inputs and 11 outputs"):
+    with pytest.raises(ValueError, match="18 or 22 inputs and 11 outputs"):
         LifecycleAgent(eight_out)
 
     g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(0.0, 1.0))
@@ -3780,6 +3780,195 @@ def test_corpse_return_plus_diffusion_feeds_adjacent_tile_and_replays():
     assert w_a.balance_history == w_b.balance_history
     assert w_a.cumulative_balance["resource_diffused"] > 0.0
     assert_balance_conservation(w_a)
+
+
+def _make_22_input_genome(
+    *,
+    bud_gate=0.0,
+    bud_direction=(1.0, 0.0),
+    reproduce_gate=0.0,
+    reproduce_direction=(0.0, 1.0),
+    connections=(),
+) -> CPPNGenome:
+    biases = [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        bud_gate,
+        *bud_direction,
+        0.0,
+        reproduce_gate,
+        *reproduce_direction,
+    ]
+    nodes = tuple(NodeGene(22 + i, "identity", b) for i, b in enumerate(biases))
+    return CPPNGenome(22, 11, nodes, tuple(connections), tuple(range(22, 33)))
+
+
+def test_environment_sensing_validation():
+    g18 = make_lifecycle_genome(reproduce_gate=1.0)
+    g22 = _make_22_input_genome(reproduce_gate=1.0)
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5,
+    )
+
+    with pytest.raises(ValueError, match="environment_sensing"):
+        SharedLifecycleWorld(g18.copy(), environment_sensing=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="zero_environment_inputs"):
+        SharedLifecycleWorld(
+            g22.copy(), resource_config=res_cfg, environment_sensing=True, zero_environment_inputs=1  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="zero_environment_inputs"):
+        SharedLifecycleWorld(g18.copy(), resource_config=res_cfg, zero_environment_inputs=True)
+    with pytest.raises(ValueError, match="resource_config"):
+        SharedLifecycleWorld(g22.copy(), resource_config=None, environment_sensing=True)
+    # Mixed 18 / 22 genome mismatches are explicitly rejected.
+    with pytest.raises(ValueError, match="22 inputs"):
+        SharedLifecycleWorld(g18.copy(), resource_config=res_cfg, environment_sensing=True)
+    with pytest.raises(ValueError, match="18 inputs"):
+        SharedLifecycleWorld(g22.copy(), resource_config=res_cfg, environment_sensing=False)
+
+    # Unsupported genome width (20) rejected on LifecycleAgent directly.
+    g20 = CPPNGenome(
+        20, 11, tuple(NodeGene(20 + i, "identity", 0.0) for i in range(11)), (), tuple(range(20, 31))
+    )
+    with pytest.raises(ValueError, match="18 or 22"):
+        LifecycleAgent(g20)
+
+
+def test_resource_grid_sense_local_nonsquare_gradients_boundary_and_off_grid():
+    # Non-square 4 (width/x) x 3 (height/y) grid to catch any x/y axis swap.
+    cfg = ResourceGridConfig(
+        width=4, height=3, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+    )
+    grid = ResourceGrid(cfg)
+    # Horizontal gradient: x increases from left (ix=0) to right (ix=3).
+    for ix in range(4):
+        grid.amounts[:, ix] = 0.5 * ix  # normalized: 0.0, 0.25, 0.5, 0.75
+    # Center-left tile (iy=1, ix=1): world center (-0.5, 0.0).
+    assert grid.tile_index((-0.5, 0.0)) == (1, 1)
+    loc, gx, gy = grid.sense_local((-0.5, 0.0))
+    assert loc == pytest.approx(0.25)
+    assert gx == pytest.approx(0.5 * (0.5 - 0.0))  # +0.25 (richer toward +x)
+    assert gy == pytest.approx(0.0)
+
+    # Vertical gradient: y increases from bottom (iy=0) to top (iy=2).
+    grid.amounts[...] = 0.0
+    for iy in range(3):
+        grid.amounts[iy, :] = 0.8 * iy  # normalized: 0.0, 0.4, 0.8
+    loc_y, gx_y, gy_y = grid.sense_local((-0.5, 0.0))
+    assert loc_y == pytest.approx(0.4)
+    assert gx_y == pytest.approx(0.0)
+    assert gy_y == pytest.approx(0.5 * (0.8 - 0.0))  # +0.4 (richer toward +y)
+
+    # Uniform grid boundary tile: off-grid neighbor treated as 0.0 -> inward gradient.
+    grid.amounts[...] = 2.0  # normalized 1.0 everywhere on grid
+    # Right edge tile (iy=1, ix=3): world center (1.5, 0.0) -> left=1.0, right=0.0 -> gx=-0.5.
+    assert grid.tile_index((1.5, 0.0)) == (1, 3)
+    loc_b, gx_b, gy_b = grid.sense_local((1.5, 0.0))
+    assert loc_b == pytest.approx(1.0)
+    assert gx_b == pytest.approx(-0.5)
+    assert gy_b == pytest.approx(0.0)
+
+    # Off-grid position and zero-capacity grid both return (0.0, 0.0, 0.0).
+    assert grid.sense_local((50.0, 50.0)) == (0.0, 0.0, 0.0)
+    zero_cap = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=0.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0,
+        )
+    )
+    assert zero_cap.sense_local((0.0, 0.0)) == (0.0, 0.0, 0.0)
+
+
+def test_environment_sensing_inputs_mutated_offspring_and_replay():
+    g18 = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    g22 = _make_22_input_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 26, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=0.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+
+    w18 = SharedLifecycleWorld(
+        g18.copy(), seed=7, initial_energy=6.0, energy_max=8.0,
+        resource_config=res_cfg, cost_config=cost_cfg,
+    )
+    w22 = SharedLifecycleWorld(
+        g22.copy(), seed=7, initial_energy=6.0, energy_max=8.0,
+        resource_config=res_cfg, cost_config=cost_cfg,
+        environment_sensing=True, zero_environment_inputs=False,
+    )
+    w22_zero = SharedLifecycleWorld(
+        g22.copy(), seed=7, initial_energy=6.0, energy_max=8.0,
+        resource_config=res_cfg, cost_config=cost_cfg,
+        environment_sensing=True, zero_environment_inputs=True,
+    )
+    # Give w22 an asymmetric tile gradient before inspecting inputs_for.
+    w22.resource_grid.amounts[2, 3] = 2.0  # right of center (2, 2) -> 1.0
+    w22.resource_grid.amounts[2, 1] = 0.0  # left of center (2, 2) -> 0.0
+    inp18 = w18.inputs_for("cell-000000")
+    inp22 = w22.inputs_for("cell-000000")
+    inp22_zero = w22_zero.inputs_for("cell-000000")
+    assert inp18.shape == (18,)
+    assert inp22.shape == (22,)
+    np.testing.assert_array_equal(inp22[:18], inp18)
+    np.testing.assert_array_equal(inp22_zero[:18], inp18)
+    np.testing.assert_allclose(inp22[18:], [0.5, 0.5, 0.0, 6.0 / 8.0], atol=1e-12)
+    np.testing.assert_array_equal(inp22_zero[18:], [0.0, 0.0, 0.0, 0.0])
+    assert w18.snapshot()["environment_sensing"] is False
+    assert w22.snapshot()["environment_sensing"] is True
+    assert w22.snapshot()["zero_environment_inputs"] is False
+    assert w22_zero.snapshot()["zero_environment_inputs"] is True
+
+    # 22-input offspring with parameter + structural mutations preserve input_size=22 and replay identically.
+    mut_cfg = MutationConfig(0.3, 0.3, 0.05, 0.15, 0.15)
+    struct_cfg = StructuralMutationConfig(0.3, 0.3, 6, 20, 1.0)
+    for zero_flag in (False, True):
+        def make_mut_world():
+            w = SharedLifecycleWorld(
+                g22.copy(),
+                seed=13,
+                initial_energy=6.0,
+                energy_max=8.0,
+                max_cells=32,
+                resource_config=res_cfg,
+                cost_config=cost_cfg,
+                death_config=DeathConfig(kill_at_zero_energy=True, max_age=20),
+                separation_config=SeparationConfig(distance=1.5, speed=0.8),
+                mutation_config=mut_cfg,
+                structural_mutation_config=struct_cfg,
+                environment_sensing=True,
+                zero_environment_inputs=zero_flag,
+            )
+            for _ in range(8):
+                w.step()
+            return w
+
+        wa, wb = make_mut_world(), make_mut_world()
+        assert wa.snapshot() == wb.snapshot()
+        assert wa.events == wb.events
+        assert wa.balance_history == wb.balance_history
+        assert len(wa.agent_lineage) >= 2
+        assert all(a.genome.input_size == 22 for a in wa.agents.values())
+        assert_balance_conservation(wa)
+
 
 
 

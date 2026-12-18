@@ -32,6 +32,7 @@ from simulation.cppn import (
 )
 from simulation.physics.inertial import PhysicsFailure
 from simulation.shared_lifecycle import (
+    SENSING_INPUT_IDS,
     DeathConfig,
     EnergyCostConfig,
     ResourceGridConfig,
@@ -344,6 +345,8 @@ def _execute_world(
     profile_one_reproduce_enabled: bool = True,
     birth_profile_mutation_prob: float = 0.0,
     structural_mutation_config: StructuralMutationConfig | None = None,
+    environment_sensing: bool = False,
+    zero_environment_inputs: bool = False,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_snapshot: dict | None = None,
@@ -357,6 +360,8 @@ def _execute_world(
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
         structural_mutation_config=structural_mutation_config,
+        environment_sensing=environment_sensing,
+        zero_environment_inputs=zero_environment_inputs,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -566,6 +571,8 @@ def run_single_ecology(
     profile_one_reproduce_enabled: bool = True,
     birth_profile_mutation_prob: float = 0.0,
     structural_mutation_config: StructuralMutationConfig | None = None,
+    environment_sensing: bool = False,
+    zero_environment_inputs: bool = False,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -593,6 +600,8 @@ def run_single_ecology(
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
         structural_mutation_config=structural_mutation_config,
+        environment_sensing=environment_sensing,
+        zero_environment_inputs=zero_environment_inputs,
     )
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
@@ -626,6 +635,8 @@ def run_single_ecology(
         "birth_profile": birth_profile,
         "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
+        "environment_sensing": bool(environment_sensing),
+        "zero_environment_inputs": bool(zero_environment_inputs),
         "initial_energy": float(initial_energy),
         "energy_max": float(energy_max),
         "max_cells": int(max_cells),
@@ -683,6 +694,8 @@ def run_single_ecology(
             profile_one_reproduce_enabled=profile_one_reproduce_enabled,
             birth_profile_mutation_prob=birth_profile_mutation_prob,
             structural_mutation_config=structural_mutation_config,
+            environment_sensing=environment_sensing,
+            zero_environment_inputs=zero_environment_inputs,
         )
         if replay_reason == "timeout":
             replay_exact_match = None
@@ -899,6 +912,33 @@ def run_single_ecology(
     cum_death_lost = float(cum["death_energy_lost"])
     cum_corpse_dissipated = max(0.0, cum_death_lost - cum_corpse_returned)
 
+    # Sensing-edge stats are strictly gated on environment_sensing=True so 18-input
+    # genomes (where node IDs 18..21 are output nodes) never record false positives.
+    if environment_sensing:
+        sensing_edge_counts = [
+            sum(1 for e in a.genome.connections if e.source in SENSING_INPUT_IDS)
+            for a in world.agents.values()
+        ]
+        final_sensing_edge_agents = sum(1 for c in sensing_edge_counts if c > 0)
+        final_mean_sensing_edges = (
+            float(sum(sensing_edge_counts) / len(sensing_edge_counts))
+            if sensing_edge_counts
+            else 0.0
+        )
+        total_sensing_edge_births = sum(
+            1
+            for ev in agent_birth_events
+            if isinstance(ev.get("structural_mutation"), dict)
+            and ev["structural_mutation"].get("applied")
+            and ev["structural_mutation"].get("operation") == "add"
+            and isinstance(ev["structural_mutation"].get("change"), dict)
+            and ev["structural_mutation"]["change"].get("source") in SENSING_INPUT_IDS
+        )
+    else:
+        final_sensing_edge_agents = 0
+        final_mean_sensing_edges = 0.0
+        total_sensing_edge_births = 0
+
     extinction_interval: int | None = None
     for idx, count in enumerate(series["cells"]):
         if count == 0.0:
@@ -990,6 +1030,11 @@ def run_single_ecology(
             v for k, v in final_cells_per_agent_histogram.items() if int(k) >= 3
         ),
         "observed_three_plus_cell_agent": max_cells_per_agent_obs >= 3,
+        "environment_sensing": bool(environment_sensing),
+        "zero_environment_inputs": bool(zero_environment_inputs),
+        "final_sensing_edge_agents": int(final_sensing_edge_agents),
+        "final_mean_sensing_edges": float(final_mean_sensing_edges),
+        "total_sensing_edge_births": int(total_sensing_edge_births),
         "initial_energy": float(initial_energy),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "cumulative_intake": float(cum["intake"]),

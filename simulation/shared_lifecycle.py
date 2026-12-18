@@ -32,6 +32,10 @@ from simulation.physics.inertial import (
 from simulation.policies import ConstantMaintenance
 from simulation.world import World
 
+BASE_INPUT_SIZE = 18
+SENSING_INPUT_IDS: tuple[int, ...] = (18, 19, 20, 21)
+SENSING_INPUT_SIZE = BASE_INPUT_SIZE + len(SENSING_INPUT_IDS)
+
 
 def _require_finite_real(value, name: str, *, allow_zero: bool = True) -> float:
     if not isinstance(value, Real) or isinstance(value, bool):
@@ -279,6 +283,34 @@ class ResourceGrid:
         if 0 <= ix < self.config.width and 0 <= iy < self.config.height:
             return (iy, ix)
         return None
+
+    def sense_local(self, position) -> tuple[float, float, float]:
+        """Return normalized (local_resource, grad_x, grad_y) at position.
+
+        Uses the same tile_index mapping as harvest(). Off-grid positions and
+        zero-capacity grids return (0.0, 0.0, 0.0). Adjacent tiles outside the
+        grid are treated as 0.0 (matching off-grid harvest=0), producing an
+        inward gradient at boundary tiles.
+        """
+        idx = self.tile_index(position)
+        if idx is None or self.config.capacity <= 0.0:
+            return 0.0, 0.0, 0.0
+        iy, ix = idx
+        inv_cap = 1.0 / self.config.capacity
+        local = float(self.amounts[iy, ix]) * inv_cap
+        r_right = (
+            float(self.amounts[iy, ix + 1]) * inv_cap
+            if ix + 1 < self.config.width
+            else 0.0
+        )
+        r_left = float(self.amounts[iy, ix - 1]) * inv_cap if ix - 1 >= 0 else 0.0
+        r_up = (
+            float(self.amounts[iy + 1, ix]) * inv_cap
+            if iy + 1 < self.config.height
+            else 0.0
+        )
+        r_down = float(self.amounts[iy - 1, ix]) * inv_cap if iy - 1 >= 0 else 0.0
+        return local, 0.5 * (r_right - r_left), 0.5 * (r_up - r_down)
 
     def validate(self) -> None:
         if (
@@ -699,12 +731,13 @@ class LifecycleAgent(Agent):
         profile_one_contraction_slot: int = 7,
         profile_one_reproduce_enabled: bool = True,
     ) -> None:
-        if not isinstance(genome, CPPNGenome) or (
-            genome.input_size,
-            genome.output_size,
-        ) != (18, 11):
+        if (
+            not isinstance(genome, CPPNGenome)
+            or genome.input_size not in (BASE_INPUT_SIZE, SENSING_INPUT_SIZE)
+            or genome.output_size != 11
+        ):
             raise ValueError(
-                "shared lifecycle requires a CPPN with 18 inputs and 11 outputs"
+                "shared lifecycle requires a CPPN with 18 or 22 inputs and 11 outputs"
             )
         if (
             not isinstance(agent_order, Integral)
@@ -920,23 +953,38 @@ class SharedLifecycleWorld(World):
         structural_mutation_config: StructuralMutationConfig | None = None,
         birth_profile_mutation_prob: float = 0.0,
         bond_energy_transfer_rate: float = 0.0,
+        environment_sensing: bool = False,
+        zero_environment_inputs: bool = False,
         second_genome: CPPNGenome | None = None,
         founder_positions: (
             tuple[tuple[float, float], tuple[float, float]] | None
         ) = None,
     ):
+        if not isinstance(environment_sensing, bool):
+            raise ValueError("environment_sensing must be a boolean")
+        if not isinstance(zero_environment_inputs, bool):
+            raise ValueError("zero_environment_inputs must be a boolean")
+        if zero_environment_inputs and not environment_sensing:
+            raise ValueError(
+                "zero_environment_inputs requires environment_sensing=True"
+            )
+        if environment_sensing and resource_config is None:
+            raise ValueError("environment_sensing requires resource_config")
         if (second_genome is None) != (founder_positions is None):
             raise ValueError(
                 "second_genome and founder_positions must be supplied together"
             )
+        expected_inputs = (
+            SENSING_INPUT_SIZE if environment_sensing else BASE_INPUT_SIZE
+        )
         genomes = (genome,) if second_genome is None else (genome, second_genome)
         for g in genomes:
             if not isinstance(g, CPPNGenome) or (g.input_size, g.output_size) != (
-                18,
+                expected_inputs,
                 11,
             ):
                 raise ValueError(
-                    "shared lifecycle requires a CPPN with 18 inputs and 11 outputs"
+                    f"shared lifecycle requires a CPPN with {expected_inputs} inputs and 11 outputs"
                 )
         if founder_positions is not None:
             if (
@@ -1046,6 +1094,8 @@ class SharedLifecycleWorld(World):
         self._energy_max = max_energy
         self.birth_profile_mutation_prob = bp_mut_prob
         self.bond_energy_transfer_rate = transfer_rate
+        self.environment_sensing = environment_sensing
+        self.zero_environment_inputs = zero_environment_inputs
         self.resource_grid = (
             None if resource_config is None else ResourceGrid(resource_config)
         )
@@ -1190,7 +1240,7 @@ class SharedLifecycleWorld(World):
         for slot, (_, other) in enumerate(neighbors):
             relative[slot] = other.position - cell.position
             mask[slot] = 1
-        return np.concatenate(
+        base = np.concatenate(
             (
                 cell.development_position,
                 cell.state,
@@ -1198,6 +1248,16 @@ class SharedLifecycleWorld(World):
                 mask,
             )
         )
+        if not self.environment_sensing:
+            return base
+        if self.zero_environment_inputs:
+            env = np.zeros(len(SENSING_INPUT_IDS), dtype=float)
+        else:
+            assert self.resource_grid is not None
+            local, gx, gy = self.resource_grid.sense_local(cell.position)
+            norm_energy = float(cell.energy) / self._energy_max
+            env = np.array([local, gx, gy, norm_energy], dtype=float)
+        return np.concatenate((base, env))
 
     def _spawn_event(
         self,
@@ -2162,6 +2222,8 @@ class SharedLifecycleWorld(World):
                 if self.death_config is None
                 else self.death_config.corpse_return_fraction
             ),
+            "environment_sensing": self.environment_sensing,
+            "zero_environment_inputs": self.zero_environment_inputs,
             "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
             "structural_mutation_config": (
                 None

@@ -646,6 +646,46 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\resource_diffusion_v1\summary.json`、`diffusion_comparison.png`、`diffusion_summary.png`、`final_spatial_snapshots.png`、および全 30 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `e358c4c` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 71 件）および `tests\test_resource_diffusion.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **752 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第10診断: 環境・エネルギーセンシング入力と走化性成長・進化
+
+**状態:** 承認済み・実行済み（全 20 run + 20 独立再実行完走・完全一致）  
+**問い:** 左右反転するマクロ資源勾配（`9×9`, 2D 拡散 `d=0.10`, 死骸還元 `f=0.8`, `max_age=40`, `switch_interval=40`）の共有有限環境において、`SharedLifecycleWorld` へ opt-in の 4 環境・内部入力（`[local_resource, grad_x, grad_y, normalized_energy]`, 計 22 入力）を追加したとき、(1) 手組走化性多細胞個体（勾配方向へ `bud`/`reproduce`）は同一ゲノムの環境入力遮断対照（入力 18..21 を `0.0` 固定）と比べて生存・資源摂取・空間分布に再現可能な差を生じるか、(2) 初期に環境入力が未接続な 22 入力始祖にパラメータ＋構造変異を与えたとき、環境入力（18..21）への新規接続が自律出現・継承されるか、また 18 入力の盲目対照と生態結果に差が出るか。  
+**証拠レベル:** (1) 手組個体＋入力遮断介入による走化性成長・生殖の因果的機構実証、(2) 複数 seed（5 seeds）での 22 入力 vs 18 入力の自律進化比較（能動遊泳、通信、Interpreter 進化、OEE の証拠ではない）。
+
+### 追加した環境センシング契約（opt-in・既存完全互換）
+
+- **定数の一元定義（`simulation\shared_lifecycle.py`）:** `BASE_INPUT_SIZE = 18`, `SENSING_INPUT_IDS = (18, 19, 20, 21)`, `SENSING_INPUT_SIZE = 22`。
+- **`ResourceGrid.sense_local(position) -> tuple[float, float, float]`:** 既存 `tile_index(position)` を再利用し（`harvest()` と完全一致、`ix` が `+x`・`iy` が `+y`）、グリッド外または `capacity <= 0` は `(0.0, 0.0, 0.0)`、グリッド内 `(iy, ix)` ではグリッド外隣接を実 `harvest` と整合する `0.0` として `local = amounts[iy, ix] / capacity`、中心差分 `grad_x = 0.5 * (r_right - r_left)`、`grad_y = 0.5 * (r_up - r_down)` を返す（グリッド端では内側向きの勾配が生じる）。
+- **`LifecycleAgent` と `SharedLifecycleWorld(..., environment_sensing: bool = False, zero_environment_inputs: bool = False)`:** `LifecycleAgent` は `input_size in (18, 22)` かつ `output_size == 11` を許可（引数増なし、`inherit_offspring()` で継承）。`SharedLifecycleWorld.__init__` は `bool` 検証、`zero_environment_inputs=True` 単体拒否、`environment_sensing=True` かつ `resource_config is None` 拒否、`expected_inputs = 22 if environment_sensing else 18` を全始祖へ強制する。既定 `environment_sensing=False` では `sense_local` を一切呼ばず既存 18 要素配列をそのまま返す（完全互換）。`snapshot()` に `environment_sensing` / `zero_environment_inputs` を追記。
+- **ガード付きセンシング接続集計（`experiments\shared_lifecycle\ecology.py`）:** 18 入力ゲノムでは ID `18..21` が出力ノード（`state[0..3]`）と衝突するため、`final_sensing_edge_agents` / `final_mean_sensing_edges` / `total_sensing_edge_births` は **`if environment_sensing:` で厳密ガード** し、`False` 時は常に `0` を返す。
+
+### 実験条件と実行結果（`outputs\environment_sensing_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.environment_sensing --out-dir outputs\environment_sensing_v1 --control-steps 300 --switch-interval 40 --seeds 0,1,2,3,4 --timeout-seconds 120`（再実行時は別の空の出力先を指定）。
+- **共通条件:** 左右反転マクロ勾配 `9×9`（Phase 0: `ix < 4` が `0.9`, `ix == 4` が `0.45`, `ix > 4` が `0.0`；Phase 1 で左右反転、`switch_interval=40`, `capacity=2.0`, `diffusion_rate=0.10`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`, `k=0.2`, `m0=0.4`, `DeathConfig(True, max_age=40, corpse_return_fraction=0.8)`, `SeparationConfig(1.5, 0.8)`, `birth_profile=0`, `profile_one_reproduce_enabled=True`, `seeds=(0,1,2,3,4)`, `300` 制御区間, `max_cells=64`, `timeout_seconds=120.0`（運用保護のみ）。変異あり 2 群は `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`＋`StructuralMutationConfig(0.10, 0.10, 6, 20, 1.0)`。
+- **技術的検証:** 全 20 run が `status=completed`（発散・タイムアウト 0 件）、全 20 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 3.88\times 10^{-12}$・Cell エネルギー $\le 1.77\times 10^{-12}$（許容 `1e-8`）。`blind_evolve` のセンシング接続集計は全 5 seed で厳密に `0`。
+
+| 条件 | 設定概要 | 生存 | 平均最終 Agent / Cell | 平均累計摂取 | 平均 `birth` / `bud` | 平均最大世代（最大） | センシング辺出生 seed / 最終残存 Agent |
+|---|---|---|---:|---:|---|---:|---|
+| `handbuilt_chemotaxis` | 22入力手組走化性, 無変異 | **5/5** | **20.00** / **33.00** | **5085.6** | 195.0 / 195.0 | **15.00**（15） | — / 20.00（5/5） |
+| `handbuilt_chemotaxis_ablated` | 同一22入力・環境入力0遮断, 無変異 | **0/5** | 0.00 / 0.00 | 225.6 | 13.0 / 7.0 | 4.00（4） | — / 0.00（0/5） |
+| `sensing_evolve` | 22入力未接続始祖, パラメータ＋構造変異 | **1/5** | 3.40 / 6.00 | 1314.5 | 78.4 / 55.2 | 7.20（**16**） | **3/5**（平均1.40）/ **3.20**（1/5, 16/17） |
+| `blind_evolve` | 18入力始祖, パラメータ＋構造変異 | **1/5** | 4.00 / 7.60 | 1297.5 | 72.4 / 68.6 | 6.20（12） | 0/5 / 0.00 |
+
+- **観察（事実）:**
+  - **走化性機構の因果的証明（`handbuilt_chemotaxis` vs `ablated`）:** 同一ゲノムで環境入力を遮断すると全 5 seed が区間 98 で絶滅（累計摂取 `225.6`）したのに対し、環境入力オンでは 300 区間生存・最終 20 Agent / 33 Cell・累計摂取 `5085.6`（約 22.5 倍）・第 15 世代まで富栄養側の左右反転を追跡し続けた（※無変異のため全 5 seed は同一の決定論的軌道）。
+  - **自律進化でのセンシング接続獲得と系統拡大（`sensing_evolve` vs `blind_evolve`）:** 生存率は両群とも **1/5（seed 4 のみ生存）**、seed 0〜3 の絶滅区間もほぼ同じ（89, 134, 100, 173 vs 174）だった。一方、`sensing_evolve` では 3/5 seed（seed 1, 3, 4）で構造変異により入力 `18..21` への新規接続が出現し、特に生存した **seed 4** では計 5 件のセンシング辺追加が起きた。そのうち区間 199 に `agent-000164` が自律獲得した `add_connection(20 [grad_y] → 23 [state[1]], weight=+0.346)` は **60 子孫（クレード計 61 Agent）へ継承** され、区間 291 に 2 本目の `19 [grad_x] → 25 [state[3]]` を重ねた子孫 `agent-000278` を含め、最終生存 17 Agent のうち **16 Agent（94.1%、平均 1.00 本/Agent）** を占めた（`sensing_evolve` seed 4 は最大世代 `16`・`intake=4940.3`・`births=285`、対する `blind_evolve` seed 4 は最大世代 `12`・`intake=4858.2`・`births=262`・`max_ca=32`）。
+- **解釈（観察との分離）と限界:**
+  - 手組個体と入力遮断介入の比較により、22 入力の局所資源・勾配センシングが左右反転するマクロ勾配環境での生存・採餌に明確な因果効果を持つことが確認された。
+  - 自律進化では、構造変異によって環境勾配入力が既存の中核状態ノード（`state[1]`）へ接続され 60 子孫へ継承・集団の 94% へ広がる具体例が観察された一方、5 seed 全体での生存率差（1/5 vs 1/5）はなく、獲得された `grad_y → state[1]` 接続単体の適応度寄与を遮断介入で分離検証したものではない。
+  - 等方粘性物理（推進なし）の下での走化性成長・生殖の評価であり、推進物理（RFT / 二乗抗力）との統合、細胞間通信、Interpreter 進化、OEE は実証しない。
+- **成果物と検証:**
+  - `outputs\environment_sensing_v1\summary.json`、`sensing_comparison.png`、`sensing_summary.png`、`final_spatial_snapshots.png`、および全 20 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `1fe4c39` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。また、`--save-gif` / `--gif-only` により 4 条件同期 300 区間アニメーション（`outputs\environment_sensing_gif\environment_sensing_animation.gif`）を出力可能とした。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 74 件）および `tests\test_environment_sensing.py`（新規 4 件、うち 1 件は GIF 生成 CLI 検証）。コア実装完了時の全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **764 passed**（回帰なし）、GIF 生成オプション追加後の関連テスト `tests\test_shared_lifecycle.py tests\test_environment_sensing.py` → **78 passed**。
+
+
 
 
 
