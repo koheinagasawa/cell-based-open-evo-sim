@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from numbers import Integral, Real
 from typing import Literal
@@ -100,6 +100,39 @@ class MutationConfig:
             elif value < 0.0:
                 raise ValueError(f"{name} must be nonnegative")
             object.__setattr__(self, name, value)
+
+
+@dataclass(frozen=True)
+class StructuralMutationConfig:
+    """Explicit probabilities and size bounds for single-step structural mutation."""
+
+    split_prob: float
+    add_prob: float
+    max_hidden: int
+    max_connections: int
+    add_weight_range: float = 1.0
+
+    def __post_init__(self) -> None:
+        split_p = _finite_real(self.split_prob, "split_prob")
+        add_p = _finite_real(self.add_prob, "add_prob")
+        if not 0.0 <= split_p <= 1.0:
+            raise ValueError("split_prob must be in [0, 1]")
+        if not 0.0 <= add_p <= 1.0:
+            raise ValueError("add_prob must be in [0, 1]")
+        if split_p + add_p > 1.0:
+            raise ValueError("split_prob + add_prob must be <= 1.0")
+        if not _is_id(self.max_hidden):
+            raise ValueError("max_hidden must be a nonnegative integer")
+        if not _is_id(self.max_connections):
+            raise ValueError("max_connections must be a nonnegative integer")
+        weight_range = _finite_real(self.add_weight_range, "add_weight_range")
+        if weight_range <= 0.0:
+            raise ValueError("add_weight_range must be positive")
+        object.__setattr__(self, "split_prob", split_p)
+        object.__setattr__(self, "add_prob", add_p)
+        object.__setattr__(self, "max_hidden", int(self.max_hidden))
+        object.__setattr__(self, "max_connections", int(self.max_connections))
+        object.__setattr__(self, "add_weight_range", weight_range)
 
 
 @dataclass(frozen=True)
@@ -380,6 +413,82 @@ class CPPNGenome:
         source, target = candidates[int(rng.integers(len(candidates)))]
         added = ConnectionGene(source, target, weight)
         return replace(self, connections=(*self.connections, added)), added
+
+    def mutate_structure(
+        self, config: StructuralMutationConfig, rng: np.random.Generator
+    ) -> tuple["CPPNGenome", dict[str, object]]:
+        """Attempt at most one structural mutation (split or add), leaving parent intact."""
+        if not isinstance(config, StructuralMutationConfig):
+            raise ValueError("config must be a StructuralMutationConfig")
+        if not isinstance(rng, np.random.Generator):
+            raise ValueError("rng must be an explicit numpy.random.Generator")
+        hidden = len(self.nodes) - self.output_size
+        edges = len(self.connections)
+        if hidden > config.max_hidden or edges > config.max_connections:
+            raise ValueError("parent graph exceeds structural mutation limits")
+        before = {"hidden": hidden, "connections": edges}
+        if config.split_prob == 0.0 and config.add_prob == 0.0:
+            return self, {
+                "operation": "none",
+                "applied": False,
+                "before": dict(before),
+                "after": dict(before),
+                "reason": None,
+                "change": None,
+            }
+        draw = float(rng.random())
+        if draw < config.split_prob:
+            op = "split"
+        elif draw < config.split_prob + config.add_prob:
+            op = "add"
+        else:
+            op = "none"
+        record: dict[str, object] = {
+            "operation": op,
+            "applied": False,
+            "before": dict(before),
+            "after": dict(before),
+            "reason": None,
+            "change": None,
+        }
+        if op == "none":
+            return self, record
+        if op == "split":
+            if edges == 0:
+                record["reason"] = "no_connection_to_split"
+                return self, record
+            if edges == config.max_connections:
+                record["reason"] = "connection_limit"
+                return self, record
+            if hidden == config.max_hidden:
+                record["reason"] = "hidden_limit"
+                return self, record
+            child, split = self.split_connection(rng)
+            record["applied"] = True
+            record["after"] = {
+                "hidden": len(child.nodes) - child.output_size,
+                "connections": len(child.connections),
+            }
+            record["change"] = asdict(split)
+            return child, record
+        if edges == config.max_connections:
+            record["reason"] = "connection_limit"
+            return self, record
+        weight = float(
+            rng.uniform(-config.add_weight_range, config.add_weight_range)
+        )
+        try:
+            child, added = self.add_connection(rng, weight=weight)
+        except NoLegalConnectionError:
+            record["reason"] = "no_legal_connection"
+            return self, record
+        record["applied"] = True
+        record["after"] = {
+            "hidden": len(child.nodes) - child.output_size,
+            "connections": len(child.connections),
+        }
+        record["change"] = asdict(added)
+        return child, record
 
     def mutate(
         self, config: MutationConfig, rng: np.random.Generator

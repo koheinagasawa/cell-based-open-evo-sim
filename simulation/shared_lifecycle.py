@@ -7,7 +7,7 @@ import json
 import math
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from numbers import Integral, Real
 from typing import Literal
 
@@ -15,7 +15,12 @@ import numpy as np
 
 from simulation.agent import Agent
 from simulation.cell import Cell
-from simulation.cppn import CPPNGenome, MutationConfig, MutationRecord
+from simulation.cppn import (
+    CPPNGenome,
+    MutationConfig,
+    MutationRecord,
+    StructuralMutationConfig,
+)
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.physics.inertial import (
     InertialPhysicsConfig,
@@ -70,6 +75,28 @@ def _copy_mutation_record(record: dict) -> dict:
     if isinstance(copied.get("gene_id"), list):
         copied["gene_id"] = list(copied["gene_id"])
     return copied
+
+
+def _copy_structural_record(record: dict | None) -> dict | None:
+    if record is None:
+        return None
+    change = record.get("change")
+    copied_change = (
+        None
+        if change is None
+        else {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in change.items()
+        }
+    )
+    return {
+        "operation": record["operation"],
+        "applied": bool(record["applied"]),
+        "before": dict(record["before"]),
+        "after": dict(record["after"]),
+        "reason": record["reason"],
+        "change": copied_change,
+    }
 
 
 def _validate_regen_map_2d(
@@ -791,6 +818,7 @@ class SharedLifecycleWorld(World):
         death_config: DeathConfig | None = None,
         separation_config: SeparationConfig | None = None,
         mutation_config: MutationConfig | None = None,
+        structural_mutation_config: StructuralMutationConfig | None = None,
         birth_profile_mutation_prob: float = 0.0,
         bond_energy_transfer_rate: float = 0.0,
         second_genome: CPPNGenome | None = None,
@@ -879,6 +907,21 @@ class SharedLifecycleWorld(World):
             mutation_config, MutationConfig
         ):
             raise ValueError("mutation_config must be a MutationConfig or None")
+        if structural_mutation_config is not None:
+            if not isinstance(structural_mutation_config, StructuralMutationConfig):
+                raise ValueError(
+                    "structural_mutation_config must be a StructuralMutationConfig or None"
+                )
+            for g in genomes:
+                hidden = len(g.nodes) - g.output_size
+                edges = len(g.connections)
+                if (
+                    hidden > structural_mutation_config.max_hidden
+                    or edges > structural_mutation_config.max_connections
+                ):
+                    raise ValueError(
+                        "founder genome exceeds structural mutation limits"
+                    )
         bp_mut_prob = _require_finite_real(
             birth_profile_mutation_prob, "birth_profile_mutation_prob"
         )
@@ -909,6 +952,7 @@ class SharedLifecycleWorld(World):
             SeparationConfig() if separation_config is None else separation_config
         )
         self.mutation_config = mutation_config
+        self.structural_mutation_config = structural_mutation_config
         self._paired_founders = second_genome is not None
         self.events: list[dict] = []
         self.balance_history: list[dict] = []
@@ -1099,6 +1143,8 @@ class SharedLifecycleWorld(World):
             "birth_profile": agent.birth_profile,
             "profile_one_contraction_slot": agent.profile_one_contraction_slot,
             "profile_one_reproduce_enabled": agent.profile_one_reproduce_enabled,
+            "hidden_nodes": len(agent.genome.nodes) - agent.genome.output_size,
+            "connection_count": len(agent.genome.connections),
             "genome_hash": _genome_hash(agent.genome),
             "mutation_count": len(mutations),
             "mutations": [_copy_mutation_record(m) for m in mutations],
@@ -1125,6 +1171,14 @@ class SharedLifecycleWorld(World):
         # Stream tag 0x4250524F ('BPRO') decouples birth_profile flips from CPPN
         # mutation draws so toggling bp mutation never perturbs genome RNG streams.
         ss = np.random.SeedSequence([self.seed, 0x4250524F, int(child_agent_order)])
+        return np.random.Generator(np.random.PCG64(ss))
+
+    def _structural_mutation_rng(
+        self, child_agent_order: int
+    ) -> np.random.Generator:
+        # Stream tag 0x53545255 ('STRU') decouples structural mutations from
+        # parameter mutation and birth_profile RNG streams.
+        ss = np.random.SeedSequence([self.seed, 0x53545255, int(child_agent_order)])
         return np.random.Generator(np.random.PCG64(ss))
 
     @property
@@ -1351,16 +1405,26 @@ class SharedLifecycleWorld(World):
         child_velocity = parent_vel_before + half_kick
         parent_vel_after = parent_vel_before - half_kick
 
+        working_genome = parent_agent.genome
         mutated_genome: CPPNGenome | None = None
         mutation_records: tuple[dict, ...] = ()
         if self.mutation_config is not None:
-            mutated_genome, raw_records = parent_agent.genome.mutate(
+            working_genome, raw_records = working_genome.mutate(
                 self.mutation_config,
                 self._offspring_mutation_rng(self._next_agent_order),
             )
+            mutated_genome = working_genome
             mutation_records = tuple(
                 _serialize_mutation_record(r) for r in raw_records
             )
+        structural_record: dict[str, object] | None = None
+        if self.structural_mutation_config is not None:
+            working_genome, structural_record = working_genome.mutate_structure(
+                self.structural_mutation_config,
+                self._structural_mutation_rng(self._next_agent_order),
+            )
+            if structural_record["applied"]:
+                mutated_genome = working_genome
         birth_profile_mutated = False
         if self.birth_profile_mutation_prob > 0.0:
             bp_rng = self._birth_profile_mutation_rng(self._next_agent_order)
@@ -1412,6 +1476,7 @@ class SharedLifecycleWorld(World):
             child_profile=child.profile,
             child_birth_profile=child_agent.birth_profile,
             birth_profile_mutated=birth_profile_mutated,
+            structural_mutation=_copy_structural_record(structural_record),
             genome_hash=child_genome_hash,
             mutation_count=len(mutation_records),
             mutations=[_copy_mutation_record(m) for m in mutation_records],
@@ -1961,6 +2026,11 @@ class SharedLifecycleWorld(World):
             },
             "bond_energy_transfer_rate": self.bond_energy_transfer_rate,
             "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
+            "structural_mutation_config": (
+                None
+                if self.structural_mutation_config is None
+                else asdict(self.structural_mutation_config)
+            ),
             "last_interval_balance": (
                 None if not self.balance_history else dict(self.balance_history[-1])
             ),

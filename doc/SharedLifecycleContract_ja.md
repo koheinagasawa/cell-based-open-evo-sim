@@ -531,6 +531,46 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\birth_profile_evolution_v1\summary.json`、`birth_profile_comparison.png`、`birth_profile_summary.png`、および全 30 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `dd3f935` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（4 件追加、計 62 件）および `tests\test_birth_profile_evolution.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **732 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第7診断: 自律生態における CPPN 構造変異と形態・グラフ進化
+
+**状態:** 承認済み・実行済み（全 25 run + 25 独立再実行完走・完全一致）  
+**問い:** 反転市松（`switch_interval=20`, `k=0.2`）・全能 `birth_profile=0`・一律維持費 `0.40` の共有有限環境において、`CPPNGenome.split_connection` / `add_connection` を生殖時の構造変異として opt-in 接続したとき、(1) 多細胞始祖（初期隠れ 0・10 接続・2 細胞上限）でグラフ成長や 3 細胞以上の形態出現・生存差が生じるか、(2) 単細胞始祖（初期隠れ 0・9 接続・`max_cells=64`）でパラメータ変異のみ対照と比べて自発的多細胞化や生存率が変化するか。  
+**証拠レベル:** 複数 seed（5 seeds）での構造変異の遺伝的継承・グラフサイズ変化・形態規模・生存率の比較（削除変異、交叉・NEAT 種分化、Interpreter / Profile 進化、ランダム初期個体からの生殖獲得、OEE の証拠ではない）。
+
+### 追加した生殖時構造変異契約（opt-in・既存完全互換）
+
+- **`StructuralMutationConfig` と `CPPNGenome.mutate_structure(config, rng)`（`simulation\cppn.py`）:** `split_prob`, `add_prob`（有限 `[0, 1]`・和 $\le 1.0$）、`max_hidden`, `max_connections`（非負整数）、`add_weight_range`（正有限）を検証する正規 API を追加（既存 P4-03 の `experiments\cppn_diagnostic\structure.py` は無変更）。親グラフが上限超過なら `ValueError`。1 生殖につき最大 1 操作（`none` / `split` / `add`）を行い、上限到達や接続ゼロ・合法接続なしは `applied=False` と `reason`（`connection_limit` / `hidden_limit` / `no_connection_to_split` / `no_legal_connection`）で見送り記録して親ゲノムをそのまま返す。`(split_prob, add_prob) == (0.0, 0.0)` は RNG を消費しない。
+- **`SharedLifecycleWorld(..., structural_mutation_config: StructuralMutationConfig | None = None)`:** 構築時に全始祖ゲノムのサイズ上限を検証。既定 `None` では `_structural_mutation_rng` を構築せず既存全経路と完全互換。`reproduce` 成立時、パラメータ変異（`0x4D555441`）→ 構造変異（独立ストリームタグ `0x53545255` `'STRU'`）の順に適用する（そのため、ある出生で新設されたノード・接続のパラメータ変異は次世代以降から適用される）。
+- **記録と三者整合性チェック:** `agent_lineage` に `hidden_nodes`・`connection_count`、`agent_birth` イベントに `structural_mutation: dict | None`、`snapshot()` に `structural_mutation_config`、`experiments\shared_lifecycle\ecology.py` の `METRIC_COLUMNS` に `mean_hidden_nodes` / `mean_connections` / `cumulative_structural_mutations`（毎区間は `world.agents` とイベント増分カウンタから計算）を追記。CPPN パラメータ `mutations` / `mutation_count` との分離を維持し、`run_single_ecology()` 終了時に始祖を除く `lineage` の親子 `(delta_hidden, delta_connections)`・`agent_birth["structural_mutation"]`・時系列末尾カウンタの三者一致を検証する。
+
+### 実験条件と実行結果（`outputs\structural_evolution_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.structural_evolution --out-dir outputs\structural_evolution_v1 --control-steps 300 --switch-interval 20 --seeds 0,1,2,3,4 --split-prob 0.10 --add-prob 0.10 --max-hidden 6 --max-connections 20 --timeout-seconds 120`（再実行時は別の空の出力先を指定）。
+- **共通条件:** 第 4・第 6 診断と同一の反転市松 `9×9`（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `switch_interval=20`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`, `k=0.2`, `m0=0.4`（一律維持費）, `DeathConfig(True, None)`, `SeparationConfig(1.5, 0.8)`, `birth_profile=0`, `profile_one_reproduce_enabled=True`, `birth_profile_mutation_prob=0.0`, `seeds=(0,1,2,3,4)`, `300` 制御区間（3,000 物理ステップ）, `max_cells=64`, `timeout_seconds=120.0`（運用保護のみ）。パラメータ変異は `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`、構造変異は `StructuralMutationConfig(0.10, 0.10, 6, 20, 1.0)`。
+- **技術的検証:** 全 25 run が `status=completed`（発散・タイムアウト 0 件）、全 25 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 1.43\times 10^{-12}$（実測最大 `1.421e-12`）・Cell エネルギー $\le 4.15\times 10^{-12}$（許容 `1e-8`）、三者整合性チェック全件通過。全 25 run でブロック件数は `0`、`multicell_param_only` / `unicell_param_only` は第 4 診断の対応群と完全一致した。
+
+| 条件 | 始祖 / 変異設定 | 生存 | 平均最終 Agent / Cell | 生存平均 C/A（最大） | `bud>0` / `3+` 出現 / 最終 `3+` | 平均構造変異（`split / add`） | 最終生存平均 隠れ/接続（全seed最大） | 平均 `birth` / 最大世代 |
+|---|---|---|---:|---|---|---:|---|---:|
+| `multicell_struct_only` | 多細胞 / 構造のみ | **1/5** | 0.20 / 0.40 | 2.00（2） | 5 / 0 / 0 | 5.60（2.60 / 3.00） | 0.00 / 11.00（1 / 12） | 29.6 / 4.20（max 5） |
+| `multicell_param_only` | 多細胞 / パラメータのみ | **5/5** | 5.20 / 10.00 | 1.93（2） | 5 / 0 / 0 | 0.00（0.00 / 0.00） | 0.00 / 10.00（0 / 10） | 27.0 / 4.00（max 5） |
+| `multicell_param_plus_struct` | 多細胞 / パラメータ＋構造 | **5/5** | **5.40** / **10.40** | 1.93（2） | 5 / 0 / 0 | 5.00（2.40 / 2.60） | 0.11 / 10.23（1 / 13） | 29.0 / 4.00（max 5） |
+| `unicell_param_only` | 単細胞 / パラメータのみ | **1/5** | 2.00 / 4.60 | 2.30（10） | 2 / 2 / 1 | 0.00（0.00 / 0.00） | 0.00 / 9.00（0 / 9） | 66.6 / 6.60（max 9） |
+| `unicell_param_plus_struct` | 単細胞 / パラメータ＋構造 | **1/5** | 0.20 / 1.60 | 8.00（**15**） | 2 / 2 / 1 | 9.00（3.60 / 5.40） | 0.00 / 9.00（2 / 12） | 47.6 / 5.80（max 6） |
+
+- **観察（事実）:**
+  - **構造変異の系統継承と生存（多細胞群）:** `multicell_struct_only` では 4/5 seed が無変異クローンと同じ区間 298 で絶滅したが、seed 1 では区間 92 で `add_connection(26→28, weight=-0.572)` を獲得した `agent-000008` から **10 子孫**（同 run 内の別枝 `agent-000002` の `split` 系統 8 子孫を含め、構造変異系統の子孫は run 全体で計 18 件）が生まれ、接続 11 本を継承した第 5 世代個体（`agent-000024`）が区間 300 まで生存した。`multicell_param_plus_struct` では 5/5 生存し、4/5 seed（seed 1, 2, 3, 4）で最終時点に構造変異を持つ個体（隠れ 1 または接続 11〜12 本）が残存した（seed 1 で 2/5 Agent・子孫 8 件、seed 3 で子孫 14 件）。
+  - **多細胞始祖での 2 細胞上限（3 細胞化 0/10）とその実測原因:** `multicell_struct_only` と `multicell_param_plus_struct` の全 10 run（計 53 回の構造変異）で `max_cells_per_agent = 2` に留まった。`events.json` を照合すると、全 10 run で `bud_gate`（node 22）を宛先とする新規 `add_connection` は **0 件** だった（`split->22` は 3 件発生したが、機能保存分割のため `1 - mask[0]` の 2 細胞上限を維持した）。
+  - **単細胞始祖での生存と最大 15 細胞体の系統内訳:** `unicell_param_plus_struct` は生存 1/5（`unicell_param_only` も 1/5）で、seed 1 は区間 118 で絶滅した一方、seed 3 が最大 15 細胞・最終 8 細胞（1 Agent, `buds=90`）で生存した。ただし `lineage.json` を遡ると、最終生存した `agent-000049`（第 4 世代）の祖先鎖はすべて未構造変異（隠れ 0・接続 9 本）であり、多細胞化自体は `node 22` の `identity → gaussian` パラメータ変異によるものだった（同 run 内の別系統では 12 回の構造変異・子孫 15 件が発生し、空間軌道に影響した）。
+- **解釈（観察との分離）と限界:**
+  - 構造変異が自律生態内で実際に発生・継承され、最終集団に残存すること（および `multicell_struct_only` seed 1 で単独で後期絶滅を回避する事例）は確認できた。一方、300 区間（最大世代 4〜6）・5 seed・`split=0.10, add=0.10` の一様候補選択では、18 入力・11 出力（候補辺 250 本以上）に対して `bud_gate` 等の特定出力へ有効な新規接続が当たりにくく、多細胞始祖の 2 細胞上限を破る形態革新や単細胞群の生存率改善には至っていない。
+  - 増大のみの構造変異（削除なし）・交叉なし・全能 `birth_profile=0` 固定・手組始祖の下での観察であり、NEAT 種分化、より長期の世代数での形態革新、Interpreter / Profile 進化、OEE を実証しない。
+- **成果物と検証:**
+  - `outputs\structural_evolution_v1\summary.json`、`structural_comparison.png`、`structural_summary.png`、および全 25 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `d0951c5` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_cppn_mutation.py`（4 件追加）、`tests\test_shared_lifecycle.py`（3 件追加、計 65 件）、`tests\test_structural_evolution.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **742 passed**（回帰なし）。
+
+
 
 
 

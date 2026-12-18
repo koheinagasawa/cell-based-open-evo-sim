@@ -10,6 +10,7 @@ from simulation.cppn import (
     MutationConfig,
     MutationRecord,
     NodeGene,
+    StructuralMutationConfig,
 )
 
 
@@ -452,3 +453,196 @@ def test_invalid_config_argument_fails_before_consuming_rng():
     with pytest.raises(ValueError, match="config"):
         make_parent().mutate(None, rng)
     assert rng.bit_generator.state == before
+
+
+def test_structural_mutation_config_validation():
+    valid = StructuralMutationConfig(0.1, 0.1, 6, 20, 1.0)
+    assert valid.split_prob == 0.1
+    assert valid.add_prob == 0.1
+    assert valid.max_hidden == 6
+    assert valid.max_connections == 20
+    assert valid.add_weight_range == 1.0
+
+    for bad_kwargs in (
+        dict(split_prob=True, add_prob=0.1, max_hidden=6, max_connections=20),
+        dict(split_prob=-0.1, add_prob=0.1, max_hidden=6, max_connections=20),
+        dict(split_prob=0.6, add_prob=0.5, max_hidden=6, max_connections=20),
+        dict(split_prob=float("nan"), add_prob=0.1, max_hidden=6, max_connections=20),
+        dict(split_prob=0.1, add_prob=1.1, max_hidden=6, max_connections=20),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=-1, max_connections=20),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=True, max_connections=20),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=1.5, max_connections=20),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=6, max_connections=-1),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=6, max_connections=False),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=6, max_connections=20, add_weight_range=0.0),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=6, max_connections=20, add_weight_range=-1.0),
+        dict(split_prob=0.1, add_prob=0.1, max_hidden=6, max_connections=20, add_weight_range=float("inf")),
+    ):
+        with pytest.raises(ValueError):
+            StructuralMutationConfig(**bad_kwargs)
+
+
+def test_mutate_structure_split_add_none_and_parent_immutability():
+    parent = make_parent()
+    saved = parent.to_dict()
+
+    # Disabled config (0, 0) returns parent unchanged without consuming RNG.
+    rng_disabled = np.random.default_rng(11)
+    before_state = rng_disabled.bit_generator.state
+    child_none, rec_none = parent.mutate_structure(
+        StructuralMutationConfig(0.0, 0.0, 6, 20, 1.0), rng_disabled
+    )
+    assert child_none is parent
+    assert rng_disabled.bit_generator.state == before_state
+    assert rec_none == {
+        "operation": "none",
+        "applied": False,
+        "before": {"hidden": 2, "connections": 4},
+        "after": {"hidden": 2, "connections": 4},
+        "reason": None,
+        "change": None,
+    }
+
+    # Forced split adds 1 hidden node and nets +1 connection; parent stays intact.
+    child_split, rec_split = parent.mutate_structure(
+        StructuralMutationConfig(1.0, 0.0, 6, 20, 1.0), np.random.default_rng(13)
+    )
+    assert parent.to_dict() == saved
+    assert rec_split["operation"] == "split"
+    assert rec_split["applied"] is True
+    assert rec_split["reason"] is None
+    assert rec_split["before"] == {"hidden": 2, "connections": 4}
+    assert rec_split["after"] == {"hidden": 3, "connections": 5}
+    assert len(child_split.nodes) == len(parent.nodes) + 1
+    assert len(child_split.connections) == len(parent.connections) + 1
+    assert CPPNGenome.from_dict(json.loads(json.dumps(child_split.to_dict()))) == child_split
+    json.dumps(rec_split, allow_nan=False)
+
+    # Forced add keeps hidden count and adds +1 connection within weight range.
+    child_add, rec_add = parent.mutate_structure(
+        StructuralMutationConfig(0.0, 1.0, 6, 20, 0.5), np.random.default_rng(17)
+    )
+    assert parent.to_dict() == saved
+    assert rec_add["operation"] == "add"
+    assert rec_add["applied"] is True
+    assert rec_add["reason"] is None
+    assert rec_add["before"] == {"hidden": 2, "connections": 4}
+    assert rec_add["after"] == {"hidden": 2, "connections": 5}
+    assert len(child_add.nodes) == len(parent.nodes)
+    assert len(child_add.connections) == len(parent.connections) + 1
+    assert -0.5 <= float(rec_add["change"]["weight"]) <= 0.5
+    assert CPPNGenome.from_dict(json.loads(json.dumps(child_add.to_dict()))) == child_add
+    json.dumps(rec_add, allow_nan=False)
+
+
+def test_mutate_structure_limits_blocks_and_precondition():
+    parent = make_parent()  # hidden=2, connections=4
+
+    # Boundary: edges == max_connections - 1 -> reaches max_connections -> next blocked.
+    cfg_edge_cap = StructuralMutationConfig(1.0, 0.0, 6, 5, 1.0)
+    at_cap, rec1 = parent.mutate_structure(cfg_edge_cap, np.random.default_rng(1))
+    assert rec1["applied"] is True
+    assert len(at_cap.connections) == 5
+    blocked, rec2 = at_cap.mutate_structure(cfg_edge_cap, np.random.default_rng(2))
+    assert blocked is at_cap
+    assert rec2["applied"] is False
+    assert rec2["reason"] == "connection_limit"
+
+    # Hidden limit blocks split while add remains allowed.
+    cfg_hidden_cap = StructuralMutationConfig(1.0, 0.0, 2, 10, 1.0)
+    blocked_h, rec_h = parent.mutate_structure(cfg_hidden_cap, np.random.default_rng(3))
+    assert blocked_h is parent
+    assert rec_h["applied"] is False
+    assert rec_h["reason"] == "hidden_limit"
+
+    # Zero-connection graph blocks split with no_connection_to_split.
+    empty_edges = replace(parent, connections=())
+    blocked_empty, rec_empty = empty_edges.mutate_structure(
+        StructuralMutationConfig(1.0, 0.0, 6, 10, 1.0), np.random.default_rng(4)
+    )
+    assert blocked_empty is empty_edges
+    assert rec_empty["applied"] is False
+    assert rec_empty["reason"] == "no_connection_to_split"
+
+    # Complete DAG blocks add with no_legal_connection.
+    complete = CPPNGenome(
+        input_size=1,
+        output_size=1,
+        nodes=(NodeGene(1, "identity"),),
+        connections=(ConnectionGene(0, 1, 0.5),),
+        output_ids=(1,),
+    )
+    blocked_full, rec_full = complete.mutate_structure(
+        StructuralMutationConfig(0.0, 1.0, 6, 10, 1.0), np.random.default_rng(5)
+    )
+    assert blocked_full is complete
+    assert rec_full["applied"] is False
+    assert rec_full["reason"] == "no_legal_connection"
+
+    # Parent already exceeding limits raises ValueError without consuming RNG.
+    rng = np.random.default_rng(6)
+    before = rng.bit_generator.state
+    with pytest.raises(ValueError, match="limits"):
+        parent.mutate_structure(StructuralMutationConfig(0.5, 0.5, 1, 10, 1.0), rng)
+    with pytest.raises(ValueError, match="limits"):
+        parent.mutate_structure(StructuralMutationConfig(0.5, 0.5, 6, 3, 1.0), rng)
+    with pytest.raises(ValueError, match="config"):
+        parent.mutate_structure(None, rng)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="rng"):
+        parent.mutate_structure(StructuralMutationConfig(0.5, 0.5, 6, 10, 1.0), None)  # type: ignore[arg-type]
+    assert rng.bit_generator.state == before
+
+
+def test_mutate_structure_exact_rng_draw_order():
+    parent = make_parent()  # hidden=2, connections=4
+
+    # Split success: random() then integers(len(connections)).
+    rng_actual = np.random.default_rng(101)
+    rng_ref = np.random.default_rng(101)
+    rng_ref.random()
+    rng_ref.integers(len(parent.connections))
+    parent.mutate_structure(StructuralMutationConfig(1.0, 0.0, 6, 10, 1.0), rng_actual)
+    assert rng_actual.bit_generator.state == rng_ref.bit_generator.state
+
+    # Blocked split (connection_limit): random() only.
+    rng_actual = np.random.default_rng(102)
+    rng_ref = np.random.default_rng(102)
+    rng_ref.random()
+    parent.mutate_structure(StructuralMutationConfig(1.0, 0.0, 6, 4, 1.0), rng_actual)
+    assert rng_actual.bit_generator.state == rng_ref.bit_generator.state
+
+    # Blocked add (connection_limit): random() only (uniform NOT drawn).
+    rng_actual = np.random.default_rng(103)
+    rng_ref = np.random.default_rng(103)
+    rng_ref.random()
+    parent.mutate_structure(StructuralMutationConfig(0.0, 1.0, 6, 4, 1.0), rng_actual)
+    assert rng_actual.bit_generator.state == rng_ref.bit_generator.state
+
+    # Blocked add (no_legal_connection): random() then uniform(-r, r) drawn before error.
+    complete = CPPNGenome(
+        input_size=1,
+        output_size=1,
+        nodes=(NodeGene(1, "identity"),),
+        connections=(ConnectionGene(0, 1, 0.5),),
+        output_ids=(1,),
+    )
+    rng_actual = np.random.default_rng(104)
+    rng_ref = np.random.default_rng(104)
+    rng_ref.random()
+    rng_ref.uniform(-1.0, 1.0)
+    complete.mutate_structure(StructuralMutationConfig(0.0, 1.0, 6, 10, 1.0), rng_actual)
+    assert rng_actual.bit_generator.state == rng_ref.bit_generator.state
+
+    # Add success: random(), then uniform(-r, r), then integers(n_candidates).
+    rng_actual = np.random.default_rng(105)
+    rng_ref = np.random.default_rng(105)
+    rng_ref.random()
+    expected_weight = float(rng_ref.uniform(-0.75, 0.75))
+    _, added = parent.add_connection(rng_ref, weight=expected_weight)
+    child_add, rec_add = parent.mutate_structure(
+        StructuralMutationConfig(0.0, 1.0, 6, 10, 0.75), rng_actual
+    )
+    assert rng_actual.bit_generator.state == rng_ref.bit_generator.state
+    assert rec_add["change"] == asdict(added)
+    assert added in child_add.connections
+

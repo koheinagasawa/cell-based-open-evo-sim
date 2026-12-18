@@ -10,6 +10,7 @@ import platform
 import subprocess
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from numbers import Integral, Real
 from pathlib import Path
@@ -22,7 +23,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from experiments.common.metrics import ensure_dir, write_metrics_csv_npz
-from simulation.cppn import ConnectionGene, CPPNGenome, MutationConfig, NodeGene
+from simulation.cppn import (
+    ConnectionGene,
+    CPPNGenome,
+    MutationConfig,
+    NodeGene,
+    StructuralMutationConfig,
+)
 from simulation.physics.inertial import PhysicsFailure
 from simulation.shared_lifecycle import (
     DeathConfig,
@@ -64,6 +71,9 @@ METRIC_COLUMNS = (
     "cumulative_buds",
     "cumulative_cell_deaths",
     "cumulative_birth_profile_mutations",
+    "mean_hidden_nodes",
+    "mean_connections",
+    "cumulative_structural_mutations",
     "max_generation",
     "unique_genomes_alive",
 )
@@ -324,6 +334,7 @@ def _execute_world(
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool = True,
     birth_profile_mutation_prob: float = 0.0,
+    structural_mutation_config: StructuralMutationConfig | None = None,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_snapshot: dict | None = None,
@@ -336,6 +347,7 @@ def _execute_world(
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
+        structural_mutation_config=structural_mutation_config,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -368,6 +380,7 @@ def _execute_world(
     cum_buds = 0
     cum_cell_deaths = 0
     cum_bp_mutations = 0
+    cum_structural_mutations = 0
 
     try:
         for _ in range(control_steps):
@@ -378,6 +391,9 @@ def _execute_world(
                     cum_agent_births += 1
                     if ev.get("birth_profile_mutated"):
                         cum_bp_mutations += 1
+                    srec = ev.get("structural_mutation")
+                    if isinstance(srec, dict) and srec.get("applied"):
+                        cum_structural_mutations += 1
                 elif ev_type == "agent_death":
                     cum_agent_deaths += 1
                 elif ev_type == "bud" and ev.get("status") == "born":
@@ -459,6 +475,28 @@ def _execute_world(
             series["cumulative_birth_profile_mutations"].append(
                 float(cum_bp_mutations)
             )
+            series["mean_hidden_nodes"].append(
+                float(
+                    sum(
+                        len(a.genome.nodes) - a.genome.output_size
+                        for a in world.agents.values()
+                    )
+                    / active_agents
+                )
+                if active_agents
+                else 0.0
+            )
+            series["mean_connections"].append(
+                float(
+                    sum(len(a.genome.connections) for a in world.agents.values())
+                    / active_agents
+                )
+                if active_agents
+                else 0.0
+            )
+            series["cumulative_structural_mutations"].append(
+                float(cum_structural_mutations)
+            )
             series["max_generation"].append(float(max_gen))
             series["unique_genomes_alive"].append(float(len(unique_alive_hashes)))
             if founders:
@@ -506,6 +544,7 @@ def run_single_ecology(
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool = True,
     birth_profile_mutation_prob: float = 0.0,
+    structural_mutation_config: StructuralMutationConfig | None = None,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -532,6 +571,7 @@ def run_single_ecology(
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
+        structural_mutation_config=structural_mutation_config,
     )
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
@@ -556,6 +596,11 @@ def run_single_ecology(
         "death_config": asdict(death_config),
         "separation_config": asdict(separation_config),
         "mutation_config": None if mutation_config is None else asdict(mutation_config),
+        "structural_mutation_config": (
+            None
+            if structural_mutation_config is None
+            else asdict(structural_mutation_config)
+        ),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "birth_profile": birth_profile,
         "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
@@ -616,6 +661,7 @@ def run_single_ecology(
             birth_profile=birth_profile,
             profile_one_reproduce_enabled=profile_one_reproduce_enabled,
             birth_profile_mutation_prob=birth_profile_mutation_prob,
+            structural_mutation_config=structural_mutation_config,
         )
         if replay_reason == "timeout":
             replay_exact_match = None
@@ -744,6 +790,69 @@ def run_single_ecology(
             f"lineage flips ({len(lineage_flipped_ids)})"
         )
 
+    # Independent 3-way cross-check for structural mutations: lineage graph-size
+    # deltas (skipping founders) vs agent_birth structural_mutation records vs series.
+    lineage_struct_ops: dict[str, str] = {}
+    for entry in lineage:
+        parent_id = entry["parent_agent_id"]
+        if parent_id is None:
+            continue
+        parent_entry = lineage_by_id[parent_id]
+        dh = int(entry["hidden_nodes"]) - int(parent_entry["hidden_nodes"])
+        dc = int(entry["connection_count"]) - int(parent_entry["connection_count"])
+        if (dh, dc) == (1, 1):
+            lineage_struct_ops[entry["id"]] = "split"
+        elif (dh, dc) == (0, 1):
+            lineage_struct_ops[entry["id"]] = "add"
+        elif (dh, dc) == (0, 0):
+            continue
+        else:
+            raise RuntimeError(
+                f"unexpected structural graph delta ({dh}, {dc}) for agent {entry['id']}"
+            )
+    event_struct_ops = {
+        e["child_agent_id"]: str(e["structural_mutation"]["operation"])
+        for e in agent_birth_events
+        if isinstance(e.get("structural_mutation"), dict)
+        and e["structural_mutation"].get("applied")
+    }
+    if lineage_struct_ops != event_struct_ops:
+        raise RuntimeError(
+            f"structural mutation mismatch between lineage ({len(lineage_struct_ops)}) "
+            f"and agent_birth events ({len(event_struct_ops)})"
+        )
+    series_struct_mutations = (
+        int(series["cumulative_structural_mutations"][-1])
+        if series["cumulative_structural_mutations"]
+        else 0
+    )
+    if status == "completed" and series_struct_mutations != len(lineage_struct_ops):
+        raise RuntimeError(
+            f"cumulative_structural_mutations ({series_struct_mutations}) disagrees with "
+            f"lineage structural ops ({len(lineage_struct_ops)})"
+        )
+    structural_splits_applied = sum(
+        1 for op in lineage_struct_ops.values() if op == "split"
+    )
+    structural_adds_applied = sum(
+        1 for op in lineage_struct_ops.values() if op == "add"
+    )
+    structural_attempts_blocked = sum(
+        1
+        for e in agent_birth_events
+        if isinstance(e.get("structural_mutation"), dict)
+        and e["structural_mutation"].get("reason") is not None
+    )
+    final_hidden_counts = [
+        len(a.genome.nodes) - a.genome.output_size for a in world.agents.values()
+    ]
+    final_conn_counts = [len(a.genome.connections) for a in world.agents.values()]
+    cell_count_hist = Counter(len(a.cells) for a in world.agents.values())
+    final_cells_per_agent_histogram = {
+        str(k): int(cell_count_hist[k]) for k in sorted(cell_count_hist)
+    }
+    max_cells_per_agent_obs = int(max(series["max_cells_per_agent"], default=0.0))
+
     final_bp0_agents = sum(1 for a in world.agents.values() if a.birth_profile == 0)
     final_bp1_agents = sum(1 for a in world.agents.values() if a.birth_profile == 1)
     bp1_birth_intervals = [
@@ -811,6 +920,41 @@ def run_single_ecology(
             float(final_bp1_agents / len(world.agents)) if world.agents else 0.0
         ),
         "first_bp1_birth_interval": first_bp1_birth_interval,
+        "structural_mutation_config": (
+            None
+            if structural_mutation_config is None
+            else asdict(structural_mutation_config)
+        ),
+        "structural_mutations_total": int(len(lineage_struct_ops)),
+        "structural_splits_applied": int(structural_splits_applied),
+        "structural_adds_applied": int(structural_adds_applied),
+        "structural_attempts_blocked": int(structural_attempts_blocked),
+        "max_hidden_nodes_observed": max(
+            (int(e["hidden_nodes"]) for e in lineage), default=0
+        ),
+        "max_connections_observed": max(
+            (int(e["connection_count"]) for e in lineage), default=0
+        ),
+        "final_mean_hidden_nodes": (
+            float(sum(final_hidden_counts) / len(final_hidden_counts))
+            if final_hidden_counts
+            else 0.0
+        ),
+        "final_mean_connections": (
+            float(sum(final_conn_counts) / len(final_conn_counts))
+            if final_conn_counts
+            else 0.0
+        ),
+        "final_max_hidden_nodes": max(final_hidden_counts, default=0),
+        "final_max_connections": max(final_conn_counts, default=0),
+        "final_cells_per_agent_histogram": final_cells_per_agent_histogram,
+        "final_multicellular_agents": sum(
+            v for k, v in final_cells_per_agent_histogram.items() if int(k) >= 2
+        ),
+        "final_three_plus_cell_agents": sum(
+            v for k, v in final_cells_per_agent_histogram.items() if int(k) >= 3
+        ),
+        "observed_three_plus_cell_agent": max_cells_per_agent_obs >= 3,
         "initial_energy": float(initial_energy),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "cumulative_intake": float(cum["intake"]),

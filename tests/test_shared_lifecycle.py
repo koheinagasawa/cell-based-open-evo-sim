@@ -1,7 +1,13 @@
 import numpy as np
 import pytest
 
-from simulation.cppn import ConnectionGene, CPPNGenome, MutationConfig, NodeGene
+from simulation.cppn import (
+    ConnectionGene,
+    CPPNGenome,
+    MutationConfig,
+    NodeGene,
+    StructuralMutationConfig,
+)
 from simulation.physics.inertial import PhysicalBond
 from simulation.shared_lifecycle import (
     DeathConfig,
@@ -3080,6 +3086,227 @@ def test_birth_profile_mutation_rng_decoupled_from_cppn_and_deterministic():
     assert w_det_a.balance_history == w_det_b.balance_history
     assert w_det_a.agent_lineage == w_det_b.agent_lineage
     assert_balance_conservation(w_det_a)
+
+
+def test_structural_mutation_world_validation():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        reproduce_gate=1.0,
+        connections=(
+            ConnectionGene(2, 18, 0.5),
+            ConnectionGene(3, 19, 0.5),
+            ConnectionGene(14, 22, -1.0),
+        ),
+    )
+    with pytest.raises(ValueError, match="structural_mutation_config"):
+        SharedLifecycleWorld(
+            g.copy(),
+            structural_mutation_config="bad",  # type: ignore[arg-type]
+        )
+    # Founder already has 3 connections, exceeding max_connections=2.
+    with pytest.raises(ValueError, match="structural mutation limits"):
+        SharedLifecycleWorld(
+            g.copy(),
+            structural_mutation_config=StructuralMutationConfig(0.1, 0.1, 6, 2, 1.0),
+        )
+    # Founder with 1 hidden node exceeds max_hidden=0.
+    split_g, _ = g.split_connection(np.random.default_rng(0))
+    with pytest.raises(ValueError, match="structural mutation limits"):
+        SharedLifecycleWorld(
+            split_g,
+            structural_mutation_config=StructuralMutationConfig(0.1, 0.1, 0, 10, 1.0),
+        )
+
+
+def test_structural_mutation_split_add_and_combined_with_param_mutations():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(
+            ConnectionGene(2, 18, 0.6),
+            ConnectionGene(3, 19, -0.4),
+            ConnectionGene(14, 22, -1.0),
+        ),
+    )
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=6.0,
+        regen_per_interval=3.0,
+        max_intake_per_cell=3.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+
+    def run_three_steps(mut_cfg, struct_cfg):
+        w = SharedLifecycleWorld(
+            g.copy(),
+            seed=23,
+            birth_profile=0,
+            initial_energy=6.0,
+            energy_max=8.0,
+            max_cells=32,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            mutation_config=mut_cfg,
+            structural_mutation_config=struct_cfg,
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(3):
+            w.step()
+        return w
+
+    # Split-only: +1 hidden, +1 connection, zero parameter mutations, parent intact.
+    split_cfg = StructuralMutationConfig(1.0, 0.0, 6, 10, 1.0)
+    w_split = run_three_steps(None, split_cfg)
+    assert w_split.snapshot()["structural_mutation_config"] == {
+        "split_prob": 1.0,
+        "add_prob": 0.0,
+        "max_hidden": 6,
+        "max_connections": 10,
+        "add_weight_range": 1.0,
+    }
+    assert w_split.root_agent.genome == g
+    split_births = events_by(w_split, "agent_birth", "born")
+    assert len(split_births) >= 1
+    first_split_id = split_births[0]["child_agent_id"]
+    lin_split = {e["id"]: e for e in w_split.agent_lineage}
+    assert lin_split["agent-000000"]["hidden_nodes"] == 0
+    assert lin_split["agent-000000"]["connection_count"] == 3
+    assert lin_split[first_split_id]["hidden_nodes"] == 1
+    assert lin_split[first_split_id]["connection_count"] == 4
+    assert split_births[0]["structural_mutation"]["operation"] == "split"
+    assert split_births[0]["structural_mutation"]["applied"] is True
+    assert split_births[0]["mutations"] == []
+    assert_balance_conservation(w_split)
+
+    # Add-only: 0 hidden delta, +1 connection, zero parameter mutations.
+    add_cfg = StructuralMutationConfig(0.0, 1.0, 6, 10, 0.8)
+    w_add = run_three_steps(None, add_cfg)
+    add_births = events_by(w_add, "agent_birth", "born")
+    assert len(add_births) >= 1
+    first_add_id = add_births[0]["child_agent_id"]
+    lin_add = {e["id"]: e for e in w_add.agent_lineage}
+    assert lin_add[first_add_id]["hidden_nodes"] == 0
+    assert lin_add[first_add_id]["connection_count"] == 4
+    assert add_births[0]["structural_mutation"]["operation"] == "add"
+    assert add_births[0]["structural_mutation"]["applied"] is True
+    assert add_births[0]["mutations"] == []
+    assert_balance_conservation(w_add)
+
+    # Combined param + split: child retains BOTH parameter-mutated weights AND split node/edges.
+    param_cfg = MutationConfig(1.0, 0.0, 0.0, 0.25, 0.0)
+    w_param = run_three_steps(param_cfg, None)
+    w_both = run_three_steps(param_cfg, split_cfg)
+    param_births = events_by(w_param, "agent_birth", "born")
+    both_births = events_by(w_both, "agent_birth", "born")
+    assert both_births[0]["mutations"] == param_births[0]["mutations"]
+    assert len(both_births[0]["mutations"]) == 3
+
+    child_param_genome = w_param.agents[param_births[0]["child_agent_id"]].genome
+    child_both_genome = w_both.agents[both_births[0]["child_agent_id"]].genome
+    assert len(child_both_genome.nodes) == len(child_param_genome.nodes) + 1
+    assert len(child_both_genome.connections) == len(child_param_genome.connections) + 1
+    # Every unsplit edge in child_both has the exact parameter-mutated weight from child_param,
+    # and the split edge's outgoing weight also equals the parameter-mutated weight.
+    change = both_births[0]["structural_mutation"]["change"]
+    removed_key = (change["removed"]["source"], change["removed"]["target"])
+    param_weights = {(e.source, e.target): e.weight for e in child_param_genome.connections}
+    both_weights = {(e.source, e.target): e.weight for e in child_both_genome.connections}
+    for key, expected_w in param_weights.items():
+        if key == removed_key:
+            out_key = (change["outgoing"]["source"], change["outgoing"]["target"])
+            assert both_weights[out_key] == pytest.approx(expected_w)
+            assert expected_w != dict(((e.source, e.target), e.weight) for e in g.connections)[key]
+        else:
+            assert both_weights[key] == pytest.approx(expected_w)
+
+
+def test_structural_mutation_zero_probs_compatibility_and_determinism():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=6.0,
+        regen_per_interval=3.0,
+        max_intake_per_cell=3.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+
+    def make_world(struct_cfg, mut_cfg=None, bp_prob=0.0):
+        return SharedLifecycleWorld(
+            g.copy(),
+            seed=29,
+            birth_profile=0,
+            profile_one_reproduce_enabled=False,
+            birth_profile_mutation_prob=bp_prob,
+            initial_energy=6.0,
+            energy_max=8.0,
+            max_cells=32,
+            resource_config=res_cfg,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            mutation_config=mut_cfg,
+            structural_mutation_config=struct_cfg,
+            bond_energy_transfer_rate=0.2,
+        )
+
+    # Zero-prob structural config produces identical states, lineage, and hashes as None.
+    w_none = make_world(None)
+    w_zero = make_world(StructuralMutationConfig(0.0, 0.0, 6, 20, 1.0))
+    for _ in range(8):
+        w_none.step()
+        w_zero.step()
+    assert w_none.snapshot()["structural_mutation_config"] is None
+    assert w_none.agent_lineage == w_zero.agent_lineage
+    assert w_none.balance_history == w_zero.balance_history
+    assert w_none.snapshot()["cells"] == w_zero.snapshot()["cells"]
+    none_births = events_by(w_none, "agent_birth", "born")
+    zero_births = events_by(w_zero, "agent_birth", "born")
+    assert len(none_births) == len(zero_births) >= 1
+    for e_none, e_zero in zip(none_births, zero_births):
+        assert e_none["structural_mutation"] is None
+        assert e_zero["structural_mutation"]["applied"] is False
+        assert {k: v for k, v in e_none.items() if k != "structural_mutation"} == {
+            k: v for k, v in e_zero.items() if k != "structural_mutation"
+        }
+
+    # All three mutation streams (param + struct + birth_profile) replay deterministically.
+    mut_cfg = MutationConfig(0.3, 0.3, 0.1, 0.15, 0.15)
+    struct_cfg = StructuralMutationConfig(0.3, 0.3, 6, 20, 1.0)
+    w_a = make_world(struct_cfg, mut_cfg=mut_cfg, bp_prob=0.2)
+    w_b = make_world(struct_cfg, mut_cfg=mut_cfg, bp_prob=0.2)
+    for _ in range(10):
+        w_a.step()
+        w_b.step()
+    assert w_a.snapshot() == w_b.snapshot()
+    assert w_a.events == w_b.events
+    assert w_a.balance_history == w_b.balance_history
+    assert w_a.agent_lineage == w_b.agent_lineage
+    assert_balance_conservation(w_a)
+
 
 
 
