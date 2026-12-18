@@ -154,6 +154,7 @@ class ResourceGridConfig:
     regen_map: tuple[tuple[float, ...], ...] | None = None
     regen_maps: tuple[tuple[tuple[float, ...], ...], ...] | None = None
     regen_switch_interval: int | None = None
+    diffusion_rate: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
@@ -224,6 +225,10 @@ class ResourceGridConfig:
             raise ValueError(
                 "regen_switch_interval requires regen_maps to be specified"
             )
+        diff = _require_finite_real(self.diffusion_rate, "diffusion_rate")
+        if diff > 0.25:
+            raise ValueError("diffusion_rate must be within [0, 0.25]")
+        object.__setattr__(self, "diffusion_rate", diff)
 
 
 class ResourceGrid:
@@ -417,6 +422,35 @@ class ResourceGrid:
         )
         return float(np.sum(self.amounts - before))
 
+    def diffuse(self) -> float:
+        """Conservatively diffuse resources to 4-connected neighbors with reflective boundaries."""
+        d = self.config.diffusion_rate
+        if d == 0.0:
+            return 0.0
+        a = self.amounts
+        delta = np.zeros_like(a)
+        moved = 0.0
+        if a.shape[1] > 1:
+            fx = d * (a[:, :-1] - a[:, 1:])
+            delta[:, :-1] -= fx
+            delta[:, 1:] += fx
+            moved += float(np.sum(np.abs(fx)))
+        if a.shape[0] > 1:
+            fy = d * (a[:-1, :] - a[1:, :])
+            delta[:-1, :] -= fy
+            delta[1:, :] += fy
+            moved += float(np.sum(np.abs(fy)))
+        updated = a + delta
+        if (
+            not np.isfinite(updated).all()
+            or float(np.min(updated)) < -1e-12
+            or float(np.max(updated)) > self.config.capacity + 1e-12
+        ):
+            raise ValueError("diffusion produced out-of-bounds resource amounts")
+        np.clip(updated, 0.0, self.config.capacity, out=updated)
+        self.amounts[...] = updated
+        return float(moved)
+
     def snapshot(self) -> dict:
         return {
             "width": self.config.width,
@@ -424,6 +458,7 @@ class ResourceGrid:
             "cell_size": self.config.cell_size,
             "origin": [self.origin_x, self.origin_y],
             "capacity": self.config.capacity,
+            "diffusion_rate": self.config.diffusion_rate,
             "regen_per_interval": self.config.regen_per_interval,
             "regen_map": (
                 None
@@ -1044,6 +1079,7 @@ class SharedLifecycleWorld(World):
             "reproduce_cost_paid": 0.0,
             "death_energy_lost": 0.0,
             "corpse_energy_returned": 0.0,
+            "resource_diffused": 0.0,
         }
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
@@ -1962,6 +1998,14 @@ class SharedLifecycleWorld(World):
                 else self.resource_grid.regenerate(control_interval=start)
             )
             self._cumulative_totals["regenerated"] += regenerated
+            self._phase = "diffusion"
+            self._check_deadline()
+            resource_diffused = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.diffuse()
+            )
+            self._cumulative_totals["resource_diffused"] += resource_diffused
             self._check_deadline()
             resource_after = (
                 0.0
@@ -1974,6 +2018,7 @@ class SharedLifecycleWorld(World):
                 "resource_before": resource_before,
                 "resource_after": resource_after,
                 "regenerated": regenerated,
+                "resource_diffused": resource_diffused,
                 "intake": intake,
                 "bond_energy_transferred": bond_energy_transferred,
                 "cell_energy_before": cell_energy_before,

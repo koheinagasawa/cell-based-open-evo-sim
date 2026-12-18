@@ -66,8 +66,10 @@ METRIC_COLUMNS = (
     "reproduce_cost_paid",
     "death_energy_lost",
     "corpse_energy_returned",
+    "resource_diffused",
     "cumulative_intake",
     "cumulative_corpse_energy_returned",
+    "cumulative_resource_diffused",
     "cumulative_agent_births",
     "cumulative_agent_deaths",
     "cumulative_buds",
@@ -477,9 +479,15 @@ def _execute_world(
             series["corpse_energy_returned"].append(
                 float(bal.get("corpse_energy_returned", 0.0))
             )
+            series["resource_diffused"].append(
+                float(bal.get("resource_diffused", 0.0))
+            )
             series["cumulative_intake"].append(float(cum["intake"]))
             series["cumulative_corpse_energy_returned"].append(
                 float(cum.get("corpse_energy_returned", 0.0))
+            )
+            series["cumulative_resource_diffused"].append(
+                float(cum.get("resource_diffused", 0.0))
             )
             series["cumulative_agent_births"].append(float(cum_agent_births))
             series["cumulative_agent_deaths"].append(float(cum_agent_deaths))
@@ -987,6 +995,8 @@ def run_single_ecology(
         "cumulative_intake": float(cum["intake"]),
         "cumulative_bond_energy_transferred": float(cum["bond_energy_transferred"]),
         "cumulative_regenerated": float(cum["regenerated"]),
+        "diffusion_rate": float(resource_config.diffusion_rate),
+        "cumulative_resource_diffused": float(cum.get("resource_diffused", 0.0)),
         "cumulative_maintenance_paid": float(cum["maintenance_paid"]),
         "cumulative_action_paid": float(cum["action_paid"]),
         "cumulative_bud_cost_paid": float(cum["bud_cost_paid"]),

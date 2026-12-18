@@ -607,6 +607,46 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\corpse_recycling_v1\summary.json`、`corpse_comparison.png`、`corpse_summary.png`、`final_spatial_snapshots.png`、および全 20 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `943ec8f` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 68 件）および `tests\test_corpse_recycling.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **747 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第9診断: 資源グリッドの保存的 2D 拡散と死骸還元の相互作用
+
+**状態:** 承認済み・実行済み（全 30 run + 30 独立再実行完走・完全一致）  
+**問い:** 第 8 診断と同一の反転市松（`switch_interval=20`, `capacity=2.0`, `k=0.2`）＋寿命死（`max_age=40`）の共有有限環境において、`ResourceGrid` に 4 近傍の保存的 2D 拡散（`diffusion_rate=0.10`, 反射境界）を opt-in 追加したとき、(1) 拡散単体（`corpse=0.0`）および拡散×死骸還元（`corpse=0.8`）は多細胞・単細胞の生存率・絶滅区間・累計摂取・世代数をどう変えるか、(2) 拡散あり環境下で死骸還元の有無（`0.0` vs `0.8`）に再現可能な差が生じるか。  
+**証拠レベル:** 複数 seed（5 seeds）での保存的 2D 拡散機構の数値保存確認と 2×2 要因による生態応答比較（土壌再生率の持続変化、多成分化学・排泄毒性、能動移動、混在競争、OEE の証拠ではない）。
+
+### 追加した保存的 2D 拡散契約（opt-in・既存完全互換）
+
+- **`ResourceGridConfig.diffusion_rate: float = 0.0`:** `bool` 不可・有限実数 `[0.0, 0.25]` を検証。既定 `0.0` では `diffuse()` は配列へ一切触れず `0.0` を返し既存全経路と完全互換。
+- **保存的 4 近傍拡散（`ResourceGrid.diffuse()`）:** 反射（ゼロフラックス）境界条件で水平・垂直フラックスを同時更新し、有限性および `[-1e-12, capacity + 1e-12]` 逸脱を `ValueError` で明示検証したうえで、1-ULP の丸め端数のみを `[0.0, capacity]` へクリップしてインプレース（`self.amounts[...] = updated`）で書き戻す。戻り値は `bond_energy_transferred` 対称のグロス移動量 `sum(|fx|) + sum(|fy|)` であり、資源保存式には含めない。`1×1`・`1×N`・`M×1` でも安全動作する。
+- **更新順・保存則・記録:** `Control` → `Physics` → `Intake` → `Bond Transfer` → `Metabolism` → `Death & Cleanup`（死骸還元） → `Spawn finalization` → `Regeneration` → **`Diffusion`**（`self._phase = "diffusion"`, `_check_deadline()`）。`resource_before` は `Intake` 前、`resource_after` は `Diffusion` 後に取得し、既存の資源保存式 `(resource_after - resource_before) == regenerated - intake + corpse_energy_returned`（誤差 $\le 10^{-8}$）が拡散の質量保存を毎区間自動検証する。`ResourceGrid.snapshot()` に `diffusion_rate`、`_cumulative_totals`・`balance_history` に `resource_diffused`、`ecology.py` の `METRIC_COLUMNS` に `resource_diffused` / `cumulative_resource_diffused` を追記した。
+
+### 実験条件と実行結果（`outputs\resource_diffusion_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.resource_diffusion --out-dir outputs\resource_diffusion_v1 --control-steps 300 --switch-interval 20 --max-age 40 --diffusion-rate 0.10 --corpse-return-fraction 0.8 --seeds 0,1,2,3,4 --timeout-seconds 120`（再実行時は別の空の出力先を指定）。
+- **共通条件:** 第 8 診断と完全同一の反転市松 `9×9`（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `switch_interval=20`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`, `k=0.2`, `m0=0.4`, `DeathConfig(True, max_age=40, ...)`, `SeparationConfig(1.5, 0.8)`, `birth_profile=0`, `profile_one_reproduce_enabled=True`, `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`, `seeds=(0,1,2,3,4)`, `300` 制御区間, `max_cells=64`, `timeout_seconds=120.0`（運用保護のみ）。単細胞 `d=0.0` 対照は同一条件の第 8 診断（`outputs\corpse_recycling_v1`）を参照する。
+- **技術的検証:** 全 30 run が `status=completed`（発散・タイムアウト 0 件）、全 30 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 5.87\times 10^{-12}$・Cell エネルギー $\le 6.23\times 10^{-12}$（許容 `1e-8`）。`multicell_d0_c0` / `multicell_d0_c8` は第 8 診断の対応群と全 5 seed で一致した。
+
+| 条件 | 始祖 / `d` / `f` | 生存 | 絶滅区間（5 seeds） | 平均最終 Agent / Cell | 平均累計摂取 | 平均死骸還元（実効効率） | 平均累計拡散量 | 平均 `birth` / `bud` | 平均最大世代（最大） |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|
+| `multicell_d0_c0` | 多細胞 / `0.0` / `0.0` | **0/5** | 84, 173, 114, 89, 67 | 0.00 / 0.00 | 277.2 | 0.0（0.0%） | 0.0 | 7.6 / 12.2 | 2.60（3） |
+| `multicell_d0_c8` | 多細胞 / `0.0` / `0.8` | **0/5** | 84, 173, 114, 89, 67 | 0.00 / 0.00 | 279.5 | 16.0（60.2%） | 0.0 | 7.6 / 12.8 | 2.60（3） |
+| `multicell_d10_c0` | 多細胞 / `0.10` / `0.0` | **3/5** | 239, 87 | 21.20 / 34.20 | 4057.0 | 0.0（0.0%） | 1929.7 | 170.2 / 177.2 | 8.00（12） |
+| `multicell_d10_c8` | 多細胞 / `0.10` / `0.8` | **4/5** | 87 | **22.00** / **36.00** | **4278.2** | **210.1**（38.3%） | 1998.3 | **179.8** / **197.0** | **9.60**（**16**） |
+| `unicell_d10_c0` | 単細胞 / `0.10` / `0.0` | **1/5** | 67, 88, 158, 100 | 4.40 / 11.20 | 1642.2 | 0.0（0.0%） | 829.9 | 100.8 / 49.2 | 7.80（**18**） |
+| `unicell_d10_c8` | 単細胞 / `0.10` / `0.8` | **1/5** | 67, **120**, 156, 100 | 7.00 / 11.00 | 1671.4 | 81.3（35.9%） | 798.2 | 121.6 / 27.2 | 8.00（**18**） |
+
+- **観察（事実）:**
+  - **保存的 2D 拡散の主効果（`d=0.0` → `d=0.10`）:** `max_age=40`＋反転市松で `d=0.0` は多細胞・単細胞とも 0/5 絶滅だったが、`d=0.10` を入れると多細胞は **3/5（`f=0.0`）・4/5（`f=0.8`）が生存**し、平均最終 Cell 数 `34.2〜36.0`（高密度で生存した seed 0, 1, 4 では `55〜63` 細胞・`35〜37` Agent と上限 64 細胞近傍まで繁栄し、`f=0.8` の seed 2 も最終 `3` 細胞・`2` Agent で絶滅を回避）、累計摂取は約 15 倍（`277〜280 → 4057〜4278`）、最大世代は `2.6 → 8.0〜9.6`（最大 16）へ急増した。単細胞も `0/5`（第 8 診断）から **1/5 生存**（seed 4 が変異により最大 20 細胞の枝分かれ結合体を含む最終 55〜56 細胞・第 18 世代まで継続）へ変化した。
+  - **拡散×死骸還元の相乗効果（`d=0.10` における `f=0.0` vs `f=0.8`）:** `d=0.0` では死骸還元による生存率・絶滅区間差がなかった（0/5 vs 0/5）のに対し、`d=0.10` の多細胞では `f=0.8` により **(1)** seed 2 が区間 239 の絶滅を回避して生存率が **3/5 → 4/5** に向上、**(2)** 全 5 seed で累計摂取が上回り（平均 `4057.0 → 4278.2`、seed 4 では `7012.8 → 7599.4`）、**(3)** 平均最大世代が **`8.00 → 9.60`**（seed 4 で `9 → 16` 世代）、平均出生数が **`170.2 → 179.8`**、死骸還元量は平均 **`210.1`**（最大 `389.0`、第 8 診断の約 13 倍）となった。単細胞でも `d=0.10, f=0.8` では seed 1 の絶滅が `88 → 120` へ延長し、生存した seed 4 では出生数が `392 → 493`・最終 Agent 数が `22 → 35` へ増加した。
+- **解釈（観察との分離）と限界:**
+  - 2×2 要因対照により、生存率・個体数急増の最大の主因は「保存的 2D 拡散による富栄養→貧栄養タイルの空間緩和（`d=0.0 → 0.10`）」であることと、**拡散が存在して初めて死骸還元（`f=0.8`）が隣接タイル経由で子孫に回収され、絶滅回避（3/5→4/5）・摂取増・世代伸長（最大 12→16）として効く**ことの両方が分離確認された。なお、`d=0.10` で実効還元効率が `35.9〜38.3%`（`d=0.0` の `60.2%` より低下）となったのは、高密度・拡散下で死亡タイルが `capacity=2.0` に近い状態が多く、`f=0.8` 固定散逸 20% に加えて容量超過散逸が増えたためと整合する。
+  - 単一スカラー資源の等方拡散のみの評価であり、土壌再生率の持続的変化、多成分化学・排泄毒性、能動移動、混在競争、OEE は実証しない。
+- **成果物と検証:**
+  - `outputs\resource_diffusion_v1\summary.json`、`diffusion_comparison.png`、`diffusion_summary.png`、`final_spatial_snapshots.png`、および全 30 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `e358c4c` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 71 件）および `tests\test_resource_diffusion.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **752 passed**（回帰なし）。
+
+
 
 
 

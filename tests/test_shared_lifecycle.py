@@ -3547,6 +3547,242 @@ def test_corpse_return_lifespan_starvation_intake_zero_skip_and_determinism(monk
     assert_balance_conservation(w_a)
 
 
+def test_resource_diffusion_rate_validation():
+    for bad in (True, False, -0.01, 0.251, float("nan"), float("inf"), "0.1"):
+        with pytest.raises(ValueError, match="diffusion_rate"):
+            ResourceGridConfig(
+                width=3,
+                height=3,
+                cell_size=1.0,
+                capacity=2.0,
+                regen_per_interval=0.0,
+                max_intake_per_cell=1.0,
+                diffusion_rate=bad,  # type: ignore[arg-type]
+            )
+    valid = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.0, max_intake_per_cell=1.0, diffusion_rate=0.25,
+    )
+    assert valid.diffusion_rate == 0.25
+
+
+def test_resource_grid_diffuse_analytical_symmetry_bounds_and_inplace():
+    # 1) d=0.0 leaves array identity and values untouched and returns 0.0.
+    g_zero = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.0,
+        )
+    )
+    g_zero.amounts[1, 1] = 2.0
+    ref_zero = g_zero.amounts
+    assert g_zero.diffuse() == 0.0
+    assert g_zero.amounts is ref_zero
+    assert g_zero.amounts[1, 1] == 2.0
+    assert g_zero.snapshot()["diffusion_rate"] == 0.0
+
+    # 2) 3x3 point source analytical check, in-place mutation, regenerate & total_resource visibility.
+    g = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.1, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.10,
+        )
+    )
+    g.amounts[1, 1] = 2.0
+    before_ref = g.amounts
+    before_sum = g.total_resource
+    moved = g.diffuse()
+    assert g.amounts is before_ref
+    assert moved == pytest.approx(0.8, abs=1e-12)
+    assert abs(g.total_resource - before_sum) < 1e-12
+    expected = np.array(
+        [[0.0, 0.2, 0.0], [0.2, 1.2, 0.2], [0.0, 0.2, 0.0]], dtype=float
+    )
+    np.testing.assert_allclose(g.amounts, expected, atol=1e-14)
+    g.validate()
+    regen_added = g.regenerate()
+    assert regen_added == pytest.approx(0.9, abs=1e-12)
+    assert g.total_resource == pytest.approx(2.9, abs=1e-12)
+
+    # 3) d=0.25 extreme single-tile capacity bounds & conservation, plus out-of-bounds ValueError.
+    g_max = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.25,
+        )
+    )
+    g_max.amounts[1, 1] = 2.0
+    moved_max = g_max.diffuse()
+    assert moved_max == pytest.approx(2.0, abs=1e-12)
+    assert abs(g_max.total_resource - 2.0) < 1e-12
+    assert float(np.min(g_max.amounts)) >= 0.0
+    assert float(np.max(g_max.amounts)) <= 2.0
+    g_max.validate()
+
+    # Corrupted out-of-bounds or non-finite state raises ValueError instead of silent clip.
+    g_bad = ResourceGrid(
+        ResourceGridConfig(
+            width=2, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.10,
+        )
+    )
+    g_bad.amounts[0, 0] = 5.0
+    with pytest.raises(ValueError, match="out-of-bounds"):
+        g_bad.diffuse()
+    g_bad.amounts[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="out-of-bounds"):
+        g_bad.diffuse()
+
+    # 4) 1x1, 1x3, 3x1 boundary conservation and non-square 2x3 transpose & flip symmetry.
+    for w_dim, h_dim in ((1, 1), (3, 1), (1, 3)):
+        g_edge = ResourceGrid(
+            ResourceGridConfig(
+                width=w_dim, height=h_dim, cell_size=1.0, capacity=2.0,
+                regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+                diffusion_rate=0.2,
+            )
+        )
+        g_edge.amounts[0, 0] = 1.5
+        g_edge.diffuse()
+        assert abs(g_edge.total_resource - 1.5) < 1e-12
+        g_edge.validate()
+
+    raw_2x3 = np.array([[1.8, 0.2, 0.9], [0.1, 1.4, 0.0]], dtype=float)
+    g_2x3 = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.15,
+        )
+    )
+    g_2x3.amounts[...] = raw_2x3
+    m_2x3 = g_2x3.diffuse()
+
+    g_3x2 = ResourceGrid(
+        ResourceGridConfig(
+            width=2, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.15,
+        )
+    )
+    g_3x2.amounts[...] = raw_2x3.T
+    m_3x2 = g_3x2.diffuse()
+    np.testing.assert_allclose(g_3x2.amounts, g_2x3.amounts.T, atol=1e-14)
+    assert m_3x2 == pytest.approx(m_2x3, abs=1e-14)
+
+    g_flip = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=2, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.0, max_intake_per_cell=1.0, initial_fill=0.0,
+            diffusion_rate=0.15,
+        )
+    )
+    g_flip.amounts[...] = raw_2x3[::-1, ::-1]
+    m_flip = g_flip.diffuse()
+    np.testing.assert_allclose(g_flip.amounts, g_2x3.amounts[::-1, ::-1], atol=1e-14)
+    assert m_flip == pytest.approx(m_2x3, abs=1e-14)
+
+
+def test_corpse_return_plus_diffusion_feeds_adjacent_tile_and_replays():
+    # Parent buds a neighbor onto adjacent tile (distance 1.0, cell_size=1.0), then dies
+    # of max_age=2 on center tile (2, 2). With d=0.0 the neighbor harvests 0; with d=0.10
+    # the diffused corpse deposit reaches tile (2, 3) with exact 0.10 * deposited and feeds it.
+    g_bud = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+
+    def run_pair(diff_rate: float) -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g_bud.copy(),
+            seed=1,
+            initial_energy=6.0,
+            energy_max=6.0,
+            resource_config=ResourceGridConfig(
+                width=5, height=5, cell_size=1.0, capacity=4.0,
+                regen_per_interval=0.0, max_intake_per_cell=1.5, initial_fill=0.0,
+                diffusion_rate=diff_rate,
+            ),
+            cost_config=cost_cfg,
+            death_config=DeathConfig(
+                kill_at_zero_energy=True, max_age=2, corpse_return_fraction=0.8
+            ),
+            bond_energy_transfer_rate=0.0,
+        )
+        w.step()  # parent buds child onto adjacent tile (2, 3)
+        assert len(w.cells) == 2
+        w.step()  # parent dies on (2, 2) -> corpse deposit -> diffusion
+        return w
+
+    w_no_diff = run_pair(0.0)
+    w_diff = run_pair(0.10)
+    deposited = w_diff.balance_history[-1]["corpse_energy_returned"]
+    assert deposited > 0.0
+    assert w_no_diff.balance_history[-1]["resource_diffused"] == 0.0
+    assert w_diff.balance_history[-1]["resource_diffused"] == pytest.approx(
+        0.4 * deposited, abs=1e-12
+    )
+    # Adjacent tile (2, 3) received exact 0.10 * deposited after diffusion.
+    assert w_diff.resource_grid.amounts[2, 3] == pytest.approx(0.10 * deposited, abs=1e-12)
+    assert w_no_diff.resource_grid.amounts[2, 3] == 0.0
+
+    # Next interval: surviving neighbor on (2, 3) harvests diffused corpse energy only when d > 0.
+    w_no_diff.step()
+    w_diff.step()
+    assert w_no_diff.balance_history[-1]["intake"] == 0.0
+    assert w_diff.balance_history[-1]["intake"] == pytest.approx(0.10 * deposited, abs=1e-12)
+    assert_balance_conservation(w_no_diff)
+    assert_balance_conservation(w_diff)
+
+    # Independent 2-World determinism with diffusion + corpse return.
+    g_rep = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_det = ResourceGridConfig(
+        width=7, height=7, cell_size=1.0, capacity=2.0, regen_per_interval=0.45,
+        max_intake_per_cell=1.5, initial_fill=1.0, diffusion_rate=0.10,
+    )
+
+    def run_det():
+        w = SharedLifecycleWorld(
+            g_rep.copy(),
+            seed=21,
+            initial_energy=6.0,
+            energy_max=6.0,
+            max_cells=32,
+            resource_config=res_det,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(
+                kill_at_zero_energy=True, max_age=5, corpse_return_fraction=0.8
+            ),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(10):
+            w.step()
+        return w
+
+    w_a, w_b = run_det(), run_det()
+    assert w_a.snapshot() == w_b.snapshot()
+    assert w_a.events == w_b.events
+    assert w_a.balance_history == w_b.balance_history
+    assert w_a.cumulative_balance["resource_diffused"] > 0.0
+    assert_balance_conservation(w_a)
+
+
+
 
 
 
