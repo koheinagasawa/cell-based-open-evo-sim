@@ -2669,3 +2669,39 @@ weight 4,828件、bias 2,016件、activation 491件の計7,335件の変更を記
 activation を無効化した対照は実行しておらず、その単独の寄与は分からない。
 未評価の入力点への汎化、身体の発生・移動、形態進化、内生的選択、自律生殖、OEE は検証していない。
 P0-02 の身体実験条件は、その後の上記判断で仕様確定した。現在の状態は上記の「仕様確定の範囲と実装時の確認」に従う。
+
+---
+
+## 2D 媒質内での身体推進物理（異方性抵抗 RFT＋速度二乗抗力・機構診断）
+
+**状態:** 承認済み・実装済み・診断実行済み（P0-02 で保留していた「推進を可能にする媒質抵抗モデル」の再検討実装。固定身体・手組駆動波形による数値正しさ・機構確認であり、自発的発生・自律生態・進化・OEE の証拠ではない）
+
+### 追加した物理契約（`simulation\physics\inertial.py`・opt-in・既存完全互換）
+
+- **`InertialPhysicsConfig(..., bond_normal_drag: float = 0.0, quadratic_drag: float = 0.0)`:** いずれも `bool` 不可・有限非負実数を検証。既定 `(0.0, 0.0)` では既存のばね式 `config.spring_stiffness * (length - target) * relative / length` を含め追加計算を一切実行せず、P2〜長期ブランチ第 9 診断とビット単位で完全互換を保つ。
+- **速度二乗抗力（$c_q$ = `quadratic_drag`）:** `c_q > 0.0` のとき各 Cell へ $\mathbf{F}_{\text{quad},i} = -c_q \|\mathbf{v}_i\| \mathbf{v}_i$ を加算する（等方・回転対称・受動散逸）。
+- **結合法線方向の異方性抵抗 RFT（$c_\perp$ = `bond_normal_drag`）:** 2D 世界の承認済み前提（床摩擦を仮定せず媒質抵抗のみを使う）に従い、`c_perp > 0.0` のとき各 `PhysicalBond(i, j)` の単位軸 $\hat{\mathbf{t}} = (\mathbf{x}_j - \mathbf{x}_i)/L$ に対して、各端点 $k \in \{i, j\}$ の法線速度 $\mathbf{v}_{k,\perp} = \mathbf{v}_k - (\mathbf{v}_k \cdot \hat{\mathbf{t}})\hat{\mathbf{t}}$ へ $-0.5\, c_\perp \mathbf{v}_{k,\perp}$ を加算する（厳密受動散逸 $\mathbf{F}\cdot\mathbf{v} \le 0$、結合端入替・回転・鏡映・粒子/結合順列に対して不変、単細胞および直線 2 細胞伸縮では 0）。
+- **明示的 Euler 抗力安定ガード（`drag_stability_limit`）:** 新規 opt-in 抗力が有効なとき、各 Cell の事前速度に対する保守的減衰係数 `(drag + c_q * speed + 0.5 * c_perp * bond_degree) * dt / mass` が `>= 1.0` となれば、速度反転オーバーシュートやエネルギー湧出を防ぎ即座に `PhysicsFailure("drag_stability_limit", "integration", ...)` を送出する。
+
+### 推進機構・数値精度診断（`experiments\physics_diagnostic\propulsion.py`）
+
+- **共通条件:** 全 Cell `radius=0.5, mass=1.0`（平衡結合長 `1.0`）、`dt=0.01` および半刻み `dt=0.005`、`drag=1.0, spring_stiffness=10.0, repulsion_stiffness=100.0, max_strain=0.2`、`control_interval=0.1`、駆動周期 `T=1.0`（`ω=2π`）、`bond_normal_drag=4.0`, `quadratic_drag=2.0`。
+- **解析解 3 ケース（`mass=1.0`, `t=1.0`）:** 単一粒子線形＋二乗減衰（`err_dt=5.22e-3`, 比 `2.004`）、2 細胞平行並進 RFT=0（`3.69e-3`, 比 `2.004`）、2 細胞垂直並進減衰率 `c1 + 0.5*c_perp`（`4.47e-3`, 比 `1.997`）がいずれも 1 次収束を確認。
+- **P2 同一 10 秒予算（`outputs\propulsion_diagnostic_10s`, `control_steps=100`）:** 全 9 ケース＋解析解 3 ケースが `all_passed=True`・独立再実行全件一致（全ケース `pos_diff <= 0.00505 <= 0.01`, `vel_diff <= 0.02259 <= 0.05`）。
+- **20 秒延長比較（`outputs\propulsion_diagnostic_v1`, `control_steps=200`）:** 全 9 ケースが完走・独立再実行一致し、新抗力 7 ケース（RFT / 二乗 / 併用）はすべて `pos_diff <= 0.00661 <= 0.01`, `vel_diff <= 0.01508 <= 0.05` を満たした。唯一、RFT なしの既存等方線形対照 `rft_l_swimmer_isotropic` のみ 20 秒連続自由回転の位相誤差蓄積で `pos_diff = 0.02026 > 0.01` となった（重心変位は `8.7e-16` で厳密 0）。
+
+| ケース（200区間 / 20s） | 抗力 (`c_perp / c_q`) | 最終 `\|\|Δx_COM\|\|` | 最終 `Δx_COM` | 半刻み `pos_diff` / `vel_diff` |
+|---|---|---:|---:|---:|
+| `rft_l_swimmer` | `4.0 / 0.0` | **0.05616** | `(-0.03363, -0.04498)` | `0.00661` / `0.01508` |
+| `rft_l_swimmer_reversed` | `4.0 / 0.0` | **0.05616** | `(+0.04498, +0.03363)` | `0.00661` / `0.01508` |
+| `rft_l_swimmer_isotropic` | `0.0 / 0.0` | `8.7e-16` | `(0.0, 0.0)` | `0.02026` / `0.04167` |
+| `rft_l_swimmer_drive_off` | `4.0 / 0.0` | `0.0` | `(0.0, 0.0)` | `0.00000` / `0.00000` |
+| `quad_asym_chain` | `0.0 / 2.0` | **0.19471** | `(-0.19471, 0.0)` | `0.00388` / `0.00989` |
+| `quad_asym_chain_reversed` | `0.0 / 2.0` | **0.19471** | `(+0.19471, 0.0)` | `0.00388` / `0.00989` |
+| `quad_asym_chain_isotropic` | `0.0 / 0.0` | `2.2e-16` | `(0.0, 0.0)` | `0.00215` / `0.00949` |
+| `quad_asym_chain_drive_off` | `0.0 / 2.0` | `0.0` | `(0.0, 0.0)` | `0.00000` / `0.00000` |
+| `combined_l_swimmer` | `4.0 / 2.0` | **0.05727** | `(-0.00876, +0.05660)` | `0.00345` / `0.01185` |
+
+- **観察と限界:** 単細胞・対称 2 細胞（`tests\test_inertial_physics.py`）・等方線形・`drive-off` では重心変位がゼロ（$\le 10^{-10}$）に留まる一方、3 細胞 L 字の位相差駆動（RFT）および 3 細胞鎖の片側駆動（二乗抗力＋接触反発の伸縮非対称性）では周期ごとに正味の重心推進が生じ、位相入替／反対端駆動・90° 回転・180° 鏡映で推進ベクトルが厳密に対称変換（鏡映・回転・反転）することを確認した。自律生態（`SharedLifecycleWorld`）への接続や環境センシング・進化的獲得は次段階の課題である。
+- **成果物と検証:** `outputs\propulsion_diagnostic_10s` および `outputs\propulsion_diagnostic_v1`（`summary.json`, `propulsion_comparison.png`, `propulsion_trajectories.png`, 各ケース `metrics.csv/.npz`・`metadata.json`）。`tests\test_inertial_physics.py`（4 件追加、計 64 件）、`tests\test_propulsion_diagnostic.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **758 passed**（回帰なし）。
+

@@ -51,6 +51,8 @@ class InertialPhysicsConfig:
     max_distance: float = 100.0
     max_overlap: float = 0.2
     max_bond_ratio: float = 2.0
+    bond_normal_drag: float = 0.0
+    quadratic_drag: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -74,6 +76,14 @@ class InertialPhysicsConfig:
                 raise ValueError(f"{name} must be less than 1")
             if name == "max_bond_ratio" and value <= 1:
                 raise ValueError("max_bond_ratio must be greater than 1")
+            object.__setattr__(self, name, value)
+        for name in ("bond_normal_drag", "quadratic_drag"):
+            value = getattr(self, name)
+            if not isinstance(value, Real) or isinstance(value, bool):
+                raise ValueError(f"{name} must be a finite real number")
+            value = float(value)
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be nonnegative and finite")
             object.__setattr__(self, name, value)
         if (
             not isinstance(self.max_cells, Integral)
@@ -281,10 +291,44 @@ class InertialPhysicsSolver:
         config = self.config
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
+                masses = np.array([p.mass for p in ordered], dtype=float)
                 forces = compute_repulsion_forces(
                     ordered, stiffness=config.repulsion_stiffness
                 )
                 forces -= config.drag * velocities
+                has_opt_in_drag = (
+                    config.quadratic_drag > 0.0 or config.bond_normal_drag > 0.0
+                )
+                if has_opt_in_drag:
+                    speeds = np.hypot(velocities[:, 0], velocities[:, 1])
+                    bond_degrees = np.zeros(len(ordered), dtype=float)
+                    if config.bond_normal_drag > 0.0:
+                        for bond in self.bonds:
+                            bond_degrees[index[bond.first]] += 1.0
+                            bond_degrees[index[bond.second]] += 1.0
+                    eff_factor = (
+                        (
+                            config.drag
+                            + config.quadratic_drag * speeds
+                            + 0.5 * config.bond_normal_drag * bond_degrees
+                        )
+                        * config.dt
+                        / masses
+                    )
+                    if np.any(eff_factor >= 1.0):
+                        affected = tuple(
+                            ids[k] for k in np.flatnonzero(eff_factor >= 1.0)
+                        )
+                        raise PhysicsFailure(
+                            "drag_stability_limit",
+                            "integration",
+                            affected,
+                            positions,
+                            velocities,
+                        )
+                    if config.quadratic_drag > 0.0:
+                        forces -= (config.quadratic_drag * speeds)[:, None] * velocities
+                half_normal = 0.5 * config.bond_normal_drag
                 for bond in self.bonds:
                     i, j = index[bond.first], index[bond.second]
                     relative = positions[j] - positions[i]
@@ -300,11 +344,18 @@ class InertialPhysicsSolver:
                     )
                     forces[i] += force
                     forces[j] -= force
+                    if config.bond_normal_drag > 0.0:
+                        unit = relative / length
+                        vi = velocities[i]
+                        vj = velocities[j]
+                        forces[i] -= half_normal * (vi - float(np.dot(vi, unit)) * unit)
+                        forces[j] -= half_normal * (vj - float(np.dot(vj, unit)) * unit)
                 for cell_id, force in external.items():
                     forces[index[cell_id]] += force
-                masses = np.array([p.mass for p in ordered], dtype=float)
                 new_velocity = velocities + forces / masses[:, None] * config.dt
                 new_position = positions + new_velocity * config.dt
+        except PhysicsFailure:
+            raise
         except FloatingPointError as exc:
             raise PhysicsFailure(
                 "nonfinite_calculation", "integration", ids, positions, velocities
