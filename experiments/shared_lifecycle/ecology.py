@@ -30,7 +30,7 @@ from simulation.cppn import (
     NodeGene,
     StructuralMutationConfig,
 )
-from simulation.physics.inertial import PhysicsFailure
+from simulation.physics.inertial import InertialPhysicsConfig, PhysicsFailure
 from simulation.shared_lifecycle import (
     SENSING_INPUT_IDS,
     DeathConfig,
@@ -81,6 +81,11 @@ METRIC_COLUMNS = (
     "cumulative_structural_mutations",
     "max_generation",
     "unique_genomes_alive",
+    "mean_abs_contraction",
+    "mean_cell_x",
+    "mean_cell_y",
+    "max_cell_x",
+    "max_speed",
 )
 
 
@@ -347,15 +352,25 @@ def _execute_world(
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
     zero_environment_inputs: bool = False,
+    physics_config: InertialPhysicsConfig | None = None,
+    drive_off: bool = False,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
+    if physics_config is not None and not isinstance(
+        physics_config, InertialPhysicsConfig
+    ):
+        raise ValueError("physics_config must be an InertialPhysicsConfig or None")
+    physics_dt = 0.01 if physics_config is None else physics_config.dt
     world = SharedLifecycleWorld(
         genome.copy() if second_genome is None else genome,
         second_genome=second_genome,
         founder_positions=founder_positions,
         seed=seed,
+        physics_dt=physics_dt,
+        physics_config=physics_config,
+        drive_off=drive_off,
         birth_profile=birth_profile,
         profile_one_reproduce_enabled=profile_one_reproduce_enabled,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
@@ -525,6 +540,30 @@ def _execute_world(
             )
             series["max_generation"].append(float(max_gen))
             series["unique_genomes_alive"].append(float(len(unique_alive_hashes)))
+            if world.cells:
+                sum_abs_c = 0.0
+                sum_x = 0.0
+                sum_y = 0.0
+                max_x = -math.inf
+                for c in world.cells:
+                    sum_abs_c += abs(float(world._applied_commands.get(c.id, 0.0)))
+                    cx = float(c.position[0])
+                    cy = float(c.position[1])
+                    sum_x += cx
+                    sum_y += cy
+                    if cx > max_x:
+                        max_x = cx
+                n_cells_f = float(len(world.cells))
+                series["mean_abs_contraction"].append(sum_abs_c / n_cells_f)
+                series["mean_cell_x"].append(sum_x / n_cells_f)
+                series["mean_cell_y"].append(sum_y / n_cells_f)
+                series["max_cell_x"].append(max_x)
+            else:
+                series["mean_abs_contraction"].append(0.0)
+                series["mean_cell_x"].append(0.0)
+                series["mean_cell_y"].append(0.0)
+                series["max_cell_x"].append(0.0)
+            series["max_speed"].append(float(world._interval_diagnostics["max_speed"]))
             if founders:
                 series["shared_scarce_tiles"].append(bal["shared_scarce_tiles"])
                 roots = {
@@ -573,6 +612,8 @@ def run_single_ecology(
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
     zero_environment_inputs: bool = False,
+    physics_config: InertialPhysicsConfig | None = None,
+    drive_off: bool = False,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -602,6 +643,8 @@ def run_single_ecology(
         structural_mutation_config=structural_mutation_config,
         environment_sensing=environment_sensing,
         zero_environment_inputs=zero_environment_inputs,
+        physics_config=physics_config,
+        drive_off=drive_off,
     )
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
@@ -637,6 +680,8 @@ def run_single_ecology(
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
         "environment_sensing": bool(environment_sensing),
         "zero_environment_inputs": bool(zero_environment_inputs),
+        "physics_config": asdict(world.physics_solver.config),
+        "drive_off": bool(drive_off),
         "initial_energy": float(initial_energy),
         "energy_max": float(energy_max),
         "max_cells": int(max_cells),
@@ -696,6 +741,8 @@ def run_single_ecology(
             structural_mutation_config=structural_mutation_config,
             environment_sensing=environment_sensing,
             zero_environment_inputs=zero_environment_inputs,
+            physics_config=physics_config,
+            drive_off=drive_off,
         )
         if replay_reason == "timeout":
             replay_exact_match = None
@@ -945,6 +992,34 @@ def run_single_ecology(
             extinction_interval = int(series["control_interval"][idx])
             break
 
+    alive_step_indices = [
+        idx for idx, count in enumerate(series["cells"]) if count > 0.0
+    ]
+    max_cell_x_observed = (
+        float(max(series["max_cell_x"][idx] for idx in alive_step_indices))
+        if alive_step_indices
+        else 0.0
+    )
+    mean_abs_contraction_over_run = (
+        float(
+            sum(series["mean_abs_contraction"][idx] for idx in alive_step_indices)
+            / len(alive_step_indices)
+        )
+        if alive_step_indices
+        else 0.0
+    )
+    final_com_x = (
+        float(sum(float(c.position[0]) for c in world.cells) / len(world.cells))
+        if world.cells
+        else 0.0
+    )
+    final_com_y = (
+        float(sum(float(c.position[1]) for c in world.cells) / len(world.cells))
+        if world.cells
+        else 0.0
+    )
+    max_speed_observed = float(max(series["max_speed"], default=0.0))
+
     return {
         "condition": condition,
         "seed": int(seed),
@@ -1032,6 +1107,13 @@ def run_single_ecology(
         "observed_three_plus_cell_agent": max_cells_per_agent_obs >= 3,
         "environment_sensing": bool(environment_sensing),
         "zero_environment_inputs": bool(zero_environment_inputs),
+        "physics_config": asdict(world.physics_solver.config),
+        "drive_off": bool(drive_off),
+        "final_com_x": final_com_x,
+        "final_com_y": final_com_y,
+        "max_cell_x_observed": max_cell_x_observed,
+        "max_speed_observed": max_speed_observed,
+        "mean_abs_contraction_over_run": mean_abs_contraction_over_run,
         "final_sensing_edge_agents": int(final_sensing_edge_agents),
         "final_mean_sensing_edges": float(final_mean_sensing_edges),
         "total_sensing_edge_births": int(total_sensing_edge_births),

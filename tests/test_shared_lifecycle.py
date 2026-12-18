@@ -10,7 +10,11 @@ from simulation.cppn import (
     NodeGene,
     StructuralMutationConfig,
 )
-from simulation.physics.inertial import PhysicalBond
+from simulation.physics.inertial import (
+    InertialPhysicsConfig,
+    PhysicalBond,
+    PhysicsFailure,
+)
 from simulation.shared_lifecycle import (
     DeathConfig,
     EnergyCostConfig,
@@ -3968,6 +3972,152 @@ def test_environment_sensing_inputs_mutated_offspring_and_replay():
         assert len(wa.agent_lineage) >= 2
         assert all(a.genome.input_size == 22 for a in wa.agents.values())
         assert_balance_conservation(wa)
+
+
+def test_shared_lifecycle_physics_config_validation():
+    g = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+
+    with pytest.raises(ValueError, match="physics_config"):
+        SharedLifecycleWorld(g.copy(), physics_config="bad")  # type: ignore[arg-type]
+
+    # dt mismatches rejected without silent override.
+    with pytest.raises(ValueError, match="physics_config.dt"):
+        SharedLifecycleWorld(
+            g.copy(),
+            physics_dt=0.01,
+            max_cells=16,
+            physics_config=InertialPhysicsConfig(dt=0.005, max_cells=16),
+        )
+    with pytest.raises(ValueError, match="physics_config.dt"):
+        SharedLifecycleWorld(
+            g.copy(),
+            physics_dt=0.005,
+            max_cells=16,
+            physics_config=InertialPhysicsConfig(dt=0.01, max_cells=16),
+        )
+    # Unsupported dt (0.007) still rejected even when physics_dt and physics_config.dt match.
+    with pytest.raises(ValueError, match="physics_dt"):
+        SharedLifecycleWorld(
+            g.copy(),
+            physics_dt=0.007,
+            max_cells=16,
+            physics_config=InertialPhysicsConfig(dt=0.007, max_cells=16),
+        )
+    # max_cells mismatch rejected without silent override.
+    with pytest.raises(ValueError, match="physics_config.max_cells"):
+        SharedLifecycleWorld(
+            g.copy(),
+            physics_dt=0.01,
+            max_cells=16,
+            physics_config=InertialPhysicsConfig(dt=0.01, max_cells=32),
+        )
+
+
+def test_shared_lifecycle_physics_config_default_equivalence_and_lifecycle_preservation():
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        contraction=0.5,
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.4, max_intake_per_cell=1.5, initial_fill=0.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+    death_cfg = DeathConfig(kill_at_zero_energy=True, max_age=4)
+
+    # physics_config=None must be bit-identical to explicit default InertialPhysicsConfig.
+    w_none = SharedLifecycleWorld(
+        g.copy(), seed=5, physics_dt=0.01, max_cells=16,
+        initial_energy=6.0, energy_max=8.0,
+        resource_config=res_cfg, cost_config=cost_cfg, death_config=death_cfg,
+        physics_config=None,
+    )
+    w_explicit = SharedLifecycleWorld(
+        g.copy(), seed=5, physics_dt=0.01, max_cells=16,
+        initial_energy=6.0, energy_max=8.0,
+        resource_config=res_cfg, cost_config=cost_cfg, death_config=death_cfg,
+        physics_config=InertialPhysicsConfig(dt=0.01, max_cells=16),
+    )
+    for _ in range(8):
+        w_none.step()
+        w_explicit.step()
+    assert w_none.snapshot() == w_explicit.snapshot()
+    assert w_none.events == w_explicit.events
+    assert w_none.balance_history == w_explicit.balance_history
+    assert w_none.snapshot()["physics"]["bond_normal_drag"] == 0.0
+    assert w_none.snapshot()["physics"]["quadratic_drag"] == 0.0
+
+    # Custom propulsion config survives both _finish_spawn (bud) and _apply_deaths and replays identically.
+    prop_cfg = InertialPhysicsConfig(
+        dt=0.005,
+        max_cells=16,
+        drag=0.8,
+        spring_stiffness=15.0,
+        repulsion_stiffness=150.0,
+        max_strain=0.25,
+        max_overlap=0.35,
+        max_bond_ratio=2.2,
+        bond_normal_drag=4.0,
+        quadratic_drag=10.0,
+    )
+
+    def run_prop():
+        w = SharedLifecycleWorld(
+            g.copy(), seed=5, physics_dt=0.005, max_cells=16,
+            initial_energy=6.0, energy_max=8.0,
+            resource_config=res_cfg, cost_config=cost_cfg, death_config=death_cfg,
+            physics_config=prop_cfg,
+        )
+        for _ in range(8):
+            w.step()
+        return w
+
+    wp1, wp2 = run_prop(), run_prop()
+    assert wp1.physics_solver.config == prop_cfg
+    assert wp1.snapshot() == wp2.snapshot()
+    assert wp1.events == wp2.events
+    assert wp1.snapshot()["physics"]["bond_normal_drag"] == 4.0
+    assert wp1.snapshot()["physics"]["quadratic_drag"] == 10.0
+    assert wp1.snapshot()["physics"]["dt"] == 0.005
+    assert any(e["event"] == "bud" and e["status"] == "born" for e in wp1.events)
+    assert any(e["event"] == "cell_death" for e in wp1.events)
+    assert_balance_conservation(wp1)
+
+
+def test_shared_lifecycle_physics_config_explicit_drag_stability_failure():
+    # Extreme bond_normal_drag=250.0 triggers (1 + 0.5*250*1)*0.01 = 1.26 >= 1.0 on a 2-cell body.
+    g = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        contraction=0.5,
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    bad_drag_cfg = InertialPhysicsConfig(
+        dt=0.01, max_cells=16, bond_normal_drag=250.0
+    )
+    w = SharedLifecycleWorld(
+        g.copy(), seed=0, physics_dt=0.01, max_cells=16,
+        initial_energy=10.0, energy_max=10.0,
+        physics_config=bad_drag_cfg,
+    )
+    w.step()  # 1 cell -> buds 2nd cell at end of interval 0 (no bond yet during physics)
+    assert len(w.physics_solver.bonds) == 1
+    with pytest.raises(PhysicsFailure) as exc_info:
+        w.step()  # interval 1 physics sees bond degree=1 -> drag_stability_limit
+    assert exc_info.value.reason == "drag_stability_limit"
+    assert w.failed is True
+    assert w.failure is not None
+    assert w.failure["reason"] == "drag_stability_limit"
+    assert any(
+        e["event"] == "failure" and e["reason"] == "drag_stability_limit"
+        for e in w.events
+    )
 
 
 

@@ -685,6 +685,58 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\environment_sensing_v1\summary.json`、`sensing_comparison.png`、`sensing_summary.png`、`final_spatial_snapshots.png`、および全 20 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `1fe4c39` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。また、`--save-gif` / `--gif-only` により 4 条件同期 300 区間アニメーション（`outputs\environment_sensing_gif\environment_sensing_animation.gif`）を出力可能とした。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 74 件）および `tests\test_environment_sensing.py`（新規 4 件、うち 1 件は GIF 生成 CLI 検証）。コア実装完了時の全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **764 passed**（回帰なし）、GIF 生成オプション追加後の関連テスト `tests\test_shared_lifecycle.py tests\test_environment_sensing.py` → **78 passed**。
 
+---
+
+## 長期ブランチ第11診断: 2D 媒質推進物理の共有生態系接続と遊泳採餌・進化比較
+
+**状態:** 承認済み・実行済み（全 14 run + 14 独立再実行完走・完全一致、総実行時間 `71.81s`）  
+**問い:** `simulation\physics\inertial.py` で検証済みの 2D 媒質推進抗力（`bond_normal_drag` RFT＋`quadratic_drag`）を `SharedLifecycleWorld` へ opt-in 接続したとき、(Part A・手組機構実証) 単一種細胞から 3 細胞鎖へ発生して純 CPPN の収縮波だけで駆動する個体は、等方粘性対照および `drive_off` 対照では到達不能な富栄養パッチへ自力遊泳で到達・採餌・生存できるか、(Part B・記述的進化比較) 第 10 診断の左右反転マクロ勾配＋22 入力センシング生態系に同じ推進物理を導入すると、等方粘性対照と比べて生存・移動・収縮駆動にどのような差が生じるか。  
+**証拠レベル:** Part A は手組ゲノム＋対照介入・半刻み確認による「身体遊泳 → 採餌・生存」の因果的機構実証（進化獲得ではない；なお 1 次元直鎖のため実推進力は `quadratic_drag` 単独によるものであり、2D 屈曲体を要する RFT 駆動の遊泳採餌は未実証）。Part B は 5 seed の記述的比較（自発的な遊泳進化や OEE の証拠ではない）。
+
+### 追加した世界法則・ハーネス契約（opt-in・既存完全互換）
+
+- **`SharedLifecycleWorld(..., physics_config: InertialPhysicsConfig | None = None)`（`simulation\shared_lifecycle.py`）:**
+  - `simulation\physics\inertial.py` の数式は一切変更しない。
+  - `physics_config=None`（既定）は従来通り `replace(InertialPhysicsConfig(), dt=float(physics_dt), max_cells=self.max_cells)` を構築し、既存 P5-01〜P5-05・第 1〜10 診断と軌道・収支が完全一致する。
+  - 明示指定時は `physics_dt in (0.01, 0.005)` と `max_cells` 検証の後に `isinstance(physics_config, InertialPhysicsConfig)`・`physics_config.dt == float(physics_dt)`・`physics_config.max_cells == self.max_cells` を厳密検証し、不一致は `ValueError` で明示拒否する（暗黙上書き禁止）。`_finish_spawn()`（`bud` 確定）と `_apply_deaths()` は既存の `config=self.physics_solver.config` 引き継ぎにより設定を保持し、`snapshot()["physics"]` へ記録する。
+- **単一ソース引き回しと運動指標（`experiments\shared_lifecycle\ecology.py`）:**
+  - `_execute_world` / `run_single_ecology` へ `physics_config`（型検証付き）と `drive_off` のみを追加し、`physics_dt = 0.01 if physics_config is None else physics_config.dt` で単一ソース化して本番・独立再実行・`metadata.json` の食い違いを防止した。
+  - `METRIC_COLUMNS` 末尾へ 5 列（`mean_abs_contraction`, `mean_cell_x`, `mean_cell_y`, `max_cell_x`, `max_speed`）を追加（単一 $O(N)$ パス、絶滅時は 4 細胞集計が `0.0`・完全絶滅後区間は `max_speed=0.0`）。
+
+### 実験条件と実行結果（`outputs\propulsion_ecology_v2`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.propulsion_ecology --out-dir outputs\propulsion_ecology_v2 --mechanism-steps 300 --evolution-steps 300 --switch-interval 40 --seeds 0,1,2,3,4 --timeout-seconds 120 --save-gif`（再実行時は別の空の出力先を指定）。
+- **採用した安全遊泳媒質レジーム:** 最悪ケース共振矩形波（8 周期）を推進・等方双方で通過する `InertialPhysicsConfig(drag=0.8, spring_stiffness=15.0, repulsion_stiffness=150.0, max_strain=0.25, max_overlap=0.35, max_bond_ratio=2.2)` を共通基盤とし、推進条件のみ `bond_normal_drag=4.0, quadratic_drag=10.0`（等方対照は `0.0, 0.0`）。
+- **技術的検証:** 全 14 run が `status=completed`（発散・タイムアウト 0 件）、全 14 run で独立再実行が完全一致（`all_replays_matched=True`）、総所要時間 `71.81s`（Part A 各 `0.19〜0.64s`、Part B 推進平均 `0.42s`・等方平均 `3.06s`）、保存誤差は資源 $\le 7.54\times 10^{-13}$・Cell エネルギー $\le 9.67\times 10^{-13}$（最大 `7.53e-13` / `9.66e-13`、許容 `1e-8`）。
+
+#### Part A: 手組 3 細胞スイマー遊泳採餌テスト（`cell_size=0.9`, 富栄養 `ix >= 7` [`x >= 2.25`], `initial_fill=0.0`, `regen=0.6`, `d=0.0`, `k=0.2`, `reproduce` なし, 300 区間, 手組機構実証・非進化）
+
+| 条件 | 設定 | 結果（絶滅区間） | 最終 Cell | 最終 COM x | 最大先端 x | 累計摂取 | 累計収縮費 | 所要時間 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `swimmer_propulsion` | 推進 (`RFT=4, quad=10` ※実推進は `quad`), `dt=0.01` | **生存**（—） | **3** | **+1.395** | **+2.455** | **57.8** | 2.18 | 0.39s |
+| `swimmer_propulsion_half_dt` | 推進 (`RFT=4, quad=10` ※実推進は `quad`), `dt=0.005` | **生存**（—） | **3** | **+1.390** | **+2.451** | **57.8** | 2.18 | 0.64s |
+| `swimmer_isotropic` | 等方 (`RFT=0, quad=0`), `dt=0.01` | **餓死**（t=171） | 0 | —（絶滅） | +2.141 | **0.0** | 1.23 | 0.19s |
+| `swimmer_drive_off` | 推進物理 + `drive_off=True` | **餓死**（t=187） | 0 | —（絶滅） | +2.000 | **0.0** | **0.00** | 0.23s |
+
+- **半刻み収束（`dt=0.01` vs `dt=0.005`）:** 両条件とも生存し、最終 COM x 差は `0.00491`（`1.3947` vs `1.3898`）、累計摂取は `57.8459` で一致した。
+
+#### Part B: 自律進化比較（左右反転マクロ勾配 `T=40`, `cell_size=1.0`, `d=0.10`, `f=0.8`, `max_age=40`, 22 入力センシング, パラメータ＋構造変異, 5 seed × 300 区間, 記述的比較）
+
+| 条件 | 生存 | 平均最終 Agent / Cell | 平均累計摂取 | 平均 `birth` / `bud` | 平均最大世代（最大） | 平均 `max_x` | 平均 `max_speed` | 平均 `|c|` | センシング辺出生 | 平均所要時間 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `evolve_propulsion` | **0/5**（t=101–138） | 0.00 / 0.00 | 384.4 | 24.0 / 13.6 | 3.60（4） | 3.164 | **0.543** | 0.079 | 0.20 | 0.42s |
+| `evolve_isotropic` | **1/5**（seed 4 生存） | 4.40 / 7.20 | 1440.3 | 92.2 / 67.2 | 6.60（15） | 4.257 | **1.057** | 0.080 | 1.20 | 3.06s |
+
+- **観察（事実）:**
+  - **Part A（身体遊泳の因果的証明）:** 単一種細胞から 3 細胞鎖（`A-B-C`）へ発生した同一 CPPN が、等方対照では生存中の重心は `COM x ≈ +1.0` に留まり `max_x = 2.141 < 2.25`・摂取 `0.0` で区間 171 に餓死、収縮費 `0.0` でエネルギー的に有利な `drive_off` 対照でも `max_x = 2.000`・摂取 `0.0` で区間 187 に餓死したのに対し、推進物理下では `x = 2.25` を自力遊泳で越えて（`max_x = 2.455`, `COM_x = +1.395`）富栄養タイルから `57.8` 摂取し、結合輸送で 3 細胞全体を維持して 300 区間生存した。なお Part A の 3 細胞鎖は x 軸上の厳密な 1 次元直鎖（$v_\perp = 0$）であるため、`bond_normal_drag=4.0` は安定ガードにのみ関与し、実推進力はすべて `quadratic_drag=10.0` が担っている。
+  - **Part B（2 細胞始祖からの自律進化での制動効果）:** `evolve_propulsion` は全 5 seed が区間 101–138 で絶滅したのに対し、`evolve_isotropic` は seed 4 が生存（22 Agent / 36 Cell / 摂取 `5139.1` / 第 15 世代）した。`evolve_propulsion` では `max_speed` が `1.057 → 0.543` にほぼ半減し、空間到達 `max_x` も `4.257 → 3.164` に低下、5 seed 合計の `bud` `birth_overlap / born` 比が `1256/336 = 3.74`（等方）から `404/68 = 5.94`（推進）へ上昇した。
+- **解釈（観察との分離）と限界:**
+  - Part A は、`SharedLifecycleWorld` 内で「種細胞からの発生 → 身体の非対称収縮 → 媒質推進による能動移動 → 資源摂取・結合分配 → 生存」のループが外部スクリプトなしで閉じることを実証した（手組ゲノムの機構実証であり、遊泳の自発的進化ではなく、2D 屈曲体を要する RFT 駆動の遊泳採餌も未実証である）。
+  - Part B の早期絶滅は、2 細胞対称始祖（`minimal_multicellular_sensing_founder_genome`）がまだ推進可能な 3 細胞以上の非対称遊泳体を獲得する前の段階で、強い二乗抗力（`quadratic_drag=10.0`）が子孫分離キック（`SeparationConfig(1.5, 0.8)`）や反発拡散を強く制動し、密集と富栄養反転への追従失敗を招いたためと整合する。推進物理の進化的活用を促すには、受動拡散を過度に阻害しない抗力比（例：RFT 主体＋低 `quadratic_drag`）や、多細胞体内協調（細胞間シグナル伝達）の検討が次の仮説候補となる。
+- **成果物と検証:**
+  - `outputs\propulsion_ecology_v2\summary.json`、`foraging_mechanism.png`、`evolution_comparison.png`、`final_spatial_snapshots.png`、`foraging_swim_animation.gif`、および全 14 run ディレクトリ。実験時の HEAD は `334cd6e` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 77 件）および `tests\test_propulsion_ecology.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **771 passed**（回帰なし）。
+
 
 
 

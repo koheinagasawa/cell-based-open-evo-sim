@@ -938,6 +938,7 @@ class SharedLifecycleWorld(World):
         *,
         seed: int = 0,
         physics_dt: float = 0.01,
+        physics_config: InertialPhysicsConfig | None = None,
         drive_off: bool = False,
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
@@ -1038,6 +1039,19 @@ class SharedLifecycleWorld(World):
             raise ValueError("max_cells must be a positive integer")
         if max_cells < len(genomes):
             raise ValueError("max_cells must accommodate both founders")
+        if physics_config is not None:
+            if not isinstance(physics_config, InertialPhysicsConfig):
+                raise ValueError(
+                    "physics_config must be an InertialPhysicsConfig or None"
+                )
+            if physics_config.dt != float(physics_dt):
+                raise ValueError(
+                    f"physics_config.dt ({physics_config.dt}) must match physics_dt ({float(physics_dt)})"
+                )
+            if physics_config.max_cells != int(max_cells):
+                raise ValueError(
+                    f"physics_config.max_cells ({physics_config.max_cells}) must match max_cells ({int(max_cells)})"
+                )
         if resource_config is not None and not isinstance(
             resource_config, ResourceGridConfig
         ):
@@ -1178,6 +1192,15 @@ class SharedLifecycleWorld(World):
             cells.append(cell)
         self.root_agent = founders[0]
         self._initial_energy = sum(float(c.energy) for c in cells)
+        resolved_physics_config = (
+            replace(
+                InertialPhysicsConfig(),
+                dt=float(physics_dt),
+                max_cells=self.max_cells,
+            )
+            if physics_config is None
+            else physics_config
+        )
         super().__init__(
             cells,
             agents=founders,
@@ -1186,13 +1209,7 @@ class SharedLifecycleWorld(World):
             reproduction_policy=_ReservedBudding(),
             use_neighbors=False,
             use_fields=False,
-            physics_solver=InertialPhysicsSolver(
-                config=replace(
-                    InertialPhysicsConfig(),
-                    dt=float(physics_dt),
-                    max_cells=self.max_cells,
-                )
-            ),
+            physics_solver=InertialPhysicsSolver(config=resolved_physics_config),
             physics_substeps=10 if physics_dt == 0.01 else 20,
         )
         self.last_completed_snapshot = self.snapshot()
@@ -2164,6 +2181,7 @@ class SharedLifecycleWorld(World):
             "active_agent_count": len(self.agents),
             "dead_agent_count": len(self._agent_lineage) - len(self.agents),
             "physics_diagnostics": dict(self._interval_diagnostics),
+            "physics": asdict(self.physics_solver.config),
             "agents": [
                 {
                     "id": agent.id,
