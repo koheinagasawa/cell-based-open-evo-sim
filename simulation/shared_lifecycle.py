@@ -162,6 +162,62 @@ def _validate_regen_map_2d(
 
 
 @dataclass(frozen=True)
+class SoilFertilityConfig:
+    """Opt-in dynamic soil fertility (niche construction) scaling local regeneration.
+
+    Fertility is a bounded non-conserved ecological state per tile in
+    [min_fertility, max_fertility]. Within each control interval:
+      1) intake (harvest): tile fertility decreases by harvest_depletion_rate * tile_taken
+      2) death: each dying cell on a tile adds fixed structural-biomass humus
+         (+corpse_fertility_gain), independently of corpse_return_fraction
+      3) regeneration: tile regeneration scales as base_regen * fertility (preserving exact
+         resource conservation), then fertility relaxes toward baseline_fertility.
+    """
+
+    initial_fertility: float = 1.0
+    baseline_fertility: float = 1.0
+    min_fertility: float = 0.0
+    max_fertility: float = 2.0
+    corpse_fertility_gain: float = 0.0
+    harvest_depletion_rate: float = 0.0
+    relaxation_rate: float = 0.0
+
+    def __post_init__(self) -> None:
+        min_f = _require_finite_real(self.min_fertility, "min_fertility")
+        max_f = _require_finite_real(
+            self.max_fertility, "max_fertility", allow_zero=False
+        )
+        if min_f > max_f:
+            raise ValueError("min_fertility must be <= max_fertility")
+        init_f = _require_finite_real(self.initial_fertility, "initial_fertility")
+        if not min_f <= init_f <= max_f:
+            raise ValueError(
+                "initial_fertility must be within [min_fertility, max_fertility]"
+            )
+        base_f = _require_finite_real(self.baseline_fertility, "baseline_fertility")
+        if not min_f <= base_f <= max_f:
+            raise ValueError(
+                "baseline_fertility must be within [min_fertility, max_fertility]"
+            )
+        gain = _require_finite_real(
+            self.corpse_fertility_gain, "corpse_fertility_gain"
+        )
+        depl = _require_finite_real(
+            self.harvest_depletion_rate, "harvest_depletion_rate"
+        )
+        relax = _require_finite_real(self.relaxation_rate, "relaxation_rate")
+        if relax > 1.0:
+            raise ValueError("relaxation_rate must be within [0, 1]")
+        object.__setattr__(self, "min_fertility", min_f)
+        object.__setattr__(self, "max_fertility", max_f)
+        object.__setattr__(self, "initial_fertility", init_f)
+        object.__setattr__(self, "baseline_fertility", base_f)
+        object.__setattr__(self, "corpse_fertility_gain", gain)
+        object.__setattr__(self, "harvest_depletion_rate", depl)
+        object.__setattr__(self, "relaxation_rate", relax)
+
+
+@dataclass(frozen=True)
 class ResourceGridConfig:
     """Configuration for a finite, regenerating 2D resource grid."""
 
@@ -176,6 +232,7 @@ class ResourceGridConfig:
     regen_maps: tuple[tuple[tuple[float, ...], ...], ...] | None = None
     regen_switch_interval: int | None = None
     diffusion_rate: float = 0.0
+    soil_fertility: SoilFertilityConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
@@ -250,6 +307,10 @@ class ResourceGridConfig:
         if diff > 0.25:
             raise ValueError("diffusion_rate must be within [0, 0.25]")
         object.__setattr__(self, "diffusion_rate", diff)
+        if self.soil_fertility is not None and not isinstance(
+            self.soil_fertility, SoilFertilityConfig
+        ):
+            raise ValueError("soil_fertility must be a SoilFertilityConfig or None")
 
 
 class ResourceGrid:
@@ -282,6 +343,25 @@ class ResourceGrid:
             )
         else:
             self._regen_array = np.asarray(config.regen_map, dtype=float)
+        self.fertility: np.ndarray | None = (
+            None
+            if config.soil_fertility is None
+            else np.full(
+                (config.height, config.width),
+                config.soil_fertility.initial_fertility,
+                dtype=float,
+            )
+        )
+
+    def fertility_stats(self) -> tuple[float, float, float]:
+        """Return (mean, min, max) soil fertility; fast-path (1.0, 1.0, 1.0) when disabled."""
+        if self.fertility is None:
+            return 1.0, 1.0, 1.0
+        return (
+            float(np.mean(self.fertility)),
+            float(np.min(self.fertility)),
+            float(np.max(self.fertility)),
+        )
 
     @property
     def total_resource(self) -> float:
@@ -337,6 +417,16 @@ class ResourceGrid:
             or float(np.max(self.amounts)) > self.config.capacity + 1e-12
         ):
             raise ValueError("resource grid amounts are out of valid bounds")
+        if self.fertility is not None:
+            sf = self.config.soil_fertility
+            assert sf is not None
+            if (
+                self.fertility.shape != (self.config.height, self.config.width)
+                or not np.isfinite(self.fertility).all()
+                or float(np.min(self.fertility)) < sf.min_fertility - 1e-12
+                or float(np.max(self.fertility)) > sf.max_fertility + 1e-12
+            ):
+                raise ValueError("resource grid fertility is out of valid bounds")
 
     def harvest(
         self,
@@ -394,6 +484,18 @@ class ResourceGrid:
                 per_cell[c.id] = actual
                 tile_taken += actual
             self.amounts[iy, ix] = max(0.0, available - tile_taken)
+            if (
+                self.fertility is not None
+                and tile_taken > 0.0
+                and self.config.soil_fertility is not None
+                and self.config.soil_fertility.harvest_depletion_rate > 0.0
+            ):
+                sf = self.config.soil_fertility
+                self.fertility[iy, ix] = max(
+                    sf.min_fertility,
+                    float(self.fertility[iy, ix])
+                    - sf.harvest_depletion_rate * tile_taken,
+                )
             total_taken += tile_taken
 
         return float(total_taken), per_cell
@@ -447,6 +549,36 @@ class ResourceGrid:
 
         return float(total_deposited), per_cell
 
+    def enrich_soil_batch(
+        self, deaths: Sequence[tuple[str, Sequence[float]]]
+    ) -> float:
+        """Order-invariantly enrich tile soil fertility from dying cells' structural biomass."""
+        if self.fertility is None:
+            return 0.0
+        sf = self.config.soil_fertility
+        assert sf is not None
+        if sf.corpse_fertility_gain <= 0.0 or not deaths:
+            return 0.0
+        seen_ids: set[str] = set()
+        counts: dict[tuple[int, int], int] = {}
+        for cell_id, position in deaths:
+            if cell_id in seen_ids:
+                raise ValueError(
+                    f"duplicate cell_id in enrich_soil_batch: {cell_id}"
+                )
+            seen_ids.add(cell_id)
+            idx = self.tile_index(position)
+            if idx is not None:
+                counts[idx] = counts.get(idx, 0) + 1
+        total_added = 0.0
+        for idx in sorted(counts):
+            iy, ix = idx
+            before = float(self.fertility[iy, ix])
+            after = min(sf.max_fertility, before + counts[idx] * sf.corpse_fertility_gain)
+            self.fertility[iy, ix] = after
+            total_added += max(0.0, after - before)
+        return float(total_added)
+
     def regenerate(self, control_interval: int = 0) -> float:
         if (
             not isinstance(control_interval, Integral)
@@ -464,12 +596,30 @@ class ResourceGrid:
         else:
             regen_array = self._regen_array
         before = self.amounts.copy()
+        if self.fertility is None:
+            np.minimum(
+                self.amounts + regen_array,
+                self.config.capacity,
+                out=self.amounts,
+            )
+            return float(np.sum(self.amounts - before))
+        sf = self.config.soil_fertility
+        assert sf is not None
+        effective_regen = regen_array * self.fertility
         np.minimum(
-            self.amounts + regen_array,
+            self.amounts + effective_regen,
             self.config.capacity,
             out=self.amounts,
         )
-        return float(np.sum(self.amounts - before))
+        regenerated = float(np.sum(self.amounts - before))
+        if sf.relaxation_rate > 0.0:
+            self.fertility[...] = np.clip(
+                self.fertility
+                + sf.relaxation_rate * (sf.baseline_fertility - self.fertility),
+                sf.min_fertility,
+                sf.max_fertility,
+            )
+        return regenerated
 
     def diffuse(self) -> float:
         """Conservatively diffuse resources to 4-connected neighbors with reflective boundaries."""
@@ -527,6 +677,14 @@ class ResourceGrid:
             "total_resource": self.total_resource,
             "total_capacity": self.total_capacity,
             "amounts": self.amounts.tolist(),
+            "soil_fertility_config": (
+                None
+                if self.config.soil_fertility is None
+                else asdict(self.config.soil_fertility)
+            ),
+            "fertility": (
+                None if self.fertility is None else self.fertility.tolist()
+            ),
         }
 
 
@@ -1844,6 +2002,13 @@ class SharedLifecycleWorld(World):
                     (cell.id, cell.position, corpse_fraction * lost)
                     for cell, _, lost in dying_losses
                 ]
+            )
+        if (
+            self.resource_grid is not None
+            and self.resource_grid.fertility is not None
+        ):
+            self.resource_grid.enrich_soil_batch(
+                [(cell.id, cell.position) for cell, _, _ in dying_losses]
             )
 
         death_energy_lost = 0.0

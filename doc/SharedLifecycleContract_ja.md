@@ -778,6 +778,61 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\bond_signaling_v2\summary.json`、`signaling_comparison.png`、`signaling_summary.png`、`final_spatial_snapshots.png`、`bond_signaling_animation.gif`、および全 20 run ディレクトリ。実験時の HEAD は `8f44a76` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 80 件）および `tests\test_bond_signaling.py`（新規 4 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **778 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第13診断: 環境改変 — 動的土壌肥沃度とニッチ構築
+
+**状態:** 承認済み・実行済み（全 14 run + 14 独立再実行完走・完全一致、総実行時間 `134.37s`）  
+**問い:** `ResourceGrid` へ opt-in の動的土壌肥沃度（`SoilFertilityConfig`：採取による土壌疲弊・死亡 Cell の構造バイオマスによる堆肥化・再生量 `base_regen * fertility` 連動・基底への緩やかな回帰）を導入したとき、(Part A・手組 2×2 生態因果比較) 同一の初期実効再生率（`0.10`）から始めた貧栄養環境において、正のニッチ構築（`humus_only`）・負のニッチ構築（`depletion_only`）・両者の併用（`humus_plus_depletion`）は静的土壌対照（`static_soil`）と比べて土壌空間分布・個体数・資源摂取・世代交代にどのような因果差を生じるか、(Part B・記述的進化比較) 初期実効再生率 `0.25` の辺境環境で 22 入力センシング＋パラメータ＆構造変異を与えたとき、動的土壌群（`evolve_dynamic_soil`）と静的土壌群（`evolve_static_soil`）で生態・系統結果にどのような差が生じるか。  
+**証拠レベル:** Part A は手組走化性ゲノムによる生態的環境改変（niche construction）の 2×2 因果実証（環境改変行動の進化的獲得ではない）。Part B は 5 seed の記述的比較（進化したニッチ構築戦略や OEE の証拠ではない）。
+
+### 追加した動的土壌肥沃度契約（opt-in・既存完全互換）
+
+- **`SoilFertilityConfig` と `ResourceGridConfig.soil_fertility`（`simulation\shared_lifecycle.py`）:**
+  - `SoilFertilityConfig(initial_fertility=1.0, baseline_fertility=1.0, min_fertility=0.0, max_fertility=2.0, corpse_fertility_gain=0.0, harvest_depletion_rate=0.0, relaxation_rate=0.0)`。全項目に有限・非負・範囲検証（`0 <= min <= initial/baseline <= max`, `max > 0`, `0 <= relaxation_rate <= 1`）を適用。既定 `min_fertility=0.0` は局所完全枯渇を許容し、本診断 Part A/B では `min_fertility=0.10` を指定した。
+  - 既定 `ResourceGridConfig(soil_fertility=None)` では `self.fertility = None`・`fertility_stats() -> (1.0, 1.0, 1.0)`（配列走査なし）・`regenerate()` は従来の `np.minimum(self.amounts + regen_array, ...)` 経路をそのまま実行し完全互換を維持。
+- **1 制御区間内の決定論・順序不変更新順:**
+  1. `intake`（`ResourceGrid.harvest()`）: 順序不変に算出したタイル総採取量 `tile_taken` に対し、タイル単位 1 回のスカラー更新 `fertility[iy, ix] = max(min_f, f - harvest_depletion_rate * tile_taken)` を適用。
+  2. `death`（`_apply_deaths()` → `ResourceGrid.enrich_soil_batch()`）: `deposit_batch` 直後・Cell 削除前に、死亡 Cell 全員（餓死・寿命死とも；固定構造質量 `mass=1.0` に対応し `corpse_return_fraction == 0` でも独立動作）の位置から重複 `cell_id` を拒否・グリッド外を無視し、タイルごとの死亡数 `count * corpse_fertility_gain` を合算して `max_fertility` で 1 回クリップする。
+  3. `regeneration`（`ResourceGrid.regenerate()`）: キャッシュ済み `_regen_array` / `_regen_arrays` を一切変更せずローカル配列 `effective_regen = regen_array * self.fertility` で資源を再生し厳密な増分 `regenerated = sum(amounts - before)` を返却した**後**に、`fertility` を基底へインプレース回帰（`f + relaxation_rate * (baseline - f)` を `[min_f, max_f]` クリップ）する。肥沃度自体は非保存の生態状態場であり、資源質量保存則（$\le 10^{-8}$）は不変。
+  - `validate()` は `fertility` の形状・有限性・境界を検証し、`snapshot()` は `"soil_fertility_config"` と `"fertility"` を保存する。
+- **生態系集計（`experiments\shared_lifecycle\ecology.py`）:** `METRIC_COLUMNS` 末尾へ `mean_fertility`, `max_fertility`, `min_fertility`（`ResourceGrid.fertility_stats()` を再利用）を追加し、返却レコードへ `soil_fertility_enabled`, `final_mean_fertility`, `final_max_fertility`, `final_min_fertility`, `peak_max_fertility_observed`, `lowest_min_fertility_observed` を追加。
+
+### 実験条件と実行結果（`outputs\soil_fertility_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.soil_fertility --out-dir outputs\soil_fertility_v1 --part-a-steps 300 --part-b-steps 300 --seeds 0,1,2,3,4 --timeout-seconds 120 --save-gif`（再実行時は別の空の出力先を指定）。
+- **共通設定:** `9×9, cell_size=1.0, capacity=2.0, max_intake=1.5, initial_fill=1.0, diffusion_rate=0.10, bond_energy_transfer_rate=0.2, m0=0.4, max_age=40, corpse_return_fraction=0.8, SeparationConfig(1.5, 0.8), 300` 区間, `max_cells=64`, 1 run 上限 `timeout_seconds=120.0`。
+  - **Part A（4 条件 × seed 0, 手組 `chemotaxis_multicellular_genome`, 無変異, 初期実効再生率 `0.10` で統一）:** `static_soil`（`regen=0.10, None`）vs 動的 3 条件（`base_regen=0.50 × init=base=0.20`, `min=0.10, max=2.0, rel=0.005`, 2×2 因子 `gain∈{0, 0.60}` × `depl∈{0, 0.08}`）。
+  - **Part B（2 条件 × 5 seed `0..4`, `minimal_multicellular_sensing_founder_genome`, パラメータ＋構造変異, 初期実効再生率 `0.25` で統一）:** `evolve_static_soil`（`regen=0.25, None`）vs `evolve_dynamic_soil`（`base_regen=0.50 × init=base=0.50`, `min=0.10, max=2.0, gain=0.60, depl=0.04, rel=0.005`）。
+- **技術的検証:** 全 14 run が `status=completed`（発散・タイムアウト 0 件）、全 14 run で独立再実行が完全一致（`all_replays_matched=True`）、総所要時間 `134.37s`、保存誤差は資源 $\le 2.29\times 10^{-12}$・Cell エネルギー $\le 2.17\times 10^{-12}$（最大 `2.288e-12` / `2.167e-12`、許容 `1e-8`）。
+
+#### Part A: 手組走化性個体による 2×2 土壌ニッチ構築比較（seed 0, 初期実効再生率 `0.10`, 機構実証・非進化）
+
+| 条件 | 土壌設定（`gain` / `depl`） | 生存 | 最終 Agent / Cell | 累計摂取 | 累計再生 | `birth` / `bud` | 最大世代 | 最終平均肥沃度（期間最低 / 期間最高） | 時間 |
+|---|---|---|---:|---:|---:|---|---:|---|---:|
+| `static_soil` | 静的対照（`regen=0.10`） | 1/1 | 9 / 17 | 1940.3 | 1753.6 | 34 / 80 | 6 | 0.20 相当（固定） | 1.70s |
+| `humus_only` | 正のみ（`+0.60` / `0.00`） | 1/1 | **34 / 48** | **5431.7** | **5124.4** | **138 / 160** | **12** | **1.153**（0.200 / **1.991**） | 10.20s |
+| `depletion_only` | 負のみ（`0.00` / `-0.08`） | 1/1 | 4 / 6 | **980.8** | 893.3 | 19 / 37 | 6 | **0.168**（0.101 / 0.200） | 0.87s |
+| `humus_plus_depletion` | 正＋負モザイク（`+0.60` / `-0.08`） | 1/1 | **11 / 22** | 1386.6 | 1240.9 | 33 / 53 | **8** | 0.274（**0.101** / **1.206**） | 1.29s |
+
+#### Part B: 自律進化比較（22 入力センシング＋パラメータ＆構造変異, 5 seed × 300 区間, 初期実効再生率 `0.25`, 記述的比較）
+
+| 条件 | 生存 | 平均最終 Agent / Cell | 平均累計摂取 | 平均累計再生 | 平均 `birth` / `bud` | 平均最大世代（最大） | 平均最終肥沃度（期間最低 / 期間最高） | センシング辺出生 | 平均時間 |
+|---|---|---|---:|---:|---|---:|---|---:|---:|
+| `evolve_dynamic_soil` | **1/5**（seed 1） | 1.20 / 2.20 | 718.1 | 670.1 | 20.2 / 33.0 | 4.60（9） | 0.510（0.102 / 1.200） | 0.20 | 0.65s |
+| `evolve_static_soil` | **3/5**（seed 1, 3, 4） | 11.20 / 18.60 | 2025.0 | 1873.7 | 61.8 / 100.0 | 7.40（12） | 0.50 相当（固定） | 0.40 | 3.38s |
+
+- **観察（事実）:**
+  - **Part A（正負ニッチ構築の明確な分離）:** 初期実効再生率 `0.10` の同一環境から、`humus_only` は祖先世代の死骸堆積により土壌平均肥沃度を `0.20 → 1.153`（最高 `1.991`）へ押し上げ、静的対照と比べて最終 Agent 数 **3.8 倍**（`34` vs `9`）・累計摂取 **2.8 倍**（`5431.7` vs `1940.3`）・最大世代 **2 倍**（`12` vs `6`）に達した。逆に `depletion_only` は土壌を `0.168`（最低 `0.101`）へ疲弊させ累計摂取を半減（`980.8`）させた。併用 `humus_plus_depletion` は疲弊タイル（`0.101`）と肥沃オアシス（`1.206`）が混在する空間モザイクを形成し、静的対照より高い最終個体数（`11 / 22`）と世代交代（`8` vs `6`）を示した。
+  - **Part B（辺境進化での土壌疲弊と局所延命の対照）:** `evolve_static_soil` は 3/5 生存（seed 1, 3, 4）だったのに対し、`evolve_dynamic_soil` は 1/5 生存（seed 1：`6 Agent / 11 Cell / 摂取 1468.5 / 9 世代 / 期間 f=0.10..1.34`）だった。一方、静的土壌で早期絶滅した seed 0・2 では、動的土壌側で期間最高肥沃度 `1.12〜1.30` を記録し、絶滅区間・累計摂取とも静的対照を上回った（seed 0: `t=236 / 697.6` vs `t=148 / 393.9`、seed 2: `t=178 / 578.7` vs `t=155 / 324.8`）。
+- **解釈（観察との分離）と限界:**
+  - Part A は、生物の死亡と採取がタイルの将来再生率を書き換えることで、環境自体に世代を超えた空間記憶（肥沃オアシスと疲弊跡のモザイク）が生じることを直接確認した（手組走化性個体による生態実証であり、環境改変戦略の進化的獲得ではない）。
+  - Part B では `humus`・`depletion`・変異が同時に作用しており単一要因の因果分離は行っていないが、全体生存率が静的土壌を下回った点は走化性未獲得な始祖の定住による局所疲弊（最低 `0.10`）と、また seed 0・2 での絶滅遅延は死骸肥沃化による局所資源底上げと整合する（`n=5` の記述的比較）。
+  - 本実装はスカラー土壌肥沃度であり、複数元素の物質循環・化学反応・土壌拡散は含まない。
+- **成果物と検証:**
+  - `outputs\soil_fertility_v1\summary.json`、`soil_niche_comparison.png`、`soil_evolution_comparison.png`、`final_soil_snapshots.png`、`soil_niche_animation.gif`、および全 14 run ディレクトリ。実験時の HEAD は `ada16c1` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 83 件）および `tests\test_soil_fertility.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **784 passed**（回帰なし）。
+
 
 
 

@@ -87,6 +87,9 @@ METRIC_COLUMNS = (
     "mean_cell_y",
     "max_cell_x",
     "max_speed",
+    "mean_fertility",
+    "max_fertility",
+    "min_fertility",
 )
 
 
@@ -569,6 +572,10 @@ def _execute_world(
                 series["mean_cell_y"].append(0.0)
                 series["max_cell_x"].append(0.0)
             series["max_speed"].append(float(world._interval_diagnostics["max_speed"]))
+            f_mean, f_min, f_max = world.resource_grid.fertility_stats()
+            series["mean_fertility"].append(f_mean)
+            series["max_fertility"].append(f_max)
+            series["min_fertility"].append(f_min)
             if founders:
                 series["shared_scarce_tiles"].append(bal["shared_scarce_tiles"])
                 roots = {
@@ -1036,6 +1043,14 @@ def run_single_ecology(
         else 0.0
     )
     max_speed_observed = float(max(series["max_speed"], default=0.0))
+    soil_fertility_enabled = resource_config.soil_fertility is not None
+    final_f_mean, final_f_min, final_f_max = world.resource_grid.fertility_stats()
+    peak_max_fertility_observed = float(
+        max(series["max_fertility"], default=final_f_max)
+    )
+    lowest_min_fertility_observed = float(
+        min(series["min_fertility"], default=final_f_min)
+    )
 
     return {
         "condition": condition,
@@ -1146,6 +1161,12 @@ def run_single_ecology(
         "cumulative_regenerated": float(cum["regenerated"]),
         "diffusion_rate": float(resource_config.diffusion_rate),
         "cumulative_resource_diffused": float(cum.get("resource_diffused", 0.0)),
+        "soil_fertility_enabled": bool(soil_fertility_enabled),
+        "final_mean_fertility": float(final_f_mean),
+        "final_max_fertility": float(final_f_max),
+        "final_min_fertility": float(final_f_min),
+        "peak_max_fertility_observed": peak_max_fertility_observed,
+        "lowest_min_fertility_observed": lowest_min_fertility_observed,
         "cumulative_maintenance_paid": float(cum["maintenance_paid"]),
         "cumulative_action_paid": float(cum["action_paid"]),
         "cumulative_bud_cost_paid": float(cum["bud_cost_paid"]),

@@ -4371,6 +4371,224 @@ def test_bond_signaling_26_input_mutation_inheritance_and_replay():
         assert_balance_conservation(wa)
 
 
+def test_soil_fertility_config_validation():
+    from simulation.shared_lifecycle import SoilFertilityConfig
+
+    with pytest.raises(ValueError, match="min_fertility"):
+        SoilFertilityConfig(min_fertility=-0.1)
+    with pytest.raises(ValueError, match="max_fertility"):
+        SoilFertilityConfig(max_fertility=0.0)
+    with pytest.raises(ValueError, match="min_fertility"):
+        SoilFertilityConfig(min_fertility=1.5, max_fertility=1.0)
+    with pytest.raises(ValueError, match="initial_fertility"):
+        SoilFertilityConfig(min_fertility=0.2, max_fertility=1.5, initial_fertility=0.1)
+    with pytest.raises(ValueError, match="initial_fertility"):
+        SoilFertilityConfig(min_fertility=0.2, max_fertility=1.5, initial_fertility=1.6)
+    with pytest.raises(ValueError, match="baseline_fertility"):
+        SoilFertilityConfig(min_fertility=0.2, max_fertility=1.5, baseline_fertility=0.1)
+    with pytest.raises(ValueError, match="baseline_fertility"):
+        SoilFertilityConfig(min_fertility=0.2, max_fertility=1.5, baseline_fertility=1.6)
+    with pytest.raises(ValueError, match="corpse_fertility_gain"):
+        SoilFertilityConfig(corpse_fertility_gain=-0.1)
+    with pytest.raises(ValueError, match="harvest_depletion_rate"):
+        SoilFertilityConfig(harvest_depletion_rate=float("nan"))
+    with pytest.raises(ValueError, match="relaxation_rate"):
+        SoilFertilityConfig(relaxation_rate=1.1)
+    with pytest.raises(ValueError, match="relaxation_rate"):
+        SoilFertilityConfig(relaxation_rate=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="soil_fertility"):
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            soil_fertility="bad",  # type: ignore[arg-type]
+        )
+
+
+def test_resource_grid_soil_fertility_harvest_enrich_regen_relax_and_invariance():
+    from simulation.shared_lifecycle import SoilFertilityConfig
+
+    class _StubCell:
+        def __init__(self, cid: str, pos: tuple[float, float], energy: float, emax: float) -> None:
+            self.id = cid
+            self.position = np.array(pos, dtype=float)
+            self.energy = energy
+            self.energy_max = emax
+
+    # 1) Disabled path (soil_fertility=None)
+    g_off = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.4, max_intake_per_cell=1.0, initial_fill=0.5,
+        )
+    )
+    assert g_off.fertility is None
+    assert g_off.fertility_stats() == (1.0, 1.0, 1.0)
+    assert g_off.snapshot()["soil_fertility_config"] is None
+    assert g_off.snapshot()["fertility"] is None
+    assert g_off.enrich_soil_batch([("c0", (0.0, 0.0))]) == 0.0
+
+    # 2) Order-invariant harvest depletion clamped to min_fertility
+    sf = SoilFertilityConfig(
+        initial_fertility=0.5,
+        baseline_fertility=0.5,
+        min_fertility=0.1,
+        max_fertility=2.0,
+        corpse_fertility_gain=0.4,
+        harvest_depletion_rate=0.25,
+        relaxation_rate=0.10,
+    )
+    rcfg = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.0, initial_fill=1.0,
+        soil_fertility=sf,
+    )
+    ga, gb = ResourceGrid(rcfg), ResourceGrid(rcfg)
+    c1a, c2a = _StubCell("c1", (0.0, 0.0), 0.2, 2.0), _StubCell("c2", (0.0, 0.0), 0.5, 2.0)
+    c1b, c2b = _StubCell("c1", (0.0, 0.0), 0.2, 2.0), _StubCell("c2", (0.0, 0.0), 0.5, 2.0)
+    taken_a, _ = ga.harvest([c1a, c2a])
+    taken_b, _ = gb.harvest([c2b, c1b])
+    assert taken_a == pytest.approx(taken_b, abs=1e-14)
+    assert taken_a == pytest.approx(2.0, abs=1e-12)
+    assert ga.fertility is not None and gb.fertility is not None
+    np.testing.assert_array_equal(ga.fertility, gb.fertility)
+    # 0.5 - 0.25 * 2.0 = 0.0 -> clamped to min_fertility=0.1
+    assert ga.fertility[1, 1] == pytest.approx(0.1, abs=1e-14)
+
+    # 3) Order-invariant enrich_soil_batch (4 deaths shuffled), duplicate ID rejection, off-grid ignored
+    ge1, ge2 = ResourceGrid(rcfg), ResourceGrid(rcfg)
+    deaths = [("d0", (0.0, 0.0)), ("d1", (0.0, 0.0)), ("d2", (0.0, 0.0)), ("d3", (0.0, 0.0)), ("off", (50.0, 50.0))]
+    added1 = ge1.enrich_soil_batch(deaths)
+    added2 = ge2.enrich_soil_batch(list(reversed(deaths)))
+    assert ge1.fertility is not None and ge2.fertility is not None
+    np.testing.assert_array_equal(ge1.fertility, ge2.fertility)
+    # 0.5 + 4 * 0.4 = 2.1 -> clamped to max_fertility=2.0 -> actual gain = 1.5
+    assert added1 == pytest.approx(1.5, abs=1e-14)
+    assert added2 == pytest.approx(1.5, abs=1e-14)
+    assert ge1.fertility[1, 1] == pytest.approx(2.0, abs=1e-14)
+    with pytest.raises(ValueError, match="duplicate cell_id"):
+        ge1.enrich_soil_batch([("d0", (0.0, 0.0)), ("d0", (0.0, 0.0))])
+
+    # 4) Analytical regenerate (multiply BEFORE clamp, return exact added, THEN relax) + regen_maps immutability
+    p0 = tuple(tuple(0.5 for _ in range(3)) for _ in range(3))
+    p1 = tuple(tuple(1.0 for _ in range(3)) for _ in range(3))
+    rcfg_mp = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.0, initial_fill=0.0,
+        regen_maps=(p0, p1), regen_switch_interval=1,
+        soil_fertility=sf,
+    )
+    gmp = ResourceGrid(rcfg_mp)
+    assert gmp.fertility is not None
+    gmp.fertility[1, 1] = 2.0
+    p0_before = gmp._regen_arrays[0].copy()
+    p1_before = gmp._regen_arrays[1].copy()
+    regen_t0 = gmp.regenerate(control_interval=0)  # phase 0: base=0.5
+    # Center gets 0.5 * 2.0 = 1.0; other 8 tiles get 0.5 * 0.5 = 0.25 -> total = 1.0 + 2.0 = 3.0
+    assert regen_t0 == pytest.approx(3.0, abs=1e-12)
+    assert gmp.amounts[1, 1] == pytest.approx(1.0, abs=1e-12)
+    # After regeneration, center relaxes: 2.0 + 0.10 * (0.5 - 2.0) = 1.85
+    assert gmp.fertility[1, 1] == pytest.approx(1.85, abs=1e-12)
+    # Cached regen_maps must never be mutated
+    np.testing.assert_array_equal(gmp._regen_arrays[0], p0_before)
+    np.testing.assert_array_equal(gmp._regen_arrays[1], p1_before)
+    f_mean, f_min, f_max = gmp.fertility_stats()
+    assert f_min == pytest.approx(0.5, abs=1e-12)
+    assert f_max == pytest.approx(1.85, abs=1e-12)
+    assert f_mean == pytest.approx((8 * 0.5 + 1.85) / 9.0, abs=1e-12)
+
+    # 5) validate() rejects out-of-bounds and NaN fertility
+    gmp.validate()
+    gmp.fertility[0, 0] = 5.0
+    with pytest.raises(ValueError, match="fertility"):
+        gmp.validate()
+    gmp.fertility[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="fertility"):
+        gmp.validate()
+
+
+def test_shared_lifecycle_soil_fertility_starvation_max_age_conservation_and_replay():
+    from simulation.shared_lifecycle import SoilFertilityConfig
+
+    sf = SoilFertilityConfig(
+        initial_fertility=0.4,
+        baseline_fertility=0.4,
+        min_fertility=0.1,
+        max_fertility=2.0,
+        corpse_fertility_gain=0.5,
+        harvest_depletion_rate=0.05,
+        relaxation_rate=0.02,
+    )
+    # 1) Starvation death enriches soil even when corpse_return_fraction == 0.0!
+    g_quiet = make_lifecycle_genome()
+    res_starve = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.0, max_intake_per_cell=0.0, initial_fill=0.0,
+        soil_fertility=sf,
+    )
+    w_starve = SharedLifecycleWorld(
+        g_quiet.copy(),
+        seed=0,
+        initial_energy=0.5,
+        energy_max=2.0,
+        resource_config=res_starve,
+        cost_config=EnergyCostConfig(maintenance_cost=1.0),
+        death_config=DeathConfig(kill_at_zero_energy=True, corpse_return_fraction=0.0),
+    )
+    w_starve.step()
+    assert w_starve.extinct is True
+    assert w_starve.resource_grid is not None and w_starve.resource_grid.fertility is not None
+    # Before relaxation: 0.4 + 0.5 = 0.9; after relaxation: 0.9 + 0.02*(0.4 - 0.9) = 0.89
+    assert w_starve.resource_grid.fertility[2, 2] == pytest.approx(0.89, abs=1e-12)
+    assert_balance_conservation(w_starve)
+
+    # 2) Multi-step reproduction + max_age death + harvest depletion + conservation + deterministic replay.
+    g_rep = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_eco = ResourceGridConfig(
+        width=7, height=7, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=1.0,
+        diffusion_rate=0.10, soil_fertility=sf,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+
+    def run_det():
+        w = SharedLifecycleWorld(
+            g_rep.copy(),
+            seed=11,
+            initial_energy=6.0,
+            energy_max=6.0,
+            max_cells=32,
+            resource_config=res_eco,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=4, corpse_return_fraction=0.8),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for step_idx in range(12):
+            w.step()
+            if step_idx == 2:
+                # Before max_age=4 deaths occur, harvested tiles must drop below 0.4.
+                assert w.resource_grid is not None
+                assert w.resource_grid.fertility_stats()[1] < 0.4
+        return w
+
+    wa, wb = run_det(), run_det()
+    assert wa.snapshot() == wb.snapshot()
+    assert wa.events == wb.events
+    assert wa.balance_history == wb.balance_history
+    assert wa.resource_grid is not None
+    f_mean, f_min, f_max = wa.resource_grid.fertility_stats()
+    assert f_max > 0.4  # corpses enriched occupied tiles
+    assert_balance_conservation(wa)
+
+
 
 
 
