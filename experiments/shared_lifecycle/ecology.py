@@ -628,6 +628,7 @@ def run_single_ecology(
     zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
+    save_final_genomes: bool = False,
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
@@ -672,6 +673,19 @@ def run_single_ecology(
     _write_json(out_path / "lineage.json", lineage)
     final_snap = world.snapshot()
     _write_json(out_path / "final_snapshot.json", final_snap)
+    if save_final_genomes:
+        final_genomes_payload = [
+            {
+                "id": agent.id,
+                "agent_order": int(agent.agent_order),
+                "generation": int(agent.generation),
+                "cell_count": len(agent.cells),
+                "genome_hash": world._agent_lineage[agent.id]["genome_hash"],
+                "genome": agent.genome.to_dict(),
+            }
+            for agent in sorted(world.agents.values(), key=lambda a: a.agent_order)
+        ]
+        _write_json(out_path / "final_genomes.json", final_genomes_payload)
     if world.failure is not None:
         _write_json(out_path / "failure.json", world.failure)
 

@@ -833,6 +833,64 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\soil_fertility_v1\summary.json`、`soil_niche_comparison.png`、`soil_evolution_comparison.png`、`final_soil_snapshots.png`、`soil_niche_animation.gif`、および全 14 run ディレクトリ。実験時の HEAD は `ada16c1` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 83 件）および `tests\test_soil_fertility.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **784 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第14診断: 長期アリーナでの自律センシング進化ボトルネック切り分けと獲得ゲノムの自動遮断因果検定
+
+**状態:** 承認済み・実行済み（Stage 1 15 run＋Stage 2 34 run の計 49 run＋49 独立再実行完走・完全一致、総実行時間 `1121.34s`）  
+**問い:** `simulation/` コアを変更せず、長期・中間勾配アリーナ（`9×9, rich=1.1, poor=0.15, switch_interval=50, 600` 区間）で (Stage 1) 3 群（`long_unconnected` 22 入力未接続・`add_prob=0.25`／`long_zero_wired` 22 入力・4 勾配辺を初期重み `0.0` で配置／`long_blind` 18 入力対照、各 5 seed）を比較し、(Stage 2) 完了・生存した全進化 run の代表ゲノムを種細胞から無変異で再発生させて World レベルの環境入力遮断（`zero_environment_inputs=True`）を行うことで、自律進化した系統の挙動を **「適応的センシング獲得（`adaptive_sensing`）」「中立ヒッチハイク（`neutral_hitchhiking`）」「有害センシング（`deleterious_sensing`）」「盲目戦略の進化（`blind_adaptation_gain`）」** へ因果分離し、センシング進化の律速要因（構造探索の疎性 vs 9×9 盤面での盲目形態進化優位）を特定できるか。  
+**証拠レベル:** Stage 1 は 3 群×5 seed の長期自律進化比較、Stage 2 は進化獲得ゲノム単体の種細胞再発生＋入力遮断介入による因果検定（OEE や一般的適応保証の証拠ではない）。
+
+### 追加した監査・実験契約（`simulation/` 無変更・既存完全互換）
+
+- **`run_single_ecology(..., save_final_genomes: bool = False)`（`experiments\shared_lifecycle\ecology.py`）:** 既定 `False` は従来出力と完全同一。`True` 時のみ `final_genomes.json`（生存 Agent を `agent_order` 昇順に `id`, `agent_order`, `generation`, `cell_count`, `genome_hash`, `genome` で保存）を出力し、`metadata.json` のキー構成は不変。
+- **3 群始祖と Stage 2 自動遮断因果検定（`experiments\shared_lifecycle\evolved_sensing_audit.py`）:**
+  - `zero_wired_sensing_founder_genome()`: `minimal_multicellular_sensing_founder_genome()` から 4 本のゼロ重み勾配辺 `(19→27, 20→28, 19→31, 20→32, w=0.0)` のみを追加（無変異時は 18/22 入力未接続始祖と 12 区間ビット完全一致）。
+  - `select_representative_evolved_genomes()`: `final_genomes.json` のみを `CPPNGenome.from_dict()` で復元し、`genome_hash` 生存数降順 → `max_generation` 降順 → `total_cells` 降順 → `min_agent_order` 昇順で `dominant`（および非ゼロセンシング辺がない場合に限り `top_sensing`、1 seed 最大 2 系統）を決定論抽出。
+  - `classify_ablation_outcome()`: `zero_environment_inputs=True`（直接辺・隠れノード経由多段経路を一括遮断）を用い、`EvolvedSensingAuditConfig` の明示閾値（`ablation_rel_threshold=0.10`, `ablation_abs_threshold=50.0`）により `assay_failed` / `no_active_sensing_edges` / `adaptive_sensing` / `deleterious_sensing` / `neutral_hitchhiking` の 5 値へ分類し、別途 `blind_adaptation_gain = ablated_intake - founder_intake` を記録。
+
+### 実験条件と実行結果（`outputs\evolved_sensing_audit_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.evolved_sensing_audit --out-dir outputs\evolved_sensing_audit_v1 --evolution-steps 600 --assay-steps 300 --switch-interval 50 --seeds 0,1,2,3,4 --timeout-seconds 180`（再実行時は別の空の出力先を指定）。
+- **技術的検証:** 全 49 run（Stage 1: 15 本＋Stage 2: 34 本）が `status=completed`（発散・タイムアウト 0 件）、全 49 run で独立再実行が完全一致（`all_replays_matched=True`）、総所要時間 `1121.34s`、Stage 1＋ベースライン保存誤差は資源 $\le 1.24\times 10^{-11}$・Cell エネルギー $\le 1.53\times 10^{-11}$（許容 `1e-8`）。
+
+#### Stage 1: 3 群×5 seed 長期自律進化（`9×9, rich=1.1, poor=0.15, T=50, 600` 区間, `add_prob=0.25`）
+
+| 条件 | 始祖 | 生存 | 平均最終 Agent / Cell | 平均累計摂取 | 平均 `birth` | 平均最大世代（最大） | 平均センシング辺出生 / 最終 Agent | 平均時間 |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| `long_unconnected` | 22入力未接続 | **2/5**（s0, s4） | 9.80 / 20.60 | 5894.1 | 298.6 | 11.80（**22**） | 9.60 / 6.80 | 14.8s |
+| `long_zero_wired` | 22入力ゼロ重み4辺 | **3/5**（s0, s1, s4） | 15.20 / 25.60 | 8404.2 | **429.4** | **13.00**（21） | 11.60 / 15.20※ | 18.7s |
+| `long_blind` | 18入力盲目対照 | **4/5**（s0, s1, s3, s4） | **15.20 / 39.60** | **11172.1** | 414.6 | 12.60（18） | 0.00 / 0.00 | 28.3s |
+
+※ `long_zero_wired` の `final_sensing_edge_agents`（`15.20`）は重み `0.0` の初期辺を含むため、構造上 `final_active_agents` と常に一致する。
+
+#### Stage 2: 全 10 生存代表ゲノム（20 assay）の自動遮断因果検定（無変異 300 区間再発生；始祖ベースラインは `trained`: 生存・摂取 `1747.8`、`harsh`: t=102 絶滅・摂取 `226.3`）
+
+| 系統（条件 / seed / 役割） | 検定環境 | 分類結果 | ON 摂取（生存） | 遮断 OFF 摂取（生存） | 差（ON−OFF） | 盲目進化利得（OFF−始祖） | 非ゼロセンシング辺・実ゲノム注記 |
+|---|---|---|---:|---:|---:|---:|---|
+| `long_zero_wired` s4 `dominant` | `harsh` | **`adaptive_sensing`** | **3100.2**（生存） | 1094.4（t=116 絶滅） | **+2005.8** | +868.1 | `(19→27,+0.19),(20→28,+0.21),(19→31,-0.02),(20→33,+1.0→32,+0.008)`；`bud=0` 単細胞株 |
+| `long_zero_wired` s4 `dominant` | `trained` | `neutral_hitchhiking` | 6487.3（生存） | 6359.5（生存） | +127.7 | +4611.7 | 同上 |
+| `long_zero_wired` s1 `dominant` | `harsh` | `deleterious_sensing` | 1690.6（t=187 絶滅） | 3581.9（生存） | −1891.3 | +3355.6 | `(18→25,-0.76),(19→27,+0.10),(20→28,-0.17)` 等 |
+| `long_zero_wired` s1 `dominant` | `trained` | `neutral_hitchhiking` | 4796.0（生存） | 4703.8（生存） | +92.2 | +2956.0 | 同上 |
+| `long_zero_wired` s0 `dominant` | `trained` / `harsh` | `neutral_hitchhiking` (×2) | 429.0 / 298.9（絶滅） | 437.5 / 298.1（絶滅） | −8.4 / +0.8 | −1310.3 / +71.7 | `(19→31,+0.35)` 等 |
+| `long_unconnected` s0 `dominant` | `trained` / `harsh` | `deleterious_sensing` (×2) | 4139.7 / 2371.7（生存） | 5151.8 / 3473.4（生存） | −1012.1 / −1101.7 | +3404.0 / +3247.1 | `(18→26,-0.831)`（富栄養での出芽抑制） |
+| `long_unconnected` s4 `top_sensing` | `trained` / `harsh` | `neutral` / `deleterious` | 8640.3 / 5750.2（生存） | **9332.3 / 7209.2**（生存） | −692.0 / −1458.9 | **+7584.5 / +6982.8** | `(18→26,-0.905)`（富栄養での出芽抑制） |
+| `long_unconnected` s4 `dominant` | `trained` / `harsh` | `no_active_sensing_edges` (×2) | 435.5 / 236.6（絶滅） | 435.5 / 236.6（絶滅） | 0.0 / 0.0 | −1312.3 / +10.3 | なし |
+| `long_blind` s0 `dominant` | `trained` / `harsh` | `blind_control` (×2) | **9341.3 / 8197.8**（生存） | 同左 | 0.0 | **+7593.5 / +7971.5** | なし（`reproduce` 喪失・`max_gen=0` の 56 細胞・31 結合不稔出芽コロニー） |
+| `long_blind` s1 `dominant` | `trained` / `harsh` | `blind_control` (×2) | 1356.7 / 547.7（生 / t=102 絶滅） | 同左 | 0.0 | −391.1 / +321.4 | なし |
+| `long_blind` s3 `dominant` | `trained` / `harsh` | `blind_control` (×2) | 3105.6 / 346.5（生 / t=55 絶滅） | 同左 | 0.0 | +1357.8 / +120.2 | なし |
+| `long_blind` s4 `dominant` | `trained` / `harsh` | `blind_control` (×2) | 8041.0 / 5725.6（生存） | 同左 | 0.0 | +6293.2 / +5499.3 | なし |
+
+- **観察（事実）:**
+  - **`long_zero_wired` s4 `dominant`（`agent-000731`）の遮断差と実ゲノム解剖:** 現行閾値・単一初期位相（`p0`・原点開始）の厳崖検定では、ON が 300 区間生存・摂取 `3100.2` だったのに対し OFF は区間 116 で絶滅・摂取 `1094.4`（差 `+2005.8`）となり、`adaptive_sensing` と分類された（`trained` 環境では `+2.0%` の `neutral_hitchhiking`）。ただし実ゲノム・軌道を確認すると、① `bud_gate`（node `26`）が `gaussian(bias=0.9091)` へ変異して全 300 区間 `bud=0` の完全単細胞株となっており、`(20→28,+0.209)`（`grad_y→bud_dy`）は一度も発動していない、② `(19→27,+0.190)` は `(27→29,+0.924)` 経由で単細胞の `contraction` 代謝コストを微小摂動するのみ、③ 隠れノード経路 `(20→33,+1.0)` の出力辺は `(33→32,+0.00798)`（実効重み `+0.008`）、`(19→31,-0.0228)` は `gaussian` 上の微小負重みであり、④ `t=0〜80` の軌道は ON/OFF でほぼ一致した上で `t=98〜102` の極小ボトルネック（ON 3 細胞 vs OFF 1 細胞）で生死が分岐したものであった。したがって本例は「再現可能な単一軌道上の入力遮断差」ではあるが、**方向性走化性の自律獲得とは明確に区別される**。
+  - **9×9 盤面での盲目進化と不稔出芽コロニーの出現:** Stage 1 では `long_blind` が 4/5 生存・平均摂取 `11172.1` で 3 群中最高だった。特に `long_blind` s0 は `reproduce_gate`（node `26`）が `gaussian(bias=1.0)` へ変異して **子孫 Agent 生殖を完全喪失（Stage 2 で `agent_births=0`, `max_generation=0`, `buds=994`）** し、低コストの `bud` のみで 56 細胞・31 結合（少なくとも 25 個の非連結クラスターへ断片化した単一 Agent の不稔出芽コロニー）へ拡大することで `trained=9341.3`・`harsh=8197.8` の高摂取を得た（世代交代を伴う第 10 診断の手組走化性 `5085.6`・15 世代とは異なる生存様式）。また `long_blind` の Stage 2 厳崖生存は 2/4（s0, s4 が生存、s1, s3 は絶滅）であり、一方 `long_unconnected` でも s0・s4 `top_sensing` は遮断 OFF だけで `3473〜7209` の大きな盲目適応利得を示した反面、ランダム符号の `add_connection` で生じた `(18→26, w≈-0.83〜-0.91)`（富栄養タイルでの出芽抑制）が `deleterious_sensing`（`-1012〜-1459`）として働いていた。
+- **解釈（観察との分離）と限界:**
+  - 3 群比較＋自動遮断検定＋実ゲノム解剖により、ボトルネック 3 の正体が明瞭になった：(1) 9×9 の狭い盤面＋結合輸送（`k=0.2`）下では、方向性走化性よりも「盤面両側を覆う盲目拡散や不稔出芽コロニー」への進化がはるかに速く大きな摂取利得（`+3200〜+7971`）を生む、(2) 未接続からの `add_connection` は 232 候補辺×ランダム符号ゆえに有害なセンシング辺を生みやすく、`long_zero_wired` で構造探索障壁を除いても、600 区間・9×9 の範囲では頑健な方向性走化性の自律獲得には至らなかった（s4 の `adaptive_sensing` 判定も単一初期位相での小集団ボトルネック分岐によるもの）。
+  - **代表抽出の主要制約:** 連続パラメータ変異下では `long_blind` s0（そもそも 1 Agent 生存）を除く **全 8/8 の多個体生存 run で全生存 Agent が互いに異なる `genome_hash` を持った（`survivor_count=1`, `frac=0.030〜0.063`）**。そのため `long_zero_wired` s4 を含むすべての `dominant` 代表は `-count` ではなく最大世代タイブレークによる単一個体抽出であり、集団全体の表現型代表性を測るには今後クレード単位集計や上位 $k$ 株サンプリング、および左右反転位相（`p0`/`p1`）両開始での頑健性検定が望ましい。
+- **成果物と検証:**
+  - `outputs\evolved_sensing_audit_v1\summary.json`、`arena_evolution_comparison.png`、および `stage1/`（15 run）・`stage2/`（34 run）ディレクトリ（ラベル重なり・カラーバー修正版プロットは `outputs\evolved_sensing_audit_v1_plots\ablation_causal_audit.png` / `evolved_spatial_snapshots.png`）。実験時の HEAD は `bb6bc08` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_evolved_sensing_audit.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **787 passed**（回帰なし）。
+
 
 
 
