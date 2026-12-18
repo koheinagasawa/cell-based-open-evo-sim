@@ -737,6 +737,47 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\propulsion_ecology_v2\summary.json`、`foraging_mechanism.png`、`evolution_comparison.png`、`final_spatial_snapshots.png`、`foraging_swim_animation.gif`、および全 14 run ディレクトリ。実験時の HEAD は `334cd6e` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_shared_lifecycle.py`（3 件追加、計 77 件）および `tests\test_propulsion_ecology.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **771 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第12診断: 結合介在の細胞間シグナル伝達（26 入力）と体細胞→生殖細胞リレー・進化比較
+
+**状態:** 承認済み・実行済み（全 20 run + 20 独立再実行完走・完全一致、総実行時間 `201.62s`）  
+**問い:** `SharedLifecycleWorld` へ opt-in の結合介在シグナル入力（`bond_signaling=True`, 既存 4 結合スロットごとの `tanh(other.state[2])`、計 26 入力・出力 11 不変）と遮断介入（`zero_bond_signals=True`）を追加したとき、(Part A・手組機構実証) 生殖不可の体細胞（`Profile 1`）が検知した資源勾配 `grad_x` を `state[2]` 経由で結合先の生殖細胞（`Profile 0`）へ伝え、生殖細胞が直接 `grad_x` を読まずに `nbr_signal[0]` だけで繁殖方向を操舵する個体群は、同一ゲノムのシグナル遮断対照と比べて生存・採餌・世代数に再現可能な因果差を生じるか、(Part B・記述的進化比較) 初期未接続の 26 入力始祖にパラメータ＋構造変異を与えたとき、シグナル入力（`22..25`）への新規接続や送信チャネル（`node 28 = state[2]`）への書き込み接続が自律出現・継承されるか、また 22 入力対照（`bond_signaling=False`）と生態結果に差が出るか。  
+**証拠レベル:** Part A は手組ゲノム＋シグナル遮断介入による多細胞体内リレーの因果的機構実証（進化獲得ではない）。Part B は 5 seed の記述的比較（細胞間通信の自発的進化・OEE の証拠ではなく、また `n=5` で差がないこともシグナル無効の証明ではない）。
+
+### 追加した結合シグナル契約（opt-in・既存完全互換）
+
+- **定数と入力幅の一元化（`simulation\shared_lifecycle.py`）:** `SIGNAL_INPUT_IDS = (22, 23, 24, 25)`、`SIGNAL_INPUT_SIZE = 26`、`SUPPORTED_INPUT_SIZES = (18, 22, 26)`、および `_expected_input_size(environment_sensing, bond_signaling)` を定義し、`LifecycleAgent` は `18, 22, 26` 入力・11 出力を許可する。
+- **`SharedLifecycleWorld(..., bond_signaling: bool = False, zero_bond_signals: bool = False)`:**
+  - `bool` 検証、`zero_bond_signals=True` は `bond_signaling=True` 必須、`bond_signaling=True` は `environment_sensing=True` 必須（入力幅 `18 / 22 / 26` と機能が一意対応し `SIGNAL_INPUT_IDS` が不変）、全始祖（`genome`・`second_genome`）に入力幅一致を強制する。
+  - `inputs_for(cell_id)`: 既定 `bond_signaling=False` では追加割当なしで即時 return（18 / 22 入力完全互換）。`bond_signaling=True` では既存 `neighbors` ループ（二次タイブレーク `other.birth_order` 付き決定論順）内で `relative`・`mask` と同一スロットに `math.tanh(float(other.state[2]))` を格納する（`zero_bond_signals=True` 時は長さ 26 のまま末尾 4 要素を `0.0` 固定）。
+  - **2 フェーズ同期・身体境界・有界性:** `World.step()` と `_LifecycleCell.act()` が全 Cell 評価後に一括で `next_state -> state` をコミットするため、追加バッファなしで前区間コミット済み状態のみを参照する完全な順序不変・同時更新となる。`PhysicalBond` は `_validate_state()` で同 Agent 内に閉じているため他 Agent への漏洩はなく、`tanh` によりフィードバック発散も防止される。`snapshot()` に `bond_signaling` / `zero_bond_signals` を追記。
+- **単一 kwargs 引き回しとガード付き集計（`experiments\shared_lifecycle\ecology.py`）:**
+  - `run_single_ecology` 内で共通の `exec_kwargs` を構築して本番と独立再実行へ同一引数で渡し、22 入力ゲノムの出力ノード `22..25`（`state[0..3]`）との ID 衝突を防ぐため `final_signaling_edge_agents` / `final_mean_signaling_edges` / `total_signaling_edge_births` を **`if bond_signaling:` で厳密ガード** し末尾で 1 回のみ集計する（`False` 時は常に `0`）。
+
+### 実験条件と実行結果（`outputs\bond_signaling_v2`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.bond_signaling --out-dir outputs\bond_signaling_v2 --control-steps 300 --switch-interval 40 --seeds 0,1,2,3,4 --timeout-seconds 120 --save-gif`（再実行時は別の空の出力先を指定）。
+- **共通環境:** 第 10 診断と同一の左右反転マクロ勾配（`9×9, T=40, rich=0.9, poor=0.0, capacity=2.0, d=0.10, f=0.8, max_age=40, initial_energy=6.0, energy_max=6.0, m0=0.4, k=0.2, SeparationConfig(1.5, 0.8), 300` 区間, `max_cells=64`, 1 run 上限 `timeout_seconds=120.0`）。Part A は `birth_profile=1, profile_one_reproduce_enabled=False`・無変異、Part B は `birth_profile=0, profile_one_reproduce_enabled=True`・`MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`＋`StructuralMutationConfig(0.10, 0.10, 6, 20, 1.0)`。
+- **技術的検証:** 全 20 run が `status=completed`（発散・タイムアウト 0 件）、全 20 run で独立再実行が完全一致（`all_replays_matched=True`）、総所要時間 `201.62s`、保存誤差は資源 $\le 1.71\times 10^{-12}$・Cell エネルギー $\le 5.83\times 10^{-12}$（最大 `1.705e-12` / `5.826e-12`、許容 `1e-8`）。`no_signaling_evolve`（22 入力）のシグナル接続集計は全 5 seed 厳密に `0` であり、第 10 診断の `sensing_evolve` と全 5 seed で結果完全一致。
+
+| 条件 | 設定概要 | 生存 | 平均最終 Agent / Cell | 平均累計摂取 | 平均 `birth` / `bud` | 平均最大世代（最大） | センシング辺出生 / 最終 Agent | シグナル辺出生 / 最終 Agent | 平均時間 |
+|---|---|---|---:|---:|---|---:|---|---|---:|
+| `relay_signaling_on` | Part A 手組リレー ON（26入力, `bp=1`, P1不妊, 無変異） | **5/5** | **9.00** / **17.00** | **2553.0** | 78.0 / 90.0 | **14.00**（14） | 0.00 / 9.00 | 0.00 / **9.00**（5/5） | 3.88s |
+| `relay_signaling_ablated` | Part A 同一ゲノム・結合シグナル 0 遮断（`zero_bond_signals=True`） | **0/5**（t=218） | 0.00 / 0.00 | 1093.8 | 38.0 / 44.0 | 6.00（6） | 0.00 / 0.00 | 0.00 / 0.00（0/5） | 1.59s |
+| `signaling_evolve` | Part B 26入力未接続始祖, パラメータ＋構造変異 | **1/5**（seed 4） | 2.60 / 6.00 | 1276.8 | 68.2 / 67.4 | 6.00（11） | 0.40 / 0.00 | **1.40**（3/5）/ 0.00（0/5） | 2.78s |
+| `no_signaling_evolve` | Part B 22入力未接続始祖, パラメータ＋構造変異 | **1/5**（seed 4） | 3.40 / 6.00 | 1314.5 | 78.4 / 55.2 | 7.20（16） | 1.40 / 3.20 | 0.00（0/5）/ 0.00（0/5） | 2.76s |
+
+- **観察（事実）:**
+  - **Part A（体細胞→生殖細胞リレーの因果的証明）:** 全 run で `profile1_agent_births == 0`（体細胞は一切生殖せず）。直接の `grad_x → reproduce_dx` 経路を持たない同一 26 入力ゲノムにおいて、結合シグナル ON では 300 区間生存・最終 9 Agent / 17 Cell・累計摂取 `2553.0`・第 14 世代まで反転勾配を追跡したのに対し、結合シグナルのみ 0 遮断すると区間 218 で絶滅（累計摂取 `1093.8`、第 6 世代）した（※無変異のため全 5 seed は同一の決定論的軌道）。
+  - **Part B（自律進化での送受信辺出現と非定着）:** 生存率は両群とも **1/5（seed 4 のみ生存）** で、`signaling_evolve` seed 4 は最終 13 Agent / 30 Cell（平均 `2.31` Cell/Agent）・摂取 `4754.5`・第 11 世代、`no_signaling_evolve` seed 4 は最終 17 Agent / 30 Cell・摂取 `4940.3`・第 16 世代だった。`signaling_evolve` では 3/5 seed（seed 1, 3, 4）でシグナル受信辺（`inputs 22..25`）の追加が計 7 件（seed 4 で 5 件）、送信チャネル `node 28 (state[2])` への書き込み辺追加が計 4 件出現したが、最終生存個体（t=300）には残らなかった。
+- **解釈（観察との分離）と限界:**
+  - Part A は、生殖細胞（`Profile 0`）と不妊体細胞（`Profile 1`）の間で `PhysicalBond` 越しの状態伝達が環境応答と生存に因果的効果を持つことを示した（手組機構実証であり、細胞間通信の自律進化ではない）。
+  - Part B で受信辺が最終残存しなかった点は、未接続始祖の送信チャネル `state[2]`（`node 28`）が初期値 `0.0` で無音であり、同一系統内に「送信側書き込み辺（`→ node 28`）」と「受信側読み取り辺（`inputs 22..25 →`）」の 2 段階変異が揃うまで選択圧が掛からない**送受信共進化ボトルネック**と整合する。また 26 入力と 22 入力では `add_connection` の候補辺プール数が異なる（26 vs 22 入力）点、および `n=5` の記述的比較である点に留意が必要である。
+- **成果物と検証:**
+  - `outputs\bond_signaling_v2\summary.json`、`signaling_comparison.png`、`signaling_summary.png`、`final_spatial_snapshots.png`、`bond_signaling_animation.gif`、および全 20 run ディレクトリ。実験時の HEAD は `8f44a76` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 80 件）および `tests\test_bond_signaling.py`（新規 4 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **778 passed**（回帰なし）。
+
 
 
 

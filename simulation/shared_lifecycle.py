@@ -35,6 +35,23 @@ from simulation.world import World
 BASE_INPUT_SIZE = 18
 SENSING_INPUT_IDS: tuple[int, ...] = (18, 19, 20, 21)
 SENSING_INPUT_SIZE = BASE_INPUT_SIZE + len(SENSING_INPUT_IDS)
+SIGNAL_INPUT_IDS: tuple[int, ...] = (22, 23, 24, 25)
+SIGNAL_INPUT_SIZE = SENSING_INPUT_SIZE + len(SIGNAL_INPUT_IDS)
+SUPPORTED_INPUT_SIZES: tuple[int, ...] = (
+    BASE_INPUT_SIZE,
+    SENSING_INPUT_SIZE,
+    SIGNAL_INPUT_SIZE,
+)
+
+
+def _expected_input_size(
+    environment_sensing: bool, bond_signaling: bool
+) -> int:
+    if bond_signaling:
+        return SIGNAL_INPUT_SIZE
+    if environment_sensing:
+        return SENSING_INPUT_SIZE
+    return BASE_INPUT_SIZE
 
 
 def _require_finite_real(value, name: str, *, allow_zero: bool = True) -> float:
@@ -733,11 +750,11 @@ class LifecycleAgent(Agent):
     ) -> None:
         if (
             not isinstance(genome, CPPNGenome)
-            or genome.input_size not in (BASE_INPUT_SIZE, SENSING_INPUT_SIZE)
+            or genome.input_size not in SUPPORTED_INPUT_SIZES
             or genome.output_size != 11
         ):
             raise ValueError(
-                "shared lifecycle requires a CPPN with 18 or 22 inputs and 11 outputs"
+                "shared lifecycle requires a CPPN with 18, 22, or 26 inputs and 11 outputs"
             )
         if (
             not isinstance(agent_order, Integral)
@@ -956,6 +973,8 @@ class SharedLifecycleWorld(World):
         bond_energy_transfer_rate: float = 0.0,
         environment_sensing: bool = False,
         zero_environment_inputs: bool = False,
+        bond_signaling: bool = False,
+        zero_bond_signals: bool = False,
         second_genome: CPPNGenome | None = None,
         founder_positions: (
             tuple[tuple[float, float], tuple[float, float]] | None
@@ -969,14 +988,26 @@ class SharedLifecycleWorld(World):
             raise ValueError(
                 "zero_environment_inputs requires environment_sensing=True"
             )
+        if not isinstance(bond_signaling, bool):
+            raise ValueError("bond_signaling must be a boolean")
+        if not isinstance(zero_bond_signals, bool):
+            raise ValueError("zero_bond_signals must be a boolean")
+        if zero_bond_signals and not bond_signaling:
+            raise ValueError(
+                "zero_bond_signals requires bond_signaling=True"
+            )
+        if bond_signaling and not environment_sensing:
+            raise ValueError(
+                "bond_signaling requires environment_sensing=True"
+            )
         if environment_sensing and resource_config is None:
             raise ValueError("environment_sensing requires resource_config")
         if (second_genome is None) != (founder_positions is None):
             raise ValueError(
                 "second_genome and founder_positions must be supplied together"
             )
-        expected_inputs = (
-            SENSING_INPUT_SIZE if environment_sensing else BASE_INPUT_SIZE
+        expected_inputs = _expected_input_size(
+            environment_sensing, bond_signaling
         )
         genomes = (genome,) if second_genome is None else (genome, second_genome)
         for g in genomes:
@@ -1110,6 +1141,8 @@ class SharedLifecycleWorld(World):
         self.bond_energy_transfer_rate = transfer_rate
         self.environment_sensing = environment_sensing
         self.zero_environment_inputs = zero_environment_inputs
+        self.bond_signaling = bond_signaling
+        self.zero_bond_signals = zero_bond_signals
         self.resource_grid = (
             None if resource_config is None else ResourceGrid(resource_config)
         )
@@ -1248,15 +1281,29 @@ class SharedLifecycleWorld(World):
                 other = cells[bond.first]
             else:
                 continue
-            neighbors.append((max(cell.birth_order, other.birth_order), other))
+            neighbors.append(
+                ((max(cell.birth_order, other.birth_order), other.birth_order), other)
+            )
         neighbors.sort(key=lambda pair: pair[0])
         if len(neighbors) > 4:
             raise ValueError("physical input slots exceed four")
         relative = np.zeros((4, 2))
         mask = np.zeros(4)
+        signals = (
+            np.zeros(len(SIGNAL_INPUT_IDS), dtype=float)
+            if self.bond_signaling
+            else None
+        )
+        read_signals = self.bond_signaling and not self.zero_bond_signals
         for slot, (_, other) in enumerate(neighbors):
             relative[slot] = other.position - cell.position
             mask[slot] = 1
+            if read_signals:
+                # Bonds are strictly intra-agent (enforced by _validate_state) and
+                # World.step commits next_state synchronously after all sense/act calls,
+                # so other.state[2] is always the previous-interval committed signal.
+                assert signals is not None
+                signals[slot] = math.tanh(float(other.state[2]))
         base = np.concatenate(
             (
                 cell.development_position,
@@ -1274,7 +1321,10 @@ class SharedLifecycleWorld(World):
             local, gx, gy = self.resource_grid.sense_local(cell.position)
             norm_energy = float(cell.energy) / self._energy_max
             env = np.array([local, gx, gy, norm_energy], dtype=float)
-        return np.concatenate((base, env))
+        if not self.bond_signaling:
+            return np.concatenate((base, env))
+        assert signals is not None
+        return np.concatenate((base, env, signals))
 
     def _spawn_event(
         self,
@@ -2242,6 +2292,8 @@ class SharedLifecycleWorld(World):
             ),
             "environment_sensing": self.environment_sensing,
             "zero_environment_inputs": self.zero_environment_inputs,
+            "bond_signaling": self.bond_signaling,
+            "zero_bond_signals": self.zero_bond_signals,
             "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
             "structural_mutation_config": (
                 None

@@ -33,6 +33,7 @@ from simulation.cppn import (
 from simulation.physics.inertial import InertialPhysicsConfig, PhysicsFailure
 from simulation.shared_lifecycle import (
     SENSING_INPUT_IDS,
+    SIGNAL_INPUT_IDS,
     DeathConfig,
     EnergyCostConfig,
     ResourceGridConfig,
@@ -352,6 +353,8 @@ def _execute_world(
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
     zero_environment_inputs: bool = False,
+    bond_signaling: bool = False,
+    zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
     second_genome: CPPNGenome | None = None,
@@ -377,6 +380,8 @@ def _execute_world(
         structural_mutation_config=structural_mutation_config,
         environment_sensing=environment_sensing,
         zero_environment_inputs=zero_environment_inputs,
+        bond_signaling=bond_signaling,
+        zero_bond_signals=zero_bond_signals,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -612,6 +617,8 @@ def run_single_ecology(
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
     zero_environment_inputs: bool = False,
+    bond_signaling: bool = False,
+    zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
     purpose: str | None = None,
@@ -623,29 +630,32 @@ def run_single_ecology(
             f"refusing to overwrite non-empty run output directory: {out_path}"
         )
     ensure_dir(out_path)
-    world, series, status, failure_reason, elapsed = _execute_world(
-        genome=genome,
-        seed=seed,
-        resource_config=resource_config,
-        cost_config=cost_config,
-        death_config=death_config,
-        separation_config=separation_config,
-        mutation_config=mutation_config,
-        initial_energy=initial_energy,
-        energy_max=energy_max,
-        max_cells=max_cells,
-        control_steps=control_steps,
-        timeout_seconds=timeout_seconds,
-        bond_energy_transfer_rate=bond_energy_transfer_rate,
-        birth_profile=birth_profile,
-        profile_one_reproduce_enabled=profile_one_reproduce_enabled,
-        birth_profile_mutation_prob=birth_profile_mutation_prob,
-        structural_mutation_config=structural_mutation_config,
-        environment_sensing=environment_sensing,
-        zero_environment_inputs=zero_environment_inputs,
-        physics_config=physics_config,
-        drive_off=drive_off,
-    )
+    exec_kwargs = {
+        "genome": genome,
+        "seed": seed,
+        "resource_config": resource_config,
+        "cost_config": cost_config,
+        "death_config": death_config,
+        "separation_config": separation_config,
+        "mutation_config": mutation_config,
+        "initial_energy": initial_energy,
+        "energy_max": energy_max,
+        "max_cells": max_cells,
+        "control_steps": control_steps,
+        "timeout_seconds": timeout_seconds,
+        "bond_energy_transfer_rate": bond_energy_transfer_rate,
+        "birth_profile": birth_profile,
+        "profile_one_reproduce_enabled": profile_one_reproduce_enabled,
+        "birth_profile_mutation_prob": birth_profile_mutation_prob,
+        "structural_mutation_config": structural_mutation_config,
+        "environment_sensing": environment_sensing,
+        "zero_environment_inputs": zero_environment_inputs,
+        "bond_signaling": bond_signaling,
+        "zero_bond_signals": zero_bond_signals,
+        "physics_config": physics_config,
+        "drive_off": drive_off,
+    }
+    world, series, status, failure_reason, elapsed = _execute_world(**exec_kwargs)
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
     lineage = world.agent_lineage
@@ -680,6 +690,8 @@ def run_single_ecology(
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
         "environment_sensing": bool(environment_sensing),
         "zero_environment_inputs": bool(zero_environment_inputs),
+        "bond_signaling": bool(bond_signaling),
+        "zero_bond_signals": bool(zero_bond_signals),
         "physics_config": asdict(world.physics_solver.config),
         "drive_off": bool(drive_off),
         "initial_energy": float(initial_energy),
@@ -721,29 +733,7 @@ def run_single_ecology(
     # misclassify it as a determinism mismatch by replaying against it.
     replay_exact_match: bool | None = None
     if verify_replay and failure_reason != "timeout":
-        replay_world, _, replay_status, replay_reason, _ = _execute_world(
-            genome=genome,
-            seed=seed,
-            resource_config=resource_config,
-            cost_config=cost_config,
-            death_config=death_config,
-            separation_config=separation_config,
-            mutation_config=mutation_config,
-            initial_energy=initial_energy,
-            energy_max=energy_max,
-            max_cells=max_cells,
-            control_steps=control_steps,
-            timeout_seconds=timeout_seconds,
-            bond_energy_transfer_rate=bond_energy_transfer_rate,
-            birth_profile=birth_profile,
-            profile_one_reproduce_enabled=profile_one_reproduce_enabled,
-            birth_profile_mutation_prob=birth_profile_mutation_prob,
-            structural_mutation_config=structural_mutation_config,
-            environment_sensing=environment_sensing,
-            zero_environment_inputs=zero_environment_inputs,
-            physics_config=physics_config,
-            drive_off=drive_off,
-        )
+        replay_world, _, replay_status, replay_reason, _ = _execute_world(**exec_kwargs)
         if replay_reason == "timeout":
             replay_exact_match = None
         else:
@@ -986,6 +976,33 @@ def run_single_ecology(
         final_mean_sensing_edges = 0.0
         total_sensing_edge_births = 0
 
+    # Signaling-edge stats are strictly gated on bond_signaling=True so 22-input
+    # genomes (where node IDs 22..25 are state[0..3] outputs) never record false positives.
+    if bond_signaling:
+        signaling_edge_counts = [
+            sum(1 for e in a.genome.connections if e.source in SIGNAL_INPUT_IDS)
+            for a in world.agents.values()
+        ]
+        final_signaling_edge_agents = sum(1 for c in signaling_edge_counts if c > 0)
+        final_mean_signaling_edges = (
+            float(sum(signaling_edge_counts) / len(signaling_edge_counts))
+            if signaling_edge_counts
+            else 0.0
+        )
+        total_signaling_edge_births = sum(
+            1
+            for ev in agent_birth_events
+            if isinstance(ev.get("structural_mutation"), dict)
+            and ev["structural_mutation"].get("applied")
+            and ev["structural_mutation"].get("operation") == "add"
+            and isinstance(ev["structural_mutation"].get("change"), dict)
+            and ev["structural_mutation"]["change"].get("source") in SIGNAL_INPUT_IDS
+        )
+    else:
+        final_signaling_edge_agents = 0
+        final_mean_signaling_edges = 0.0
+        total_signaling_edge_births = 0
+
     extinction_interval: int | None = None
     for idx, count in enumerate(series["cells"]):
         if count == 0.0:
@@ -1107,6 +1124,8 @@ def run_single_ecology(
         "observed_three_plus_cell_agent": max_cells_per_agent_obs >= 3,
         "environment_sensing": bool(environment_sensing),
         "zero_environment_inputs": bool(zero_environment_inputs),
+        "bond_signaling": bool(bond_signaling),
+        "zero_bond_signals": bool(zero_bond_signals),
         "physics_config": asdict(world.physics_solver.config),
         "drive_off": bool(drive_off),
         "final_com_x": final_com_x,
@@ -1117,6 +1136,9 @@ def run_single_ecology(
         "final_sensing_edge_agents": int(final_sensing_edge_agents),
         "final_mean_sensing_edges": float(final_mean_sensing_edges),
         "total_sensing_edge_births": int(total_sensing_edge_births),
+        "final_signaling_edge_agents": int(final_signaling_edge_agents),
+        "final_mean_signaling_edges": float(final_mean_signaling_edges),
+        "total_signaling_edge_births": int(total_signaling_edge_births),
         "initial_energy": float(initial_energy),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "cumulative_intake": float(cum["intake"]),

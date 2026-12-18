@@ -581,7 +581,7 @@ def test_lifecycle_agent_validation_and_membership_swap_detection():
         (),
         tuple(range(18, 26)),
     )
-    with pytest.raises(ValueError, match="18 or 22 inputs and 11 outputs"):
+    with pytest.raises(ValueError, match="18, 22, or 26 inputs and 11 outputs"):
         LifecycleAgent(eight_out)
 
     g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(0.0, 1.0))
@@ -3837,7 +3837,7 @@ def test_environment_sensing_validation():
     g20 = CPPNGenome(
         20, 11, tuple(NodeGene(20 + i, "identity", 0.0) for i in range(11)), (), tuple(range(20, 31))
     )
-    with pytest.raises(ValueError, match="18 or 22"):
+    with pytest.raises(ValueError, match="18, 22, or 26"):
         LifecycleAgent(g20)
 
 
@@ -4118,6 +4118,257 @@ def test_shared_lifecycle_physics_config_explicit_drag_stability_failure():
         e["event"] == "failure" and e["reason"] == "drag_stability_limit"
         for e in w.events
     )
+
+
+def _make_26_input_genome(
+    *,
+    state_biases=(0.0, 0.0, 0.0, 0.0),
+    bud_gate=0.0,
+    bud_direction=(1.0, 0.0),
+    contraction=0.0,
+    reproduce_gate=0.0,
+    reproduce_direction=(0.0, 1.0),
+    connections=(),
+) -> CPPNGenome:
+    biases = [
+        *state_biases,
+        bud_gate,
+        *bud_direction,
+        contraction,
+        reproduce_gate,
+        *reproduce_direction,
+    ]
+    nodes = tuple(NodeGene(26 + i, "identity", b) for i, b in enumerate(biases))
+    return CPPNGenome(26, 11, nodes, tuple(connections), tuple(range(26, 37)))
+
+
+def test_bond_signaling_validation():
+    g18 = make_lifecycle_genome(reproduce_gate=1.0)
+    g22 = _make_22_input_genome(reproduce_gate=1.0)
+    g26 = _make_26_input_genome(reproduce_gate=1.0)
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5,
+    )
+
+    with pytest.raises(ValueError, match="bond_signaling"):
+        SharedLifecycleWorld(
+            g26.copy(), resource_config=res_cfg, environment_sensing=True, bond_signaling=1  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="zero_bond_signals"):
+        SharedLifecycleWorld(
+            g26.copy(), resource_config=res_cfg, environment_sensing=True,
+            bond_signaling=True, zero_bond_signals=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="zero_bond_signals"):
+        SharedLifecycleWorld(
+            g22.copy(), resource_config=res_cfg, environment_sensing=True, zero_bond_signals=True
+        )
+    with pytest.raises(ValueError, match="bond_signaling requires environment_sensing"):
+        SharedLifecycleWorld(
+            g26.copy(), resource_config=res_cfg, environment_sensing=False, bond_signaling=True
+        )
+    # Cross-reject mismatched widths on both primary founder and second_genome.
+    with pytest.raises(ValueError, match="22 inputs"):
+        SharedLifecycleWorld(
+            g26.copy(), resource_config=res_cfg, environment_sensing=True, bond_signaling=False
+        )
+    with pytest.raises(ValueError, match="26 inputs"):
+        SharedLifecycleWorld(
+            g22.copy(), resource_config=res_cfg, environment_sensing=True, bond_signaling=True
+        )
+    with pytest.raises(ValueError, match="18 inputs"):
+        SharedLifecycleWorld(g26.copy(), resource_config=res_cfg)
+    with pytest.raises(ValueError, match="26 inputs"):
+        SharedLifecycleWorld(
+            g26.copy(),
+            second_genome=g22.copy(),
+            founder_positions=((-1.0, 0.0), (1.0, 0.0)),
+            resource_config=res_cfg,
+            environment_sensing=True,
+            bond_signaling=True,
+        )
+
+
+def test_bond_signaling_two_phase_sync_order_invariance_tanh_and_intra_agent_boundary():
+    import math
+
+    res_cfg = ResourceGridConfig(
+        width=7, height=7, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.2, max_intake_per_cell=1.5, initial_fill=0.5,
+    )
+    # 1) Build 3-cell star around c0 (c0 -- c1 at +x, c0 -- c2 at +y).
+    # First bud c1 along (+1, 0), then bud c2 along (0, +1).
+    g_bud_x = _make_26_input_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    w = SharedLifecycleWorld(
+        g_bud_x.copy(), seed=0, initial_energy=20.0, energy_max=20.0,
+        resource_config=res_cfg, environment_sensing=True, bond_signaling=True,
+    )
+    w.step()  # c0 -- c1
+    g_bud_y = _make_26_input_genome(
+        bud_gate=0.0, bud_direction=(0.0, 1.0),
+        # Only c0 (dev_x=0) buds c2: bias +1 - 2*dev_x -> +1 at c0, -1 at c1
+        connections=(ConnectionGene(0, 30, -2.0),),
+    )
+    # Adjust node 30 bias to 1.0 so c0 buds and c1 does not.
+    nodes_y = list(g_bud_y.nodes)
+    nodes_y[4] = NodeGene(30, "identity", 1.0)
+    g_bud_y = CPPNGenome(26, 11, tuple(nodes_y), g_bud_y.connections, g_bud_y.output_ids)
+    w.root_agent.genome = g_bud_y
+    for c in w.cells:
+        c.genome = g_bud_y
+    w.step()  # 3-cell star: c0 -- c1, c0 -- c2
+    assert len(w.cells) == 3
+
+    # Assign distinct state[2] values: c0=0.0, c1=+3.0, c2=-1.5.
+    c0, c1, c2 = w.cells
+    c0.state[2] = 0.0
+    c1.state[2] = 3.0
+    c2.state[2] = -1.5
+
+    inp_c0 = w.inputs_for(c0.id)
+    assert inp_c0.shape == (26,)
+    # Slots 0 and 1 occupied (c1 at slot 0, c2 at slot 1); slots 2 and 3 empty.
+    np.testing.assert_array_equal(inp_c0[14:18], [1.0, 1.0, 0.0, 0.0])
+    np.testing.assert_allclose(
+        inp_c0[22:26], [math.tanh(3.0), math.tanh(-1.5), 0.0, 0.0], atol=1e-12
+    )
+    # Check signals[k] matches relative[k] neighbor and is 0 whenever mask[k] == 0.
+    assert inp_c0[6] > 0.5 and inp_c0[22] == pytest.approx(math.tanh(3.0))
+    assert inp_c0[9] > 0.5 and inp_c0[23] == pytest.approx(math.tanh(-1.5))
+    assert inp_c0[24] == 0.0 and inp_c0[25] == 0.0
+
+    # Reversing bonds and cells list order must not change inputs_for.
+    w.physics_solver.bonds = tuple(reversed(w.physics_solver.bonds))
+    w.cells.reverse()
+    np.testing.assert_array_equal(w.inputs_for(c0.id), inp_c0)
+    w.cells.sort(key=lambda c: c.birth_order)
+
+    # 2) Strict two-phase timing: same-tick state[2] write is NOT visible until next tick.
+    # Reset states to 0; wire genome so c1 (dev_x=1) writes state[2]=+3.0 and c0 copies
+    # nbr_signal[0] (input 22) into state[3] (output 3, node 29).
+    for c in w.cells:
+        c.state[...] = 0.0
+    g_sync = _make_26_input_genome(
+        connections=(
+            ConnectionGene(0, 28, 3.0),   # state[2] = 3.0 * dev_x -> c1 writes +3.0
+            ConnectionGene(22, 29, 1.0),  # state[3] = nbr_signal[0]
+        )
+    )
+    w.root_agent.genome = g_sync
+    for c in w.cells:
+        c.genome = g_sync
+    w.step()
+    # After tick 1: c1 now has state[2]=+3.0, but c0 saw c1's OLD state[2]=0.0 during tick 1!
+    assert c1.state[2] == pytest.approx(3.0)
+    assert c0.state[3] == pytest.approx(0.0)
+    w.step()
+    # After tick 2: c0 received math.tanh(3.0) from c1's committed tick-1 state[2]!
+    assert c0.state[3] == pytest.approx(math.tanh(3.0), abs=1e-12)
+
+    # 3) zero_bond_signals=True returns length 26, identical prefix [:22], exact zeros [22:].
+    w.zero_bond_signals = True
+    inp_zero = w.inputs_for(c0.id)
+    w.zero_bond_signals = False
+    inp_live = w.inputs_for(c0.id)
+    assert inp_zero.shape == (26,)
+    np.testing.assert_array_equal(inp_zero[:22], inp_live[:22])
+    np.testing.assert_array_equal(inp_zero[22:], [0.0, 0.0, 0.0, 0.0])
+    assert inp_live[22] == pytest.approx(math.tanh(3.0), abs=1e-12)
+
+    # 4) Strict intra-agent boundary: two adjacent bonded 2-cell agents never leak signals.
+    g_a0 = _make_26_input_genome(
+        state_biases=(0.0, 0.0, 2.0, 0.0),
+        bud_gate=1.0,
+        bud_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 30, -1.0),),
+    )
+    g_a1 = _make_26_input_genome(
+        state_biases=(0.0, 0.0, -2.0, 0.0),
+        bud_gate=1.0,
+        bud_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 30, -1.0),),
+    )
+    w_pair = SharedLifecycleWorld(
+        g_a0,
+        second_genome=g_a1,
+        founder_positions=((-0.6, 0.0), (0.6, 0.0)),
+        seed=0,
+        initial_energy=20.0,
+        energy_max=20.0,
+        resource_config=res_cfg,
+        environment_sensing=True,
+        bond_signaling=True,
+    )
+    w_pair.step()  # Each agent buds 1 bonded partner -> 4 cells total, 2 distinct agents
+    w_pair.step()  # All cells have committed their own agent's state[2] (+2 vs -2)
+    assert len(w_pair.agents) == 2 and len(w_pair.cells) == 4
+    a0_id, a1_id = sorted(w_pair.agents)
+    for cell in w_pair.agents[a0_id].cells:
+        inp = w_pair.inputs_for(cell.id)
+        assert inp[14] == 1.0 and inp[15] == 0.0
+        assert inp[22] == pytest.approx(math.tanh(2.0), abs=1e-12)
+        np.testing.assert_array_equal(inp[23:26], [0.0, 0.0, 0.0])
+    for cell in w_pair.agents[a1_id].cells:
+        inp = w_pair.inputs_for(cell.id)
+        assert inp[14] == 1.0 and inp[15] == 0.0
+        assert inp[22] == pytest.approx(math.tanh(-2.0), abs=1e-12)
+        np.testing.assert_array_equal(inp[23:26], [0.0, 0.0, 0.0])
+
+
+def test_bond_signaling_26_input_mutation_inheritance_and_replay():
+    from simulation.shared_lifecycle import _expected_input_size
+
+    g26 = _make_26_input_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 30, -1.0),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=0.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+    mut_cfg = MutationConfig(0.3, 0.3, 0.05, 0.15, 0.15)
+    struct_cfg = StructuralMutationConfig(0.3, 0.3, 6, 20, 1.0)
+    expected = _expected_input_size(True, True)
+    assert expected == 26
+
+    for zero_flag in (False, True):
+        def run_one():
+            w = SharedLifecycleWorld(
+                g26.copy(),
+                seed=19,
+                initial_energy=6.0,
+                energy_max=8.0,
+                max_cells=32,
+                resource_config=res_cfg,
+                cost_config=cost_cfg,
+                death_config=DeathConfig(kill_at_zero_energy=True, max_age=20),
+                separation_config=SeparationConfig(distance=1.5, speed=0.8),
+                mutation_config=mut_cfg,
+                structural_mutation_config=struct_cfg,
+                environment_sensing=True,
+                bond_signaling=True,
+                zero_bond_signals=zero_flag,
+            )
+            for _ in range(8):
+                w.step()
+            return w
+
+        wa, wb = run_one(), run_one()
+        assert wa.snapshot() == wb.snapshot()
+        assert wa.events == wb.events
+        assert wa.balance_history == wb.balance_history
+        assert wa.snapshot()["bond_signaling"] is True
+        assert wa.snapshot()["zero_bond_signals"] is zero_flag
+        assert len(wa.agent_lineage) >= 2
+        assert all(a.genome.input_size == expected for a in wa.agents.values())
+        assert_balance_conservation(wa)
 
 
 
