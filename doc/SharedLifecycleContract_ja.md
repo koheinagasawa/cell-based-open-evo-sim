@@ -570,6 +570,44 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\structural_evolution_v1\summary.json`、`structural_comparison.png`、`structural_summary.png`、および全 25 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `d0951c5` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_cppn_mutation.py`（4 件追加）、`tests\test_shared_lifecycle.py`（3 件追加、計 65 件）、`tests\test_structural_evolution.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **742 passed**（回帰なし）。
 
+---
+
+## 長期ブランチ第8診断: 死骸エネルギーの局所資源還元と環境改変
+
+**状態:** 承認済み・実行済み（全 20 run + 20 独立再実行完走・完全一致）  
+**問い:** 寿命死（`max_age=40`）と周期反転市松（`switch_interval=20`, `k=0.2`）を持つ共有有限環境において、死亡時の残存内部エネルギーの一定割合（`corpse_return_fraction=0.8`）を死亡位置の資源タイルへ局所還元する世界法則を opt-in 追加したとき、単細胞始祖・多細胞始祖それぞれの生存率、世代数、累計摂取、空間分布、および両型の生態差は還元なし対照（`0.0`）と比べてどう変化するか。  
+**証拠レベル:** 複数 seed（5 seeds）での死骸還元（局所環境改変）機構の数値保存確認と生態応答比較（餓死時の構造バイオマス還元、排泄・土壌再生率変化、物質多様性、混在競争、OEE の証拠ではない）。
+
+### 追加した死骸還元契約（opt-in・既存完全互換）
+
+- **`DeathConfig.corpse_return_fraction: float = 0.0`:** `bool` 不可・有限実数 `[0.0, 1.0]` を検証。`SharedLifecycleWorld.__init__` で `corpse_return_fraction > 0.0` かつ `resource_config is None` は `ValueError` で拒否する。既定 `0.0` では `deposit_batch` を一切呼ばず既存全経路と完全互換。
+- **順序不変の局所堆積（`_proportional_shares` / `ResourceGrid.deposit_batch`）:** 既存 `ResourceGrid.harvest` の比例配分＋`nextafter` ガード算術を `_proportional_shares(requests, limit)` へ共通抽出し、`deposit_batch` で共有する。死亡細胞群をタイル座標順・タイル内 `cell_id` 順で処理し、`after = min(capacity, before + sum(shares))`、実増分 `actual = after - before` により `0 <= amounts <= capacity` を厳密保証する。満杯タイルでの容量超過分およびグリッド外死亡分は散逸する。
+- **更新順・収支保存則・独立クロスチェック:** 更新順は従来通り `Control` → `Physics` → `Intake` → `Bond Transfer` → `Metabolism` → `Death & Cleanup`（ここで還元） → `Spawn finalization` → `Regeneration` とし、満杯タイルでの超過分は `Regeneration` 前に散逸する。`_apply_deaths() -> tuple[float, float]` が `_cumulative_totals["death_energy_lost"]` と `["corpse_energy_returned"]` の双方を更新し、各 `cell_death` イベントに実還元量 `corpse_energy_returned`、`balance_history` に `corpse_energy_returned`、`snapshot()` に `corpse_return_fraction`、`ecology.py` の `METRIC_COLUMNS` に `corpse_energy_returned` / `cumulative_corpse_energy_returned` を追記した。資源収支式は `(resource_after - resource_before) == regenerated - intake + corpse_energy_returned` とし、区間・累計の誤差 $\le 10^{-8}$ および `sum(cell_death["corpse_energy_returned"]) == cumulative_balance["corpse_energy_returned"]` を検証する。
+
+### 実験条件と実行結果（`outputs\corpse_recycling_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.corpse_recycling --out-dir outputs\corpse_recycling_v1 --control-steps 300 --switch-interval 20 --max-age 40 --corpse-return-fraction 0.8 --seeds 0,1,2,3,4 --timeout-seconds 120`（再実行時は別の空の出力先を指定）。
+- **共通条件:** 反転市松 `9×9`（`capacity=2.0`, `rich=0.9`, `poor=0.0`, `switch_interval=20`, `max_intake=1.5`, `initial_fill=1.0`）、`initial_energy=6.0`, `energy_max=6.0`, `k=0.2`, `m0=0.4`, `contraction_cost_rate=0.2`, `bud_cost=1.0`, `reproduce_cost=2.0`, `reproduce_min_energy=4.0`, `DeathConfig(kill_at_zero_energy=True, max_age=40, ...)`, `SeparationConfig(1.5, 0.8)`, `birth_profile=0`, `profile_one_reproduce_enabled=True`, `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`, `seeds=(0,1,2,3,4)`, `300` 制御区間, `max_cells=64`, `timeout_seconds=120.0`（運用保護のみ）。
+- **技術的検証:** 全 20 run が `status=completed`（発散・タイムアウト 0 件）、全 20 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源 $\le 4.66\times 10^{-13}$・Cell エネルギー $\le 7.00\times 10^{-13}$（許容 `1e-8`）、`cell_death` 合計クロスチェック全件通過。
+
+| 条件 | 始祖 / `f` | 生存 | 絶滅区間（5 seeds） | 平均累計摂取 | 平均死亡損失 | 平均死骸還元（実効効率） | 平均 `birth` / `bud` / `death` | 平均最大世代（最大） |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| `unicell_no_corpse` | 単細胞 / `0.0` | **0/5** | 53, 61, 104, 52, 148 | 190.7 | 12.2 | 0.0（0.0%） | 21.8 / 1.4 / 24.2 | 4.60（6） |
+| `unicell_corpse_return` | 単細胞 / `0.8` | **0/5** | 53, 61, 104, **54**, 148 | 191.5 | 12.2 | **5.8**（47.7%） | 21.8 / 1.4 / 24.2 | 4.60（6） |
+| `multicell_no_corpse` | 多細胞 / `0.0` | **0/5** | 84, 173, 114, 89, 67 | 277.2 | 26.6 | 0.0（0.0%） | 7.6 / 12.2 / 20.8 | 2.60（3） |
+| `multicell_corpse_return` | 多細胞 / `0.8` | **0/5** | 84, 173, 114, 89, 67 | **279.5** | 26.6 | **16.0**（60.2%） | 7.6 / **12.8** / 21.4 | 2.60（3） |
+
+- **観察（事実）:**
+  - **反転市松＋`max_age=40` 下での全滅:** 第 4 診断（`max_age=None`）で 5/5 生存した多細胞を含め、寿命死 `max_age=40` を課した本条件では全 4 条件・全 20 run が区間 52〜173 で絶滅した（生存 0/5 × 4）。
+  - **局所資源在庫の増加と限定的な再摂取:** 死骸還元あり条件では、区間 40 の最初の寿命死以降、多細胞で平均 `16.0`（最大 `27.4`, 実効効率 `60.2%`）・単細胞で平均 `5.8`（最大 `9.0`, 実効効率 `47.7%`）が死亡位置の資源タイルへ還元され、グリッド総資源量が明確に上昇した（`corpse_comparison.png` 第 2・第 4 パネル）。多細胞では 3/5 seed（seed 1, 3, 4）で累計摂取が `+3.4〜+4.0` 増加して各 `+1` 回の追加 `bud` が起き、単細胞でも seed 1 (`+2.0`)・seed 3 (`+2.0`, 絶滅 `52→54`) で再摂取が起きたが、絶滅回避や世代数増加には至らなかった。
+- **解釈（観察との分離）と限界:**
+  - 死骸還元自体は厳密な保存則の下で機能し、死亡タイルの資源在庫を書き換えた。一方、(1) `f=0.8` による固定散逸 20% に加え、`capacity=2.0` 頭打ち（およびグリッド外死亡分）による `death_energy_lost` 比約 20〜32%（還元要求量の約 25〜40%）の超過散逸で計 40〜52% が散逸したこと、(2) `reproduce` 時の物理分離（`distance=1.5`）と自律移動手段の欠如により、子孫が親の死骸タイルへ移動して採餌できないこと、(3) 資源の空間拡散がないこと、の 3 点が重なり、局所還元だけでは `max_age=40`＋反転市松の絶滅を防げなかったと考えられる。
+  - 残存内部エネルギーの 1 タイル局所還元のみを評価した結果であり、餓死時の構造バイオマス還元、空間拡散（Field）、土壌による再生率変化、能動移動との組み合わせ、より緩やかな寿命条件での効果は未検証である。
+- **成果物と検証:**
+  - `outputs\corpse_recycling_v1\summary.json`、`corpse_comparison.png`、`corpse_summary.png`、`final_spatial_snapshots.png`、および全 20 run ディレクトリ（各 `metadata.json`, `metrics.csv/.npz`, `events.json`, `lineage.json`, `final_snapshot.json`）。実験時の HEAD は `943ec8f` で未コミットの実装を含む（対象ソース SHA-256 と環境は `summary.json` と各 `metadata.json` に記録）。
+  - `tests\test_shared_lifecycle.py`（3 件追加、計 68 件）および `tests\test_corpse_recycling.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **747 passed**（回帰なし）。
+
+
 
 
 

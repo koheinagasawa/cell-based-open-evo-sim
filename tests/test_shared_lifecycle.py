@@ -1,3 +1,5 @@
+from itertools import permutations
+
 import numpy as np
 import pytest
 
@@ -597,9 +599,12 @@ def test_lifecycle_agent_validation_and_membership_swap_detection():
 def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
     """Verify exact per-interval and cumulative resource/energy conservation."""
     for entry in world.balance_history:
+        corpse_ret = entry.get("corpse_energy_returned", 0.0)
+        death_lost = entry.get("death_energy_lost", 0.0)
+        assert -1e-12 <= corpse_ret <= death_lost + 1e-12
         res_delta = entry["resource_after"] - entry["resource_before"]
         assert res_delta == pytest.approx(
-            entry["regenerated"] - entry["intake"], abs=1e-9
+            entry["regenerated"] - entry["intake"] + corpse_ret, abs=1e-9
         )
         cell_delta = entry["cell_energy_after"] - entry["cell_energy_before"]
         expected_cell_delta = (
@@ -608,13 +613,14 @@ def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
             - entry["action_paid"]
             - entry["bud_cost_paid"]
             - entry["reproduce_cost_paid"]
-            - entry.get("death_energy_lost", 0.0)
+            - death_lost
         )
         assert cell_delta == pytest.approx(expected_cell_delta, abs=1e-9)
 
     cum = world.cumulative_balance
+    cum_corpse = cum.get("corpse_energy_returned", 0.0)
     assert (cum["current_resource"] - cum["initial_resource"]) == pytest.approx(
-        cum["regenerated"] - cum["intake"], abs=1e-9
+        cum["regenerated"] - cum["intake"] + cum_corpse, abs=1e-9
     )
     assert (cum["current_cell_energy"] - cum["initial_energy"]) == pytest.approx(
         cum["intake"]
@@ -625,6 +631,12 @@ def assert_balance_conservation(world: SharedLifecycleWorld) -> None:
         - cum.get("death_energy_lost", 0.0),
         abs=1e-9,
     )
+    event_corpse_sum = sum(
+        float(e.get("corpse_energy_returned", 0.0))
+        for e in world.events
+        if e["event"] == "cell_death"
+    )
+    assert event_corpse_sum == pytest.approx(cum_corpse, abs=1e-9)
 
 
 def test_resource_grid_and_cost_config_validation():
@@ -3306,6 +3318,234 @@ def test_structural_mutation_zero_probs_compatibility_and_determinism():
     assert w_a.balance_history == w_b.balance_history
     assert w_a.agent_lineage == w_b.agent_lineage
     assert_balance_conservation(w_a)
+
+
+def test_corpse_return_validation():
+    for bad in (True, False, -0.01, 1.01, float("nan"), float("inf"), "0.5"):
+        with pytest.raises(ValueError, match="corpse_return_fraction"):
+            DeathConfig(corpse_return_fraction=bad)  # type: ignore[arg-type]
+
+    g = make_lifecycle_genome()
+    with pytest.raises(ValueError, match="corpse_return_fraction"):
+        SharedLifecycleWorld(
+            g.copy(),
+            resource_config=None,
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=5, corpse_return_fraction=0.5),
+        )
+
+
+def test_resource_grid_deposit_batch_order_invariance_overflow_and_off_grid():
+    cfg = ResourceGridConfig(
+        width=3,
+        height=3,
+        cell_size=1.0,
+        capacity=1.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.0,
+        initial_fill=0.7,
+    )
+    items = [
+        ("cell-000000", (0.0, 0.0), 0.1),
+        ("cell-000001", (0.0, 0.0), 0.2),
+        ("cell-000002", (0.0, 0.0), 0.3),
+    ]
+    ref_amounts = None
+    ref_total = None
+    ref_per_cell = None
+    for perm in permutations(items):
+        grid = ResourceGrid(cfg)
+        total, per_cell = grid.deposit_batch(perm)
+        grid.validate()
+        assert float(np.max(grid.amounts)) <= cfg.capacity
+        assert total == pytest.approx(0.3, abs=1e-12)
+        assert sum(per_cell.values()) == pytest.approx(total, abs=1e-12)
+        if ref_amounts is None:
+            ref_amounts = grid.amounts.copy()
+            ref_total = total
+            ref_per_cell = per_cell
+        else:
+            assert np.array_equal(grid.amounts, ref_amounts)
+            assert total == ref_total
+            assert per_cell == ref_per_cell
+
+    # Full tile overflows completely (0 deposited), off-grid deposits 0, empty deposits 0.
+    full_grid = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=1.0, regen_per_interval=0.0,
+            max_intake_per_cell=1.0, initial_fill=1.0,
+        )
+    )
+    total_full, per_full = full_grid.deposit_batch([("cell-0", (0.0, 0.0), 0.8)])
+    assert total_full == 0.0
+    assert per_full == {"cell-0": 0.0}
+
+    empty_grid = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0, regen_per_interval=0.0,
+            max_intake_per_cell=1.0, initial_fill=0.0,
+        )
+    )
+    total_off, per_off = empty_grid.deposit_batch([("cell-off", (50.0, -50.0), 1.5)])
+    assert total_off == 0.0
+    assert per_off == {"cell-off": 0.0}
+    assert empty_grid.total_resource == 0.0
+    assert empty_grid.deposit_batch([]) == (0.0, {})
+
+    # Duplicate cell_id is explicitly rejected.
+    with pytest.raises(ValueError, match="duplicate cell_id"):
+        empty_grid.deposit_batch([("cell-dup", (0.0, 0.0), 0.1), ("cell-dup", (0.0, 0.0), 0.2)])
+
+    # Upward float-rounding guard: actual deposit never exceeds requested amount.
+    large_grid = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=1e5, regen_per_interval=0.0,
+            max_intake_per_cell=1.0, initial_fill=0.5,
+        )
+    )
+    req_tiny = 5.0e-12
+    dep_tiny, per_tiny = large_grid.deposit_batch([("cell-tiny", (0.0, 0.0), req_tiny)])
+    assert 0.0 <= dep_tiny <= req_tiny
+    assert sum(per_tiny.values()) == pytest.approx(dep_tiny, abs=1e-15)
+
+
+def test_corpse_return_lifespan_starvation_intake_zero_skip_and_determinism(monkeypatch):
+    # 1) Lifespan death returns exact 0.8 * lost on depleted tile (with no-death interval 0 first).
+    g_idle = make_lifecycle_genome()
+    depleted_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=4.0, regen_per_interval=0.0,
+        max_intake_per_cell=1.5, initial_fill=0.0,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+    )
+    w_life = SharedLifecycleWorld(
+        g_idle.copy(),
+        seed=0,
+        initial_energy=3.0,
+        energy_max=6.0,
+        resource_config=depleted_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=2, corpse_return_fraction=0.8),
+    )
+    w_life.step()  # age becomes 1 -> no deaths (tests early return (0.0, 0.0))
+    assert w_life.balance_history[-1]["death_energy_lost"] == 0.0
+    assert w_life.balance_history[-1]["corpse_energy_returned"] == 0.0
+    w_life.step()  # age becomes 2 -> lifespan death with remaining energy 3.0 - 0.8 = 2.2
+    deaths = events_by(w_life, "cell_death")
+    assert len(deaths) == 1
+    expected_lost = 2.2
+    expected_ret = 0.8 * expected_lost
+    assert deaths[0]["energy_lost"] == pytest.approx(expected_lost)
+    assert deaths[0]["corpse_energy_returned"] == pytest.approx(expected_ret)
+    assert w_life.balance_history[-1]["corpse_energy_returned"] == pytest.approx(expected_ret)
+    assert w_life.resource_grid.total_resource == pytest.approx(expected_ret)
+    assert w_life.snapshot()["corpse_return_fraction"] == 0.8
+    assert_balance_conservation(w_life)
+
+    # 2) Corpse energy deposited by a dying parent feeds a surviving cell on the next interval.
+    g_bud = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(0.2, 0.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    w_feed = SharedLifecycleWorld(
+        g_bud.copy(),
+        seed=1,
+        initial_energy=6.0,
+        energy_max=6.0,
+        resource_config=ResourceGridConfig(
+            width=5, height=5, cell_size=3.0, capacity=4.0, regen_per_interval=0.0,
+            max_intake_per_cell=1.5, initial_fill=0.0,
+        ),
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=2, corpse_return_fraction=0.8),
+        bond_energy_transfer_rate=0.0,
+    )
+    w_feed.step()  # parent (age 1) buds child at distance 1.0 -> same center tile (cell_size=3.0)
+    assert len(w_feed.cells) == 2
+    w_feed.step()  # parent reaches age 2 and dies on center tile, depositing corpse energy
+    assert w_feed.balance_history[-1]["corpse_energy_returned"] > 0.0
+    assert len(w_feed.cells) == 1
+    w_feed.step()  # next interval: surviving child harvests from corpse deposit (regen=0)
+    assert w_feed.balance_history[-1]["intake"] > 0.0
+    assert_balance_conservation(w_feed)
+
+    # 3) Starvation death (energy == 0.0) returns 0.0 even when corpse_return_fraction == 0.8.
+    w_starve = SharedLifecycleWorld(
+        g_idle.copy(),
+        seed=2,
+        initial_energy=0.2,
+        energy_max=6.0,
+        resource_config=depleted_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=None, corpse_return_fraction=0.8),
+    )
+    w_starve.step()
+    starve_deaths = events_by(w_starve, "cell_death")
+    assert len(starve_deaths) == 1
+    assert starve_deaths[0]["energy_lost"] == 0.0
+    assert starve_deaths[0]["corpse_energy_returned"] == 0.0
+    assert w_starve.resource_grid.total_resource == 0.0
+    assert_balance_conservation(w_starve)
+
+    # 4) corpse_return_fraction == 0.0 never invokes ResourceGrid.deposit_batch.
+    def _fail_deposit(*args, **kwargs):
+        raise AssertionError("deposit_batch must not be called when corpse_return_fraction == 0.0")
+
+    monkeypatch.setattr(ResourceGrid, "deposit_batch", _fail_deposit)
+    w_zero = SharedLifecycleWorld(
+        g_idle.copy(),
+        seed=3,
+        initial_energy=3.0,
+        energy_max=6.0,
+        resource_config=depleted_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=1, corpse_return_fraction=0.0),
+    )
+    w_zero.step()
+    zero_deaths = events_by(w_zero, "cell_death")
+    assert len(zero_deaths) == 1
+    assert zero_deaths[0]["corpse_energy_returned"] == 0.0
+    assert_balance_conservation(w_zero)
+    monkeypatch.undo()
+
+    # 5) Independent worlds with corpse return replay deterministically.
+    g_rep = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(14, 22, -1.0),),
+    )
+    res_rep = ResourceGridConfig(
+        width=7, height=7, cell_size=1.0, capacity=2.0, regen_per_interval=0.45,
+        max_intake_per_cell=1.5, initial_fill=1.0,
+    )
+
+    def run_det():
+        w = SharedLifecycleWorld(
+            g_rep.copy(),
+            seed=17,
+            initial_energy=6.0,
+            energy_max=6.0,
+            max_cells=32,
+            resource_config=res_rep,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=4, corpse_return_fraction=0.8),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            bond_energy_transfer_rate=0.2,
+        )
+        for _ in range(10):
+            w.step()
+        return w
+
+    w_a, w_b = run_det(), run_det()
+    assert w_a.snapshot() == w_b.snapshot()
+    assert w_a.events == w_b.events
+    assert w_a.balance_history == w_b.balance_history
+    assert w_a.cumulative_balance["corpse_energy_returned"] > 0.0
+    assert_balance_conservation(w_a)
+
 
 
 

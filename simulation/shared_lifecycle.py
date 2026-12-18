@@ -99,6 +99,26 @@ def _copy_structural_record(record: dict | None) -> dict | None:
     }
 
 
+def _proportional_shares(requests: Sequence[float], limit: float) -> list[float]:
+    """Allocate up to `limit` proportionally without floating-point overshoot."""
+    total_request = float(sum(requests))
+    if limit <= 0.0 or total_request <= 0.0:
+        return [0.0 for _ in requests]
+    if limit >= total_request:
+        return [float(r) for r in requests]
+    ratio = limit / total_request
+    shares = [float(r) * ratio for r in requests]
+    share_sum = float(sum(shares))
+    if share_sum > limit and share_sum > 0.0:
+        scale = limit / share_sum
+        shares = [s * scale for s in shares]
+    while float(sum(shares)) > limit:
+        shares = [
+            float(np.nextafter(s, 0.0)) if s > 0.0 else 0.0 for s in shares
+        ]
+    return shares
+
+
 def _validate_regen_map_2d(
     raw, *, height: int, width: int, name: str
 ) -> tuple[tuple[float, ...], ...]:
@@ -301,19 +321,7 @@ class ResourceGrid:
                     per_cell[c.id] = 0.0
                 continue
 
-            if available >= total_demand:
-                shares = demands
-            else:
-                ratio = available / total_demand
-                shares = [d * ratio for d in demands]
-                share_sum = float(sum(shares))
-                if share_sum > available and share_sum > 0.0:
-                    scale = available / share_sum
-                    shares = [s * scale for s in shares]
-                while float(sum(shares)) > available:
-                    shares = [
-                        float(np.nextafter(s, 0.0)) if s > 0.0 else 0.0 for s in shares
-                    ]
+            shares = _proportional_shares(demands, available)
 
             tile_taken = 0.0
             for c, share in zip(occupants, shares):
@@ -335,6 +343,55 @@ class ResourceGrid:
             total_taken += tile_taken
 
         return float(total_taken), per_cell
+
+    def deposit_batch(
+        self, deposits: Sequence[tuple[str, Sequence[float], float]]
+    ) -> tuple[float, dict[str, float]]:
+        """Deposit requested resource amounts into occupying tiles order-invariantly.
+
+        Multiple deposits on the same tile split available capacity proportionally
+        in canonical cell-ID order; off-grid and over-capacity amounts dissipate.
+        """
+        per_cell: dict[str, float] = {}
+        seen_ids: set[str] = set()
+        buckets: dict[tuple[int, int], list[tuple[str, float]]] = {}
+        for cell_id, position, requested in deposits:
+            if cell_id in seen_ids:
+                raise ValueError(f"duplicate cell_id in deposit_batch: {cell_id}")
+            seen_ids.add(cell_id)
+            req = _require_finite_real(requested, "deposit amount")
+            idx = self.tile_index(position)
+            if idx is None or req <= 0.0:
+                per_cell[cell_id] = 0.0
+            else:
+                buckets.setdefault(idx, []).append((cell_id, req))
+
+        total_deposited = 0.0
+        for idx in sorted(buckets):
+            iy, ix = idx
+            entries = sorted(buckets[idx], key=lambda item: item[0])
+            reqs = [req for _, req in entries]
+            before = float(self.amounts[iy, ix])
+            room = max(0.0, self.config.capacity - before)
+            if room <= 0.0:
+                for cell_id, _ in entries:
+                    per_cell[cell_id] = 0.0
+                continue
+            shares = _proportional_shares(reqs, room)
+            raw_sum = float(sum(shares))
+            after = min(self.config.capacity, before + raw_sum)
+            if after - before > raw_sum:
+                after = float(np.nextafter(after, before))
+            self.amounts[iy, ix] = after
+            actual_tile = max(0.0, after - before)
+            if raw_sum > 0.0 and actual_tile < raw_sum:
+                scale = actual_tile / raw_sum
+                shares = [s * scale for s in shares]
+            for (cell_id, _), share in zip(entries, shares):
+                per_cell[cell_id] = float(share)
+            total_deposited += actual_tile
+
+        return float(total_deposited), per_cell
 
     def regenerate(self, control_interval: int = 0) -> float:
         if (
@@ -482,10 +539,11 @@ class EnergyCostConfig:
 
 @dataclass(frozen=True)
 class DeathConfig:
-    """Opt-in cell death rules for starvation and optional maximum age."""
+    """Opt-in cell death rules for starvation, optional max age, and corpse return."""
 
     kill_at_zero_energy: bool = True
     max_age: int | None = None
+    corpse_return_fraction: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.kill_at_zero_energy, bool):
@@ -494,6 +552,12 @@ class DeathConfig:
             object.__setattr__(
                 self, "max_age", _require_positive_int(self.max_age, "max_age")
             )
+        corpse_frac = _require_finite_real(
+            self.corpse_return_fraction, "corpse_return_fraction"
+        )
+        if corpse_frac > 1.0:
+            raise ValueError("corpse_return_fraction must be within [0, 1]")
+        object.__setattr__(self, "corpse_return_fraction", corpse_frac)
         if not self.kill_at_zero_energy and self.max_age is None:
             raise ValueError("DeathConfig requires at least one death condition")
 
@@ -899,6 +963,12 @@ class SharedLifecycleWorld(World):
             raise ValueError("cost_config must be an EnergyCostConfig or None")
         if death_config is not None and not isinstance(death_config, DeathConfig):
             raise ValueError("death_config must be a DeathConfig or None")
+        if (
+            death_config is not None
+            and death_config.corpse_return_fraction > 0.0
+            and resource_config is None
+        ):
+            raise ValueError("corpse_return_fraction > 0 requires resource_config")
         if separation_config is not None and not isinstance(
             separation_config, SeparationConfig
         ):
@@ -973,6 +1043,7 @@ class SharedLifecycleWorld(World):
             "bud_cost_paid": 0.0,
             "reproduce_cost_paid": 0.0,
             "death_energy_lost": 0.0,
+            "corpse_energy_returned": 0.0,
         }
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
@@ -1561,9 +1632,9 @@ class SharedLifecycleWorld(World):
             totals["action_shortfall"] += action_shortfall
         return totals
 
-    def _apply_deaths(self) -> float:
+    def _apply_deaths(self) -> tuple[float, float]:
         if self.death_config is None or not self.cells:
-            return 0.0
+            return 0.0, 0.0
         dying: list[tuple[_LifecycleCell, list[str]]] = []
         for cell in sorted(self.cells, key=lambda c: c.birth_order):
             reasons: list[str] = []
@@ -1577,7 +1648,7 @@ class SharedLifecycleWorld(World):
             if reasons:
                 dying.append((cell, reasons))
         if not dying:
-            return 0.0
+            return 0.0, 0.0
 
         dying_by_id = {cell.id: cell for cell, _ in dying}
         dying_ids = set(dying_by_id)
@@ -1600,10 +1671,21 @@ class SharedLifecycleWorld(World):
                 remaining_spawns.append(reservation)
         self.pending_spawns = remaining_spawns
 
+        dying_losses = [(cell, reasons, float(cell.energy)) for cell, reasons in dying]
+        corpse_fraction = self.death_config.corpse_return_fraction
+        corpse_returned = 0.0
+        per_cell_returned: dict[str, float] = {}
+        if corpse_fraction > 0.0 and self.resource_grid is not None:
+            corpse_returned, per_cell_returned = self.resource_grid.deposit_batch(
+                [
+                    (cell.id, cell.position, corpse_fraction * lost)
+                    for cell, _, lost in dying_losses
+                ]
+            )
+
         death_energy_lost = 0.0
         last_dead_cell_by_agent: dict[str, str] = {}
-        for cell, reasons in dying:
-            lost = float(cell.energy)
+        for cell, reasons, lost in dying_losses:
             death_energy_lost += lost
             cell.energy = 0.0
             cell.conn_out.clear()
@@ -1617,6 +1699,9 @@ class SharedLifecycleWorld(World):
                     "is_seed": cell.is_seed,
                     "age": cell.age,
                     "energy_lost": lost,
+                    "corpse_energy_returned": float(
+                        per_cell_returned.get(cell.id, 0.0)
+                    ),
                     "reason": reasons[0],
                     "reasons": list(reasons),
                     "control_interval": self.time,
@@ -1666,7 +1751,8 @@ class SharedLifecycleWorld(World):
             )
 
         self._cumulative_totals["death_energy_lost"] += death_energy_lost
-        return death_energy_lost
+        self._cumulative_totals["corpse_energy_returned"] += corpse_returned
+        return death_energy_lost, corpse_returned
 
     def _validate_state(self) -> None:
         if self.pending_spawns:
@@ -1853,7 +1939,7 @@ class SharedLifecycleWorld(World):
                 self._cumulative_totals[key] += amount
             self._phase = "death"
             self._check_deadline()
-            death_energy_lost = self._apply_deaths()
+            death_energy_lost, corpse_energy_returned = self._apply_deaths()
             self._phase = "spawn"
             bud_cost_paid = 0.0
             reproduce_cost_paid = 0.0
@@ -1896,6 +1982,7 @@ class SharedLifecycleWorld(World):
                 "bud_cost_paid": bud_cost_paid,
                 "reproduce_cost_paid": reproduce_cost_paid,
                 "death_energy_lost": death_energy_lost,
+                "corpse_energy_returned": corpse_energy_returned,
             }
             if self._paired_founders:
                 interval_balance["shared_scarce_tiles"] = shared_scarce_tiles
@@ -2025,6 +2112,11 @@ class SharedLifecycleWorld(World):
                 "speed": self.separation_config.speed,
             },
             "bond_energy_transfer_rate": self.bond_energy_transfer_rate,
+            "corpse_return_fraction": (
+                0.0
+                if self.death_config is None
+                else self.death_config.corpse_return_fraction
+            ),
             "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
             "structural_mutation_config": (
                 None

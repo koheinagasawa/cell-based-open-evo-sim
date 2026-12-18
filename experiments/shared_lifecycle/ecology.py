@@ -65,7 +65,9 @@ METRIC_COLUMNS = (
     "bud_cost_paid",
     "reproduce_cost_paid",
     "death_energy_lost",
+    "corpse_energy_returned",
     "cumulative_intake",
+    "cumulative_corpse_energy_returned",
     "cumulative_agent_births",
     "cumulative_agent_deaths",
     "cumulative_buds",
@@ -271,9 +273,13 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
     max_res_err = 0.0
     max_cell_err = 0.0
     for entry in world.balance_history:
+        corpse_ret = float(entry.get("corpse_energy_returned", 0.0))
+        death_lost = float(entry["death_energy_lost"])
+        if corpse_ret < -1e-12 or corpse_ret > death_lost + 1e-12:
+            return float("inf"), float("inf")
         res_err = abs(
             (entry["resource_after"] - entry["resource_before"])
-            - (entry["regenerated"] - entry["intake"])
+            - (entry["regenerated"] - entry["intake"] + corpse_ret)
         )
         cell_err = abs(
             (entry["cell_energy_after"] - entry["cell_energy_before"])
@@ -283,7 +289,7 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
                 - entry["action_paid"]
                 - entry["bud_cost_paid"]
                 - entry["reproduce_cost_paid"]
-                - entry["death_energy_lost"]
+                - death_lost
             )
         )
         if not math.isfinite(res_err):
@@ -294,9 +300,10 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
         max_cell_err = max(max_cell_err, cell_err)
 
     cum = world.cumulative_balance
+    cum_corpse = float(cum.get("corpse_energy_returned", 0.0))
     cum_res_err = abs(
         (cum["current_resource"] - cum["initial_resource"])
-        - (cum["regenerated"] - cum["intake"])
+        - (cum["regenerated"] - cum["intake"] + cum_corpse)
     )
     cum_cell_err = abs(
         (cum["current_cell_energy"] - cum["initial_energy"])
@@ -467,7 +474,13 @@ def _execute_world(
             series["bud_cost_paid"].append(float(bal["bud_cost_paid"]))
             series["reproduce_cost_paid"].append(float(bal["reproduce_cost_paid"]))
             series["death_energy_lost"].append(float(bal["death_energy_lost"]))
+            series["corpse_energy_returned"].append(
+                float(bal.get("corpse_energy_returned", 0.0))
+            )
             series["cumulative_intake"].append(float(cum["intake"]))
+            series["cumulative_corpse_energy_returned"].append(
+                float(cum.get("corpse_energy_returned", 0.0))
+            )
             series["cumulative_agent_births"].append(float(cum_agent_births))
             series["cumulative_agent_deaths"].append(float(cum_agent_deaths))
             series["cumulative_buds"].append(float(cum_buds))
@@ -864,6 +877,20 @@ def run_single_ecology(
         min(bp1_birth_intervals) if bp1_birth_intervals else None
     )
 
+    event_corpse_sum = sum(
+        float(e.get("corpse_energy_returned", 0.0))
+        for e in world.events
+        if e["event"] == "cell_death"
+    )
+    cum_corpse_returned = float(cum.get("corpse_energy_returned", 0.0))
+    if abs(event_corpse_sum - cum_corpse_returned) > 1e-8:
+        raise RuntimeError(
+            f"cell_death corpse_energy_returned sum ({event_corpse_sum}) disagrees "
+            f"with cumulative balance ({cum_corpse_returned})"
+        )
+    cum_death_lost = float(cum["death_energy_lost"])
+    cum_corpse_dissipated = max(0.0, cum_death_lost - cum_corpse_returned)
+
     extinction_interval: int | None = None
     for idx, count in enumerate(series["cells"]):
         if count == 0.0:
@@ -964,7 +991,13 @@ def run_single_ecology(
         "cumulative_action_paid": float(cum["action_paid"]),
         "cumulative_bud_cost_paid": float(cum["bud_cost_paid"]),
         "cumulative_reproduce_cost_paid": float(cum["reproduce_cost_paid"]),
-        "cumulative_death_energy_lost": float(cum["death_energy_lost"]),
+        "cumulative_death_energy_lost": cum_death_lost,
+        "corpse_return_fraction": float(death_config.corpse_return_fraction),
+        "cumulative_corpse_energy_returned": cum_corpse_returned,
+        "cumulative_corpse_energy_dissipated": cum_corpse_dissipated,
+        "corpse_return_efficiency": (
+            float(cum_corpse_returned / cum_death_lost) if cum_death_lost > 0.0 else 0.0
+        ),
         "intake_to_initial_energy_ratio": float(cum["intake"] / initial_energy),
         "post_initial_energy_agent_births": int(post_initial_births),
         "post_initial_energy_gen2plus_births": int(post_initial_gen2plus_births),
