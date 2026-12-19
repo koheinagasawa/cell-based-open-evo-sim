@@ -2777,4 +2777,53 @@ python -m experiments.cppn_diagnostic.neat --execute --run-root outputs\neat_com
   - **単一目的関数近似における誤差とのトレードオフ（観察事実と解釈）：** 25 世代の静的 MSE 最小化単体では、`neat_full` が最終 `min_error` で `neat_asexual` を下回ったのは 2/5 seed（seed 0, 2）、`neat_global` を下回ったのは 2/5 seed（seed 0, 4）であり、5 seed 平均では `neat_global`（`0.3121`）・`neat_asexual`（`0.3131`）がわずかに低かった。限られた 8 親枠を 3〜4 種へ分散配分しエリート保存なしで 75% 交配する条件では、単一ピークへの短期集中よりも複数構造ニッチの維持に評価予算が使われるためであり、交配が静的函数近似を一様に高速化するとは主張しない。また「無性×種分化なし」の 4 条件目は本予算に含めない。
 - **成果物:** `outputs\neat_composite_step1a_v2\runs`（30 試行の `candidates.jsonl`, `tracker.json`, `parent_pools.json`, `species_summary.csv`, `metrics.csv/.npz`, `provenance.json`）および `outputs\neat_composite_step1a_v2\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`）。単体テスト `tests\test_neat_cppn.py`（14 件）と `tests\test_neat_diagnostic.py`（4 件）を追加（全スイート **811 passed**）。
 
+## 1 個体多細胞 2D 推進進化アリーナ（Step 1-B：NEAT＋交配 × 種 Cell 発生 × 2D 推進物理）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 1（後半 Step 1-B）
+
+**状態:** 承認済み・実装済み・18 試行（3,168 候補 rollout＋72 遮断 rollout）独立再実行検証済み（外部選択による多細胞発生・2D 推進比較であり、自律生殖や OEE の証拠ではない）
+
+### 決定事項・新規アリーナ契約・再検討条件への照合
+
+- **最小コア拡張（`simulation\minimal_organism.py`・既存完全互換）：**
+  - `MinimalOrganismWorld.__init__` に `max_cells: int = 64`（`2 <= max_cells <= 64`、種 Cell の初期エネルギー `63` は維持し `reserve_birth` の総数判定のみ `self.max_cells` を参照）と `physics_config: InertialPhysicsConfig | None = None` を追加した。実験固有の発生窓・緩和窓は `experiments\body_observation\neat_locomotion.py` 内のサブクラス `_LocomotionArenaWorld` で実装した。
+- **推進量の測定契約（結晶成長抜け道と残留運動量の分離）：**
+  - 140 制御区間（`14.0s`）を同一 CPPN + Interpreter で連続評価しつつ、出芽予約は `0..39`（`4.0s`、`max_cells=16`）、緩和区間 `40..49`（`1.0s`）は CPPN・State 更新を継続したまま適用収縮指令を `0.0` とし、行動計測区間 `50..140`（`9.0s`）の重心変位 `||x_COM(140) - x_COM(50)||` を推進距離とした。静止状態で出芽する棒状個体は `0.0`、単細胞は `0.0`、対称 2 細胞は丸め誤差水準（$\sim 10^{-14}$）となる。
+  - **同一成体分岐による遮断因果検定（`champion_ablation.json`）：** 時刻 0 から `drive_off` や等方媒質にすると発生中の近傍相対位置が変わって別形態になり、かつ運動中の出芽では親速度継承（`velocity=parent.velocity`）により系運動量が加わるため、各試行の最良個体については区間 `50` 完了時点の同一成体を複製し、全 Cell 初速ゼロ（連続本評価値とは別指標として並記）から `50..140` を (1) `adult_propulsion_on`、(2) `adult_drive_off`、(3) `adult_isotropic`（$\le 10^{-11}$）の 3 分岐で検証した。
+- **物理制約超過の非適格（`ineligible`）化（Step 1-B 新規契約・Phase 3 からの変更）：**
+  - Phase 3（`selection.py`）では `no_physical_bond` のみを非適格とし物理上限超過は試行中断としていたが、多細胞ランダム変異探索で局所的な重なり超過個体が 1 体出ただけで世代全体が止まるのを防ぐため、Step 1-B に限る新規契約として幾何・運動上限 4 種（`overlap_limit`, `bond_limit`, `speed_limit`, `distance_limit`）のみを理由付き `status="ineligible"`（親候補除外；適格数が `selected_parents` 未満なら `min(6, 適格数)` に縮小、0 体なら `all_ineligible` 中断）とし、`cell_limit`, `nonfinite_state`, `nonfinite_calculation`, `drag_stability_limit`, `TimeoutError` は従来どおり即時試行失敗とした。
+- **初期疎結合 CPPN と比較予算：**
+  - 入力 `18`・出力 `8`（`18..21`: `tanh`, `22..25`: `identity`、初期隠れノード `0` 個）。各 seed で決定論的な 24 辺の入力→出力骨格タプル列のみを 3 条件で一致させ、`InnovationTracker` は各試行で独立生成した。
+  - 媒質：`dt=0.01, drag=1.0, spring_stiffness=10.0, repulsion_stiffness=100.0, max_strain=0.2, max_overlap=0.35, max_bond_ratio=2.2, max_cells=16, bond_normal_drag=4.0, quadratic_drag=2.0`。
+  - 予算：`population_size=16, generations=10`（各試行 176 候補 rollout＋遮断 4 rollout）、`selected_parents=6`、`MutationConfig(0.2, 0.2, 0.08, 0.15, 0.15)`、`StructuralMutationConfig(0.12, 0.18, max_hidden=12, max_connections=64)`、`CompatibilityConfig(distance_threshold=0.75)`、`seeds=(0, 1, 2)` × `("first", "repeat")`（計 18 試行）。
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_locomotion --execute --run-root outputs\neat_locomotion_step1b_new\runs --out-dir outputs\neat_locomotion_step1b_new\analysis
+```
+
+### 実測結果と因果検定（`outputs\neat_locomotion_step1b_v2`）
+
+- **実行・再現性：** 全 18 試行が完走し、全 3,168 候補 rollout で `ineligible = 0` 件・数値破綻 `0` 件、全 9 ペアで `first == repeat`（`champion_ablation.json` を含む全意味データ）が完全一致した。
+
+| 条件（3 seed 平均） | 最良推進距離 `best` 平均（最大） | 第 10 世代 `max` 平均 | 最終種数平均 | 第 10 世代平均 Cell 数（最大） | 成体分岐 `propulsion_on` 平均 | 成体分岐 `drive_off` 平均 | 成体分岐 `isotropic` 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `neat_full` | **`0.05758`** (`0.06072`) | `0.05585` | **`2.33`** | **`7.83`** (`11`) | **`0.07773`** | `0.04924` | `1.22e-15` |
+| `neat_asexual` | `0.05280` (`0.05993`) | `0.05280` | `2.00` | `6.48` (`11`) | `0.06686` | `0.02501` | `1.60e-15` |
+| `neat_global` | `0.05717` (`0.06096`) | **`0.05621`** | `1.33` | `6.92` (`11`) | `0.07499` | `0.03725` | `1.49e-15` |
+
+| seed | 世代 0 最大変位 | 最良変位 `best`（`full` / `asexual` / `global`） | 最良個体の形態（`full` / `asexual` / `global`） | `neat_full` 最良個体の成体分岐（`prop_on` / `drive_off` / `iso`） |
+|---:|---:|---|---|---|
+| 0 | `0.04872` | `0.05754` / **`0.05993`** / `0.05953` | 9 Cell 分岐木（次数 3）/ 7 Cell 鎖 / 7 Cell 鎖 | **`0.07930`** / `0.01730` / `1.20e-15` |
+| 1 | `0.01662` | `0.06072` / `0.05659` / **`0.06096`** | 10 Cell 鎖 / 9 Cell 分岐木（分岐 2）/ 7 Cell 鎖 | `0.08403` / `0.08957` / `1.22e-15` |
+| 2 | `0.00878` | **`0.05448`** / `0.04190` / `0.05102` | 7 Cell 鎖（4 種維持）/ 7 Cell 鎖 / 7 Cell 鎖 | **`0.06986`** / `0.04083` / `6.28e-16` |
+
+- **観察と限界（能動推進と発生弾性展開の切り分け）：**
+  - **ボトムアップ多細胞化と交配・種分化の挙動（観察事実）：** 隠れノード 0 の疎結合初期集団（世代 0 平均 `1.4〜2.6` Cell）から、全 9 主試行で `7〜11` Cell の多細胞体（7〜10 Cell 直鎖および次数 3 の 9 Cell 分岐木）が発生・進化し、最良変位は世代 0（`0.0088〜0.0487`）から `0.0419〜0.0610` へ増加した。交配あり（`neat_full` / `neat_global`）は無性（`neat_asexual`）より平均最良変位・平均細胞数ともに高く（`neat_full` は 2/3 seed で `neat_asexual` を上回り、seed 2 では `+30%`）、かつ `neat_full` は `neat_global`（平均 `1.33` 種）より多い種数（平均 `2.33` 種、seed 2 で `4` 種）を維持した。
+  - **遮断因果検定が示した 2 つの推進機構の混在（重要な知見）：** 全 9 最良個体で `adult_isotropic <= 1.60e-15` となり、変位が 100% 媒質抗力反作用に由来することが確認された。さらに `adult_propulsion_on` と `adult_drive_off` の比較により、9 個体中 8 個体では区間 50 以降の能動的な筋収縮が変位を増大させていた（特に `neat_asexual` seed 1 の 9 Cell 分岐木は `0.06898` vs `0.00464` で **14.9 倍**、`neat_full` seed 0 の 9 Cell 分岐木は `0.07930` vs `0.01730` で **4.6 倍**）一方、`neat_full` seed 1 の 10 Cell 屈曲鎖では `adult_drive_off`（`0.08957`）が `adult_propulsion_on`（`0.08403`）を上回った。これは 10 Cell 屈曲体の自己接触・曲げ緩和時定数（$\tau \sim c_\perp N^2 / k \sim 5\text{--}15\text{ s}$）が 1.0 秒の緩和窓より長いため、「発生中に蓄えた屈曲弾性エネルギーを異方性媒質中でゆっくり解放して 1 回だけ進む戦略（発生ばね展開）」が 9 秒間の短距離指標では持続遊泳と同等のスコアを得られることを示している。
+  - **ロードマップ再検討条件（Step 2 への接続）の評価：** 単一種類の柔らかい結合（`k=10, max_strain=0.2`）と単一 Profile（全細胞同一 `Interpreter`）のままでは、全条件とも変位が約 `0.05〜0.08`（細胞直径未満）で頭打ちになり、大振幅の持続遊泳や明確な役割分担器官（剛体骨格＋収縮筋＋位相制御）へは進みにくいことが実測された。これは `roadmap_ja.md` の再検討条件（「表現力不足により交配・NEAT だけでは形態・運動が頭打ちになる場合」）に合致しており、次段 **Step 2（部位別 Profile・結合剛性/自然長分化・`Interpreter` 割当変異、および持続遊泳と一時的弾性展開を区別する長期/差分評価）** へ進む直接の根拠となる。
+- **成果物:** `outputs\neat_locomotion_step1b_v2\runs`（18 試行の `candidates.jsonl`, `champion_ablation.json`, `timing_log.json`, `tracker.json`, `parent_pools.json`, `species_summary.csv`, `metrics.csv/.npz`）および `outputs\neat_locomotion_step1b_v2\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `best_gaits.gif`［最大能動増分 `+0.0643` の `neat_asexual` seed 1・9 Cell 分岐木を描画］）。単体テスト `tests\test_minimal_organism_propulsion.py`（3 件）と `tests\test_neat_locomotion.py`（7 件）を追加（全スイート **821 passed**）。
+
+
 

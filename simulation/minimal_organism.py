@@ -179,6 +179,8 @@ class MinimalOrganismWorld(World):
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
         block_profile_one_state0: bool = False,
+        max_cells: int = 64,
+        physics_config: InertialPhysicsConfig | None = None,
     ):
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
@@ -200,6 +202,27 @@ class MinimalOrganismWorld(World):
             or physics_dt not in (0.01, 0.005)
         ):
             raise ValueError("physics_dt must be 0.01 or 0.005")
+        if (
+            not isinstance(max_cells, Integral)
+            or isinstance(max_cells, bool)
+            or not 2 <= int(max_cells) <= 64
+        ):
+            raise ValueError("max_cells must be an integer in [2, 64]")
+        self.max_cells = int(max_cells)
+        if physics_config is None:
+            resolved_physics = replace(
+                InertialPhysicsConfig(), dt=float(physics_dt), max_cells=self.max_cells
+            )
+        else:
+            if not isinstance(physics_config, InertialPhysicsConfig):
+                raise ValueError("physics_config must be an InertialPhysicsConfig")
+            if physics_config.dt != float(physics_dt):
+                raise ValueError("physics_config.dt must equal physics_dt")
+            if physics_config.max_cells < self.max_cells:
+                raise ValueError(
+                    "physics_config.max_cells must be at least world max_cells"
+                )
+            resolved_physics = physics_config
         self.agent = _BodyAgent(genome, birth_profile, profile_one_contraction_slot)
         self._record_birth_profile = birth_profile is not None
         self.events: list[dict] = []
@@ -231,7 +254,7 @@ class MinimalOrganismWorld(World):
             use_neighbors=False,
             use_fields=False,
             physics_solver=InertialPhysicsSolver(
-                config=replace(InertialPhysicsConfig(), dt=float(physics_dt))
+                config=resolved_physics
             ),
             physics_substeps=10 if physics_dt == 0.01 else 20,
         )
@@ -297,7 +320,7 @@ class MinimalOrganismWorld(World):
             reason = "degree_limit"
         elif parent.energy < 1:
             reason = "energy_limit"
-        elif len(self.cells) + len(self.pending_births) >= 64:
+        elif len(self.cells) + len(self.pending_births) >= self.max_cells:
             reason = "cell_limit"
         scale = float(np.max(np.abs(vector[1:])))
         if reason is None and scale == 0:
