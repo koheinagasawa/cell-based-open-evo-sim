@@ -891,6 +891,60 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\evolved_sensing_audit_v1\summary.json`、`arena_evolution_comparison.png`、および `stage1/`（15 run）・`stage2/`（34 run）ディレクトリ（ラベル重なり・カラーバー修正版プロットは `outputs\evolved_sensing_audit_v1_plots\ablation_causal_audit.png` / `evolved_spatial_snapshots.png`）。実験時の HEAD は `bb6bc08` で未コミットの実装を含む（対象ソース SHA-256 と実行時間は `summary.json` と各 `metadata.json` に記録）。
   - `tests\test_evolved_sensing_audit.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **787 passed**（回帰なし）。
 
+## 長期ブランチ第15診断: 最小 2 物質クロスフィーディング（`A → Type 0 → 排泄 B → Type 1`）と複数系統共存
+
+**状態:** 承認済み・実行済み（全 13 run＋13 独立再実行完走・完全一致）  
+**問い:** opt-in の副産物資源プール B（`ByproductConfig`；外部再生 0・Type 0 の実支払代謝費の `excretion_fraction` 倍から排泄・保存的 2D 拡散＋減衰）と離散遺伝代謝型 `metabolism_type ∈ {0, 1}`（Type 0 は資源 A 摂取＋排泄 B、Type 1 は資源 B のみ摂取・B へ再排泄なし）を `SharedLifecycleWorld` に導入し、(Part A) 無変異共培養で **「Type 1 の資源 B 必須依存（Type 1 単独餓死）」「Type 0 + Type 1 の 300 区間持続共存と総生態系エネルギー摂取量の増加」** を因果実証し、(Part B) 単一の Type 0 始祖から `metabolism_mutation_prob=0.10`＋CPPN 変異で自律進化させた際に、排泄あり（`0.80`）と排泄なし対照（`0.0`）の間で **自律的な 2 栄養段階分化・自己繁殖する Type 1 系統の持続共存** が再現するかを検証する。  
+**証拠レベル:** Part A は手組の 22 入力エネルギーゲート付き走化性始祖（`energy_gated_sensing_genome`）による機構・必須依存実証、Part B は単一 Type 0 始祖からの 5 seed 自律分化・共存比較（新規代謝経路の de-novo 合成や相互共生・OEE の証拠ではない）。
+
+### 追加した契約（opt-in・既定 `byproduct=None` は既存と完全同一）
+
+- **`ByproductConfig` と `ResourceGridConfig.byproduct: ByproductConfig | None = None`（`simulation\shared_lifecycle.py`）:**
+  - パラメータ: `capacity >= 0`, `initial_fill ∈ [0, 1]`, `excretion_fraction ∈ [0, 1]`, `diffusion_rate ∈ [0, 0.25]`, `decay_rate ∈ [0, 1]`。`ResourceGrid` の共通内部ヘルパー（`_harvest_pool`, `_deposit_pool_batch`, `_diffuse_pool`）を資源 A・B で共有し、`byproduct=None` 時は従来の単一プール経路とビット完全一致。
+  - `harvest()` は戻り値シグネチャ `(total_taken, per_cell)` を保ちつつ、`byproduct` 有効時は `metabolism_type==0` を資源 A、`metabolism_type==1` を資源 B へ完全分離（同一 Cell が両プールを採取しない；土壌疲弊と `scarce_recipients` は資源 A のみ）。`sense_local(position, *, metabolism_type=0)` は Type 1 に対して `byproduct_amounts / byproduct.capacity`（`capacity <= 0` は `(0,0,0)`）を返す。
+- **代謝型 `metabolism_type ∈ {0, 1}` と独立 RNG ストリーム `'META'`（`0x4D455441`）:**
+  - `LifecycleAgent` と `SharedLifecycleWorld` に `initial_metabolism_type=0`, `second_metabolism_type=None`, `metabolism_mutation_prob=0.0` を追加（Type 1 や `metabolism_mutation_prob > 0` は `resource_config.byproduct` を必須検証）。`metabolism_mutation_prob > 0.0` 時のみ独立タグ `'META'` の RNG で `0 ↔ 1` 反転し、既存の `'MUTA'` / `'BPRO'` / `'STRU'` ストリームを一切乱さない。
+- **厳密な 3 プール＋全系熱力学保存則（永久機関禁止）:**
+  - 排泄は `step()` 内の `_apply_metabolism()` 直後・`_apply_deaths()` 直前に専用 `_excrete_byproduct()` で実行し、Type 0 Cell が実際に支払った `maint_paid + action_paid`（`min(energy, due)` クランプ後）の `excretion_fraction` 倍を上限として `deposit_byproduct_batch()` で順序不変に堆積する。Type 1 は B へ再排泄しない。
+  - **Pool A:** $\Delta A = \text{regen}_A - \text{intake}_A + \text{corpse\_return}_A$
+  - **Pool B:** $\Delta B = \text{byproduct\_excreted} - \text{intake}_B - \text{byproduct\_decayed}$（かつ $0 \le \text{byproduct\_excreted} \le \text{excretion\_fraction} \cdot \text{type0\_metabolic\_paid}$）
+  - **Pool C（Cell）:** $\Delta C = (\text{intake}_A + \text{intake}_B) - \text{maint\_paid} - \text{action\_paid} - \text{bud} - \text{reproduce} - \text{death\_lost}$
+  - **全系恒等式:** $\Delta(A + B + C) = \text{regen}_A - \bigl[(\text{maint\_paid} + \text{action\_paid} - \text{byproduct\_excreted}) + \text{bud} + \text{reproduce} + (\text{death\_lost} - \text{corpse\_return}_A) + \text{byproduct\_decayed}\bigr]$（正味代謝散逸 $\ge 0$、$\text{regen}_A = 0$ で $A+B+C$ 単調非増加）。`_conservation_errors()`（`experiments\shared_lifecycle\ecology.py`）で全ステップ・累計を自動検証し、新 8 列（`total_byproduct`, `intake_a`, `intake_b`, `byproduct_excreted`, `type0_agents`, `type1_agents`, `type0_cells`, `type1_cells`）と共存・Type 1 自己繁殖集計・`lineage`×`agent_birth` の 2 重照合を追加。
+
+### 実験条件と実行結果（`outputs\crossfeeding_v2`）
+
+- **共通条件:** `7×7` グリッド（`cell_size=1.2`, `capacity=4.0`, `regen=0.40`, `diffusion_rate=0.05`）、`ByproductConfig(capacity=3.0, initial_fill=0.0, excretion_fraction=0.80 or 0.0, diffusion_rate=0.15, decay_rate=0.005)`、`max_cells=64`, `initial_energy=4.5`（初期エネルギーのみでの無摂取生殖を防止）, `energy_max=8.0`, `maintenance=0.4`, `max_age=40`, `corpse_return=0.0`、始祖 `energy_gated_sensing_genome()`（22 入力、`state[0..1]` 回転振動 `(0.7, -1.3; 1.3, 0.7)`、`bud_gate` node 26 と `reproduce_gate` node 30 を入力 21 `norm_energy` でゲート、`bud_dx/dy`・`reproduce_dx/dy` に回転 `0.8`＋勾配 `1.5` 操舵）、各 300 区間。
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -u -m experiments.shared_lifecycle.crossfeeding --out outputs\crossfeeding_v2 --save-gif`（再実行時は別の空の出力先を指定）。
+- **技術的検証:** 全 13 run（Part A: 3 条件＋Part B: 2 条件×5 seed）が `status=completed`、全 13 run で独立再実行が完全一致（`all_replays_matched=True`）、保存誤差は資源/全系 $\le 6.68\times 10^{-12}$・Cell エネルギー $\le 4.75\times 10^{-12}$（許容 `1e-8`）。
+
+#### Part A: 無変異 3 条件の機構・必須依存実証（seed 0, 300 区間）
+
+| 条件 | 最終生存（T0 / T1 Agent, Cell） | 共存区間 | 累計 `intake_a` | 累計 `intake_b` | 総摂取量 | 累計排泄 B / 最終 B | Type 1 自己繁殖数（最大世代） |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `type1_alone` | 絶滅（区間 10） | 0 / 300 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 | 0（0） |
+| `type0_alone` | 26 / 0（30 cells） | 0 / 300 | 5412.3 | 0.0 | 5412.3 | 346.2 / 145.0 | 0（全体 16） |
+| `coculture_crossfeeding` | **26 / 8（44 cells）** | **300 / 300** | 5238.9 | **1566.7** | **6805.6（+1393.4）** | 1800.4 / 90.1 | **61**（Type 1 最大 8、全体最大 14） |
+
+#### Part B: 単一 Type 0 始祖からの自律 2 栄養段階分化（5 seed `0..4`, 300 区間, `metabolism_mutation_prob=0.10`＋CPPN 変異）
+
+| 条件 | 最終共存 seed 数 | 平均共存区間 | 平均最終 T0 / T1 Agent | 平均 `intake_a` | 平均 `intake_b` | 平均総摂取量 | 平均 Type 1 自己繁殖数（範囲） |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `radiation_with_excretion`（`0.80`） | **5 / 5** | **274.6 / 300**（265〜285） | 18.4 / **8.0**（4〜12） | 5091.2 | **1559.7**（1165.9〜1779.1） | **6650.9（+23.1%）** | **51.0**（46〜57） |
+| `radiation_no_excretion`（`0.0` 対照） | 2 / 5※（一過的変異児 1 体ずつ） | 91.8 / 300（一過的変異児のみ） | 20.2 / **0.4**（0〜1） | 5402.0 | **0.0**（全 seed 0） | 5402.0 | **0.0**（全 seed 0） |
+
+※ `radiation_no_excretion` の最終 Type 1 生存（seed 1, 2 で各 1 体）は `metabolism_mutation_prob=0.10` により Type 0 親から終盤に誕生した一過的 `0 → 1` 変異児であり、全 5 seed で `intake_b = 0.0`・Type 1 親からの自己繁殖は `0` 回だった。
+
+- **観察（事実）:**
+  - Part A では、`type1_alone` は豊かな資源 A 上でも `intake=0.0` のまま区間 10 で餓死し、`type0_alone` では未使用の資源 B がグリッド容量上限付近（`145.0 / 147.0`）まで堆積した。一方 `coculture_crossfeeding` では Type 0 と Type 1 が全 300 区間にわたり持続共存し、Type 1 が資源 B のみで 61 回自己繁殖（Type 1 最大世代 8、`intake_b=1566.7`）することで、最終細胞数（30 → 44, `+46.7%`）と総生態系エネルギー摂取量（`5412.3 → 6805.6`, `+1393.4` / `+25.7%`）がともに大幅増加した。
+  - Part B では、単一の Type 0 始祖から出発しても、`excretion_fraction=0.80` 条件では 5/5 seed で `0 → 1` 変異由来の Type 1 系統が副産物 B ニッチへ定着し、Type 1 親からの自己繁殖（46〜57 回/seed、平均 51.0 回）・平均 274.6/300 区間の共存・最終 4〜12 体（平均 8.0 体）の Type 1 生存を達成した（総摂取量も `+1248.9` / `+23.1%` 増）。`excretion_fraction=0.0` 対照では `0 → 1` 変異児（17〜35 回/seed）が一過的に誕生しても全 seed で `intake_b=0.0`・Type 1 自己繁殖 0 回に留まり、自己維持系統は一度も成立しなかった。
+- **解釈（観察との分離）と限界:**
+  - 本診断は「片利共生型クロスフィーディング（`A → Type 0 → B → Type 1`）により、厳密な熱力学保存則（20% の散逸損失あり）の下で 2 栄養段階・複数系統の持続共存と自律的ニッチ分化が成立すること」を因果実証した（従来の単一資源系での単系統占有からの明確な質的転換）。
+  - 限界：(1) 代謝型は離散 2 値（`0/1`）の直接遺伝であり、CPPN から新化学反応を de-novo 獲得したものではない、(2) Type 1 から Type 0 への逆方向利益（相利共生・B の毒性除去）や捕食・寄生、3 段階以上の食物網は今回の範囲外、(3) 始祖は手組のエネルギーゲート付き 22 入力ゲノムであり、ランダム初期ゲノムからの自然発生は実証していない、(4) Part B の `radiation_with_excretion` には `0 → 1` の新規変異流入（12〜25 回/seed）も共存維持に寄与するため、純粋な無変異維持の証拠は Part A の 300/300 共存（`type1_parent_births=61`, Type 1 最大世代 8）が担う。
+- **成果物と検証:**
+  - `outputs\crossfeeding_v2\summary.json`、`part_a_crossfeeding.png`、`part_b_radiation.png`、`crossfeeding_spatial_snapshot.png`、`crossfeeding_animation.gif`（Part A 3 パネルアニメーション）、および `part_a/`（3 run）・`part_b/`（10 run）。
+  - `tests\test_shared_lifecycle.py`（新規 3 件・計 86 件）、`tests\test_crossfeeding.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **793 passed**（回帰なし）。
+
+
 
 
 

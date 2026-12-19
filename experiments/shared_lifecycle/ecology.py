@@ -90,6 +90,14 @@ METRIC_COLUMNS = (
     "mean_fertility",
     "max_fertility",
     "min_fertility",
+    "total_byproduct",
+    "intake_a",
+    "intake_b",
+    "byproduct_excreted",
+    "type0_agents",
+    "type1_agents",
+    "type0_cells",
+    "type1_cells",
 )
 
 
@@ -284,19 +292,50 @@ def _source_hashes(root: Path) -> dict[str, str]:
 def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
     max_res_err = 0.0
     max_cell_err = 0.0
+    bp_cfg = (
+        None
+        if world.resource_grid is None
+        else world.resource_grid.config.byproduct
+    )
+    exc_frac = 0.0 if bp_cfg is None else float(bp_cfg.excretion_fraction)
     for entry in world.balance_history:
         corpse_ret = float(entry.get("corpse_energy_returned", 0.0))
         death_lost = float(entry["death_energy_lost"])
         if corpse_ret < -1e-12 or corpse_ret > death_lost + 1e-12:
             return float("inf"), float("inf")
+        intake_total = float(entry["intake"])
+        intake_a = float(entry.get("intake_a", intake_total))
+        intake_b = float(entry.get("intake_b", 0.0))
+        if abs((intake_a + intake_b) - intake_total) > 1e-12:
+            return float("inf"), float("inf")
+        bp_before = float(entry.get("byproduct_before", 0.0))
+        bp_after = float(entry.get("byproduct_after", 0.0))
+        bp_excreted = float(entry.get("byproduct_excreted", 0.0))
+        bp_decayed = float(entry.get("byproduct_decayed", 0.0))
+        type0_paid = float(
+            entry.get(
+                "type0_metabolic_paid",
+                float(entry["maintenance_paid"]) + float(entry["action_paid"]),
+            )
+        )
+        metabolic_paid = float(entry["maintenance_paid"]) + float(entry["action_paid"])
+        if (
+            bp_excreted < -1e-12
+            or bp_excreted > exc_frac * type0_paid + 1e-12
+            or metabolic_paid - bp_excreted < -1e-12
+        ):
+            return float("inf"), float("inf")
         res_err = abs(
             (entry["resource_after"] - entry["resource_before"])
-            - (entry["regenerated"] - entry["intake"] + corpse_ret)
+            - (entry["regenerated"] - intake_a + corpse_ret)
+        )
+        bp_err = abs(
+            (bp_after - bp_before) - (bp_excreted - intake_b - bp_decayed)
         )
         cell_err = abs(
             (entry["cell_energy_after"] - entry["cell_energy_before"])
             - (
-                entry["intake"]
+                intake_total
                 - entry["maintenance_paid"]
                 - entry["action_paid"]
                 - entry["bud_cost_paid"]
@@ -304,23 +343,52 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
                 - death_lost
             )
         )
-        if not math.isfinite(res_err):
+        univ_before = (
+            float(entry["resource_before"])
+            + bp_before
+            + float(entry["cell_energy_before"])
+        )
+        univ_after = (
+            float(entry["resource_after"])
+            + bp_after
+            + float(entry["cell_energy_after"])
+        )
+        univ_sinks = (
+            (metabolic_paid - bp_excreted)
+            + float(entry["bud_cost_paid"])
+            + float(entry["reproduce_cost_paid"])
+            + (death_lost - corpse_ret)
+            + bp_decayed
+        )
+        univ_err = abs((univ_after - univ_before) - (float(entry["regenerated"]) - univ_sinks))
+        step_res_err = max(res_err, bp_err, univ_err)
+        if not math.isfinite(step_res_err):
             return float("inf"), max_cell_err
         if not math.isfinite(cell_err):
             return max_res_err, float("inf")
-        max_res_err = max(max_res_err, res_err)
+        max_res_err = max(max_res_err, step_res_err)
         max_cell_err = max(max_cell_err, cell_err)
 
     cum = world.cumulative_balance
     cum_corpse = float(cum.get("corpse_energy_returned", 0.0))
+    cum_intake = float(cum["intake"])
+    cum_intake_a = float(cum.get("intake_a", cum_intake))
+    cum_intake_b = float(cum.get("intake_b", 0.0))
+    cum_bp_init = float(cum.get("initial_byproduct", 0.0))
+    cum_bp_curr = float(cum.get("current_byproduct", 0.0))
+    cum_bp_exc = float(cum.get("byproduct_excreted", 0.0))
+    cum_bp_dec = float(cum.get("byproduct_decayed", 0.0))
     cum_res_err = abs(
         (cum["current_resource"] - cum["initial_resource"])
-        - (cum["regenerated"] - cum["intake"] + cum_corpse)
+        - (cum["regenerated"] - cum_intake_a + cum_corpse)
+    )
+    cum_bp_err = abs(
+        (cum_bp_curr - cum_bp_init) - (cum_bp_exc - cum_intake_b - cum_bp_dec)
     )
     cum_cell_err = abs(
         (cum["current_cell_energy"] - cum["initial_energy"])
         - (
-            cum["intake"]
+            cum_intake
             - cum["maintenance_paid"]
             - cum["action_paid"]
             - cum["bud_cost_paid"]
@@ -328,11 +396,29 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
             - cum["death_energy_lost"]
         )
     )
-    if not math.isfinite(cum_res_err):
-        cum_res_err = float("inf")
+    cum_univ_before = (
+        float(cum["initial_resource"]) + cum_bp_init + float(cum["initial_energy"])
+    )
+    cum_univ_after = (
+        float(cum["current_resource"]) + cum_bp_curr + float(cum["current_cell_energy"])
+    )
+    cum_univ_sinks = (
+        (float(cum["maintenance_paid"]) + float(cum["action_paid"]) - cum_bp_exc)
+        + float(cum["bud_cost_paid"])
+        + float(cum["reproduce_cost_paid"])
+        + (float(cum["death_energy_lost"]) - cum_corpse)
+        + cum_bp_dec
+    )
+    cum_univ_err = abs(
+        (cum_univ_after - cum_univ_before)
+        - (float(cum["regenerated"]) - cum_univ_sinks)
+    )
+    cum_env_err = max(cum_res_err, cum_bp_err, cum_univ_err)
+    if not math.isfinite(cum_env_err):
+        cum_env_err = float("inf")
     if not math.isfinite(cum_cell_err):
         cum_cell_err = float("inf")
-    return max(max_res_err, cum_res_err), max(max_cell_err, cum_cell_err)
+    return max(max_res_err, cum_env_err), max(max_cell_err, cum_cell_err)
 
 
 def _execute_world(
@@ -362,6 +448,9 @@ def _execute_world(
     drive_off: bool = False,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    initial_metabolism_type: int = 0,
+    second_metabolism_type: int | None = None,
+    metabolism_mutation_prob: float = 0.0,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
     if physics_config is not None and not isinstance(
@@ -394,6 +483,9 @@ def _execute_world(
         separation_config=separation_config,
         mutation_config=mutation_config,
         bond_energy_transfer_rate=bond_energy_transfer_rate,
+        initial_metabolism_type=initial_metabolism_type,
+        second_metabolism_type=second_metabolism_type,
+        metabolism_mutation_prob=metabolism_mutation_prob,
     )
     series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
     if initial_snapshot is not None:
@@ -576,6 +668,28 @@ def _execute_world(
             series["mean_fertility"].append(f_mean)
             series["max_fertility"].append(f_max)
             series["min_fertility"].append(f_min)
+            series["total_byproduct"].append(float(bal.get("byproduct_after", 0.0)))
+            series["intake_a"].append(float(bal.get("intake_a", bal["intake"])))
+            series["intake_b"].append(float(bal.get("intake_b", 0.0)))
+            series["byproduct_excreted"].append(
+                float(bal.get("byproduct_excreted", 0.0))
+            )
+            series["type0_agents"].append(
+                float(
+                    sum(1 for a in world.agents.values() if a.metabolism_type == 0)
+                )
+            )
+            series["type1_agents"].append(
+                float(
+                    sum(1 for a in world.agents.values() if a.metabolism_type == 1)
+                )
+            )
+            series["type0_cells"].append(
+                float(sum(1 for c in world.cells if c.metabolism_type == 0))
+            )
+            series["type1_cells"].append(
+                float(sum(1 for c in world.cells if c.metabolism_type == 1))
+            )
             if founders:
                 series["shared_scarce_tiles"].append(bal["shared_scarce_tiles"])
                 roots = {
@@ -628,6 +742,11 @@ def run_single_ecology(
     zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
+    second_genome: CPPNGenome | None = None,
+    founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    initial_metabolism_type: int = 0,
+    second_metabolism_type: int | None = None,
+    metabolism_mutation_prob: float = 0.0,
     save_final_genomes: bool = False,
     purpose: str | None = None,
 ) -> dict:
@@ -662,13 +781,18 @@ def run_single_ecology(
         "zero_bond_signals": zero_bond_signals,
         "physics_config": physics_config,
         "drive_off": drive_off,
+        "second_genome": second_genome,
+        "founder_positions": founder_positions,
+        "initial_metabolism_type": initial_metabolism_type,
+        "second_metabolism_type": second_metabolism_type,
+        "metabolism_mutation_prob": metabolism_mutation_prob,
     }
     world, series, status, failure_reason, elapsed = _execute_world(**exec_kwargs)
 
     # Persist artifacts before post-run assertions so failure diagnostics are never lost.
     lineage = world.agent_lineage
     arrays = {col: np.asarray(vals, dtype=float) for col, vals in series.items()}
-    write_metrics_csv_npz(out_path, arrays, header=METRIC_COLUMNS)
+    write_metrics_csv_npz(out_path, arrays, header=tuple(series.keys()))
     _write_json(out_path / "events.json", world.events)
     _write_json(out_path / "lineage.json", lineage)
     final_snap = world.snapshot()
@@ -679,6 +803,7 @@ def run_single_ecology(
                 "id": agent.id,
                 "agent_order": int(agent.agent_order),
                 "generation": int(agent.generation),
+                "metabolism_type": int(agent.metabolism_type),
                 "cell_count": len(agent.cells),
                 "genome_hash": world._agent_lineage[agent.id]["genome_hash"],
                 "genome": agent.genome.to_dict(),
@@ -695,6 +820,12 @@ def run_single_ecology(
         "seed": int(seed),
         "founder_kind": founder_kind,
         "founder_genome": genome.to_dict(),
+        "second_genome": None if second_genome is None else second_genome.to_dict(),
+        "founder_positions": (
+            None
+            if founder_positions is None
+            else [list(p) for p in founder_positions]
+        ),
         "resource_config": asdict(resource_config),
         "cost_config": asdict(cost_config),
         "death_config": asdict(death_config),
@@ -709,6 +840,11 @@ def run_single_ecology(
         "birth_profile": birth_profile,
         "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
+        "initial_metabolism_type": int(initial_metabolism_type),
+        "second_metabolism_type": (
+            None if second_metabolism_type is None else int(second_metabolism_type)
+        ),
+        "metabolism_mutation_prob": float(metabolism_mutation_prob),
         "environment_sensing": bool(environment_sensing),
         "zero_environment_inputs": bool(zero_environment_inputs),
         "bond_signaling": bool(bond_signaling),
@@ -804,6 +940,8 @@ def run_single_ecology(
         e for e in world.events if e["event"] == "agent_birth" and e["status"] == "born"
     ]
     cell_profile_by_id: dict[str, int] = {"cell-000000": 0}
+    if second_genome is not None:
+        cell_profile_by_id["cell-000001"] = 0
     profile1_agent_births = 0
     for ev in world.events:
         if ev["event"] == "bud" and ev.get("status") == "born":
@@ -816,26 +954,27 @@ def run_single_ecology(
         raise RuntimeError(
             f"unexpected Profile 1 agent_birth ({profile1_agent_births}) while reproduce disabled"
         )
+    total_initial_energy = float(cum["initial_energy"])
     post_initial_births = sum(
         1
         for e in agent_birth_events
         if cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
-        > initial_energy
+        > total_initial_energy
     )
     post_initial_gen2plus_births = sum(
         1
         for e in agent_birth_events
         if int(e["generation"]) >= 2
         and cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
-        > initial_energy
+        > total_initial_energy
     )
     post_initial_spent_births = sum(
         1
         for e in agent_birth_events
         if cum_intake_by_interval.get(int(e["control_interval"]), live_cum_intake)
-        > initial_energy
+        > total_initial_energy
         and cum_spent_by_interval.get(int(e["control_interval"]), live_cum_spent)
-        > initial_energy
+        > total_initial_energy
     )
 
     alive_ids = set(world.agents)
@@ -1066,6 +1205,59 @@ def run_single_ecology(
         min(series["min_fertility"], default=final_f_min)
     )
 
+    # Cross-check metabolism_type mutations between lineage diffs and agent_birth events.
+    meta_flipped_ids: set[str] = set()
+    meta_0_to_1 = 0
+    meta_1_to_0 = 0
+    for entry in lineage:
+        parent_id = entry["parent_agent_id"]
+        if parent_id is None:
+            continue
+        parent_mt = int(lineage_by_id[parent_id].get("metabolism_type", 0))
+        child_mt = int(entry.get("metabolism_type", 0))
+        if child_mt != parent_mt:
+            meta_flipped_ids.add(entry["id"])
+            if parent_mt == 0 and child_mt == 1:
+                meta_0_to_1 += 1
+            elif parent_mt == 1 and child_mt == 0:
+                meta_1_to_0 += 1
+    event_meta_flipped_ids = {
+        e["child_agent_id"]
+        for e in agent_birth_events
+        if e.get("metabolism_mutated")
+    }
+    if meta_flipped_ids != event_meta_flipped_ids:
+        raise RuntimeError(
+            f"metabolism_type mutation mismatch between lineage ({len(meta_flipped_ids)}) "
+            f"and agent_birth events ({len(event_meta_flipped_ids)})"
+        )
+    final_type0_agents = sum(
+        1 for a in world.agents.values() if a.metabolism_type == 0
+    )
+    final_type1_agents = sum(
+        1 for a in world.agents.values() if a.metabolism_type == 1
+    )
+    final_type0_cells = sum(1 for c in world.cells if c.metabolism_type == 0)
+    final_type1_cells = sum(1 for c in world.cells if c.metabolism_type == 1)
+    type1_births = sum(
+        1
+        for e in agent_birth_events
+        if int(e.get("child_metabolism_type", 0)) == 1
+    )
+    type1_parent_births = sum(
+        1
+        for e in agent_birth_events
+        if int(lineage_by_id[e["parent_agent_id"]].get("metabolism_type", 0)) == 1
+        and int(e.get("child_metabolism_type", 0)) == 1
+    )
+    coexistence_intervals = sum(
+        1
+        for t0, t1 in zip(series["type0_agents"], series["type1_agents"])
+        if t0 >= 1.0 and t1 >= 1.0
+    )
+    final_coexistence = bool(final_type0_agents >= 1 and final_type1_agents >= 1)
+    byproduct_enabled = resource_config.byproduct is not None
+
     return {
         "condition": condition,
         "seed": int(seed),
@@ -1181,6 +1373,31 @@ def run_single_ecology(
         "final_min_fertility": float(final_f_min),
         "peak_max_fertility_observed": peak_max_fertility_observed,
         "lowest_min_fertility_observed": lowest_min_fertility_observed,
+        "byproduct_enabled": bool(byproduct_enabled),
+        "initial_metabolism_type": int(initial_metabolism_type),
+        "second_metabolism_type": (
+            None if second_metabolism_type is None else int(second_metabolism_type)
+        ),
+        "metabolism_mutation_prob": float(metabolism_mutation_prob),
+        "metabolism_mutations_total": int(len(meta_flipped_ids)),
+        "metabolism_0_to_1": int(meta_0_to_1),
+        "metabolism_1_to_0": int(meta_1_to_0),
+        "type1_births": int(type1_births),
+        "type1_parent_births": int(type1_parent_births),
+        "final_type0_agents": int(final_type0_agents),
+        "final_type1_agents": int(final_type1_agents),
+        "final_type0_cells": int(final_type0_cells),
+        "final_type1_cells": int(final_type1_cells),
+        "max_type1_agents_observed": int(max(series["type1_agents"], default=0.0)),
+        "max_type1_cells_observed": int(max(series["type1_cells"], default=0.0)),
+        "coexistence_intervals": int(coexistence_intervals),
+        "final_coexistence": final_coexistence,
+        "cumulative_intake_a": float(cum.get("intake_a", cum["intake"])),
+        "cumulative_intake_b": float(cum.get("intake_b", 0.0)),
+        "cumulative_byproduct_excreted": float(cum.get("byproduct_excreted", 0.0)),
+        "cumulative_byproduct_diffused": float(cum.get("byproduct_diffused", 0.0)),
+        "cumulative_byproduct_decayed": float(cum.get("byproduct_decayed", 0.0)),
+        "final_total_byproduct": float(world.resource_grid.total_byproduct),
         "cumulative_maintenance_paid": float(cum["maintenance_paid"]),
         "cumulative_action_paid": float(cum["action_paid"]),
         "cumulative_bud_cost_paid": float(cum["bud_cost_paid"]),
@@ -1192,7 +1409,9 @@ def run_single_ecology(
         "corpse_return_efficiency": (
             float(cum_corpse_returned / cum_death_lost) if cum_death_lost > 0.0 else 0.0
         ),
-        "intake_to_initial_energy_ratio": float(cum["intake"] / initial_energy),
+        "intake_to_initial_energy_ratio": float(
+            cum["intake"] / total_initial_energy
+        ),
         "post_initial_energy_agent_births": int(post_initial_births),
         "post_initial_energy_gen2plus_births": int(post_initial_gen2plus_births),
         "post_initial_energy_spent_agent_births": int(post_initial_spent_births),

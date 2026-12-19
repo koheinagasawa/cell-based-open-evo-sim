@@ -218,6 +218,46 @@ class SoilFertilityConfig:
 
 
 @dataclass(frozen=True)
+class ByproductConfig:
+    """Opt-in secondary resource (Resource B) excreted from Type 0 metabolic costs.
+
+    Thermodynamic contract:
+      - Resource B has zero external regeneration; it is populated solely from
+        excretion_fraction * actual_paid(maintenance + action) of Type 0 cells.
+      - Type 1 cells harvest Resource B and do not excrete back into B (preventing
+        perpetual-motion loops).
+      - Resource B diffuses conservatively via 4-neighbor reflective diffusion and
+        may decay exponentially by decay_rate per interval.
+    """
+
+    capacity: float = 2.0
+    initial_fill: float = 0.0
+    excretion_fraction: float = 0.0
+    diffusion_rate: float = 0.0
+    decay_rate: float = 0.0
+
+    def __post_init__(self) -> None:
+        cap = _require_finite_real(self.capacity, "capacity")
+        fill = _require_finite_real(self.initial_fill, "initial_fill")
+        if fill > 1.0:
+            raise ValueError("initial_fill must be within [0, 1]")
+        exc = _require_finite_real(self.excretion_fraction, "excretion_fraction")
+        if exc > 1.0:
+            raise ValueError("excretion_fraction must be within [0, 1]")
+        diff = _require_finite_real(self.diffusion_rate, "diffusion_rate")
+        if diff > 0.25:
+            raise ValueError("diffusion_rate must be within [0, 0.25]")
+        dec = _require_finite_real(self.decay_rate, "decay_rate")
+        if dec > 1.0:
+            raise ValueError("decay_rate must be within [0, 1]")
+        object.__setattr__(self, "capacity", cap)
+        object.__setattr__(self, "initial_fill", fill)
+        object.__setattr__(self, "excretion_fraction", exc)
+        object.__setattr__(self, "diffusion_rate", diff)
+        object.__setattr__(self, "decay_rate", dec)
+
+
+@dataclass(frozen=True)
 class ResourceGridConfig:
     """Configuration for a finite, regenerating 2D resource grid."""
 
@@ -233,6 +273,7 @@ class ResourceGridConfig:
     regen_switch_interval: int | None = None
     diffusion_rate: float = 0.0
     soil_fertility: SoilFertilityConfig | None = None
+    byproduct: ByproductConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "width", _require_positive_int(self.width, "width"))
@@ -311,6 +352,10 @@ class ResourceGridConfig:
             self.soil_fertility, SoilFertilityConfig
         ):
             raise ValueError("soil_fertility must be a SoilFertilityConfig or None")
+        if self.byproduct is not None and not isinstance(
+            self.byproduct, ByproductConfig
+        ):
+            raise ValueError("byproduct must be a ByproductConfig or None")
 
 
 class ResourceGrid:
@@ -352,6 +397,23 @@ class ResourceGrid:
                 dtype=float,
             )
         )
+        self.byproduct_amounts: np.ndarray | None = (
+            None
+            if config.byproduct is None
+            else np.full(
+                (config.height, config.width),
+                config.byproduct.capacity * config.byproduct.initial_fill,
+                dtype=float,
+            )
+        )
+        self.last_intake_a: float = 0.0
+        self.last_intake_b: float = 0.0
+
+    @property
+    def total_byproduct(self) -> float:
+        if self.byproduct_amounts is None:
+            return 0.0
+        return float(np.sum(self.byproduct_amounts))
 
     def fertility_stats(self) -> tuple[float, float, float]:
         """Return (mean, min, max) soil fertility; fast-path (1.0, 1.0, 1.0) when disabled."""
@@ -381,32 +443,43 @@ class ResourceGrid:
             return (iy, ix)
         return None
 
-    def sense_local(self, position) -> tuple[float, float, float]:
+    def sense_local(
+        self, position, *, metabolism_type: int = 0
+    ) -> tuple[float, float, float]:
         """Return normalized (local_resource, grad_x, grad_y) at position.
 
         Uses the same tile_index mapping as harvest(). Off-grid positions and
         zero-capacity grids return (0.0, 0.0, 0.0). Adjacent tiles outside the
         grid are treated as 0.0 (matching off-grid harvest=0), producing an
-        inward gradient at boundary tiles.
+        inward gradient at boundary tiles. When byproduct is enabled and
+        metabolism_type == 1, senses byproduct_amounts normalized by byproduct.capacity.
         """
+        if (
+            not isinstance(metabolism_type, Integral)
+            or isinstance(metabolism_type, bool)
+            or int(metabolism_type) not in (0, 1)
+        ):
+            raise ValueError("metabolism_type must be 0 or 1")
+        if int(metabolism_type) == 1 and self.byproduct_amounts is None:
+            raise ValueError("metabolism_type=1 requires resource_config.byproduct")
         idx = self.tile_index(position)
-        if idx is None or self.config.capacity <= 0.0:
+        if int(metabolism_type) == 1:
+            assert self.byproduct_amounts is not None
+            assert self.config.byproduct is not None
+            arr = self.byproduct_amounts
+            cap = self.config.byproduct.capacity
+        else:
+            arr = self.amounts
+            cap = self.config.capacity
+        if idx is None or cap <= 0.0:
             return 0.0, 0.0, 0.0
         iy, ix = idx
-        inv_cap = 1.0 / self.config.capacity
-        local = float(self.amounts[iy, ix]) * inv_cap
-        r_right = (
-            float(self.amounts[iy, ix + 1]) * inv_cap
-            if ix + 1 < self.config.width
-            else 0.0
-        )
-        r_left = float(self.amounts[iy, ix - 1]) * inv_cap if ix - 1 >= 0 else 0.0
-        r_up = (
-            float(self.amounts[iy + 1, ix]) * inv_cap
-            if iy + 1 < self.config.height
-            else 0.0
-        )
-        r_down = float(self.amounts[iy - 1, ix]) * inv_cap if iy - 1 >= 0 else 0.0
+        inv_cap = 1.0 / cap
+        local = float(arr[iy, ix]) * inv_cap
+        r_right = float(arr[iy, ix + 1]) * inv_cap if ix + 1 < self.config.width else 0.0
+        r_left = float(arr[iy, ix - 1]) * inv_cap if ix - 1 >= 0 else 0.0
+        r_up = float(arr[iy + 1, ix]) * inv_cap if iy + 1 < self.config.height else 0.0
+        r_down = float(arr[iy - 1, ix]) * inv_cap if iy - 1 >= 0 else 0.0
         return local, 0.5 * (r_right - r_left), 0.5 * (r_up - r_down)
 
     def validate(self) -> None:
@@ -427,19 +500,25 @@ class ResourceGrid:
                 or float(np.max(self.fertility)) > sf.max_fertility + 1e-12
             ):
                 raise ValueError("resource grid fertility is out of valid bounds")
+        if self.byproduct_amounts is not None:
+            bp = self.config.byproduct
+            assert bp is not None
+            if (
+                self.byproduct_amounts.shape != (self.config.height, self.config.width)
+                or not np.isfinite(self.byproduct_amounts).all()
+                or float(np.min(self.byproduct_amounts)) < -1e-12
+                or float(np.max(self.byproduct_amounts)) > bp.capacity + 1e-12
+            ):
+                raise ValueError("resource grid byproduct_amounts are out of valid bounds")
 
-    def harvest(
+    def _harvest_pool(
         self,
+        pool_amounts: np.ndarray,
         cells: Sequence,
         *,
-        scarce_recipients: dict[tuple[int, int], list[str]] | None = None,
+        deplete_fertility: bool,
+        scarce_recipients: dict[tuple[int, int], list[str]] | None,
     ) -> tuple[float, dict[str, float]]:
-        """Passively transfer resource from tiles to occupying cells.
-
-        Cells sharing a depleted tile split available resource proportionally to
-        their capped demand in a deterministic, input-order-invariant way.
-        Optional observation records only actual recipients on undersupplied tiles.
-        """
         per_cell: dict[str, float] = {}
         buckets: dict[tuple[int, int], list] = {}
         for cell in cells:
@@ -459,7 +538,7 @@ class ResourceGrid:
                 for c in occupants
             ]
             total_demand = float(sum(demands))
-            available = float(self.amounts[iy, ix])
+            available = float(pool_amounts[iy, ix])
             if available <= 0.0 or total_demand <= 0.0:
                 for c in occupants:
                     per_cell[c.id] = 0.0
@@ -483,9 +562,10 @@ class ResourceGrid:
                 c.energy = after
                 per_cell[c.id] = actual
                 tile_taken += actual
-            self.amounts[iy, ix] = max(0.0, available - tile_taken)
+            pool_amounts[iy, ix] = max(0.0, available - tile_taken)
             if (
-                self.fertility is not None
+                deplete_fertility
+                and self.fertility is not None
                 and tile_taken > 0.0
                 and self.config.soil_fertility is not None
                 and self.config.soil_fertility.harvest_depletion_rate > 0.0
@@ -500,20 +580,72 @@ class ResourceGrid:
 
         return float(total_taken), per_cell
 
-    def deposit_batch(
-        self, deposits: Sequence[tuple[str, Sequence[float], float]]
+    def harvest(
+        self,
+        cells: Sequence,
+        *,
+        scarce_recipients: dict[tuple[int, int], list[str]] | None = None,
     ) -> tuple[float, dict[str, float]]:
-        """Deposit requested resource amounts into occupying tiles order-invariantly.
+        """Passively transfer resource from tiles to occupying cells.
 
-        Multiple deposits on the same tile split available capacity proportionally
-        in canonical cell-ID order; off-grid and over-capacity amounts dissipate.
+        Cells sharing a depleted tile split available resource proportionally to
+        their capped demand in a deterministic, input-order-invariant way.
+        When byproduct is enabled, metabolism_type==0 cells harvest Resource A
+        (amounts) and metabolism_type==1 cells harvest Resource B (byproduct_amounts);
+        fertility depletion and scarce_recipients apply strictly to Resource A.
         """
+        if self.byproduct_amounts is None:
+            taken_a, per_cell = self._harvest_pool(
+                self.amounts,
+                cells,
+                deplete_fertility=True,
+                scarce_recipients=scarce_recipients,
+            )
+            self.last_intake_a = taken_a
+            self.last_intake_b = 0.0
+            return taken_a, per_cell
+
+        type0_cells = []
+        type1_cells = []
+        for c in cells:
+            mt = getattr(c, "metabolism_type", 0)
+            if mt == 0:
+                type0_cells.append(c)
+            elif mt == 1:
+                type1_cells.append(c)
+            else:
+                raise ValueError(f"unsupported cell metabolism_type: {mt!r}")
+        taken_a, per_a = self._harvest_pool(
+            self.amounts,
+            type0_cells,
+            deplete_fertility=True,
+            scarce_recipients=scarce_recipients,
+        )
+        taken_b, per_b = self._harvest_pool(
+            self.byproduct_amounts,
+            type1_cells,
+            deplete_fertility=False,
+            scarce_recipients=None,
+        )
+        self.last_intake_a = taken_a
+        self.last_intake_b = taken_b
+        per_cell = {**per_a, **per_b}
+        return float(taken_a + taken_b), per_cell
+
+    def _deposit_pool_batch(
+        self,
+        pool_amounts: np.ndarray,
+        capacity: float,
+        deposits: Sequence[tuple[str, Sequence[float], float]],
+        *,
+        method_name: str,
+    ) -> tuple[float, dict[str, float]]:
         per_cell: dict[str, float] = {}
         seen_ids: set[str] = set()
         buckets: dict[tuple[int, int], list[tuple[str, float]]] = {}
         for cell_id, position, requested in deposits:
             if cell_id in seen_ids:
-                raise ValueError(f"duplicate cell_id in deposit_batch: {cell_id}")
+                raise ValueError(f"duplicate cell_id in {method_name}: {cell_id}")
             seen_ids.add(cell_id)
             req = _require_finite_real(requested, "deposit amount")
             idx = self.tile_index(position)
@@ -527,18 +659,18 @@ class ResourceGrid:
             iy, ix = idx
             entries = sorted(buckets[idx], key=lambda item: item[0])
             reqs = [req for _, req in entries]
-            before = float(self.amounts[iy, ix])
-            room = max(0.0, self.config.capacity - before)
+            before = float(pool_amounts[iy, ix])
+            room = max(0.0, capacity - before)
             if room <= 0.0:
                 for cell_id, _ in entries:
                     per_cell[cell_id] = 0.0
                 continue
             shares = _proportional_shares(reqs, room)
             raw_sum = float(sum(shares))
-            after = min(self.config.capacity, before + raw_sum)
+            after = min(capacity, before + raw_sum)
             if after - before > raw_sum:
                 after = float(np.nextafter(after, before))
-            self.amounts[iy, ix] = after
+            pool_amounts[iy, ix] = after
             actual_tile = max(0.0, after - before)
             if raw_sum > 0.0 and actual_tile < raw_sum:
                 scale = actual_tile / raw_sum
@@ -548,6 +680,28 @@ class ResourceGrid:
             total_deposited += actual_tile
 
         return float(total_deposited), per_cell
+
+    def deposit_batch(
+        self, deposits: Sequence[tuple[str, Sequence[float], float]]
+    ) -> tuple[float, dict[str, float]]:
+        """Deposit requested resource amounts into occupying Resource A tiles order-invariantly."""
+        return self._deposit_pool_batch(
+            self.amounts, self.config.capacity, deposits, method_name="deposit_batch"
+        )
+
+    def deposit_byproduct_batch(
+        self, deposits: Sequence[tuple[str, Sequence[float], float]]
+    ) -> tuple[float, dict[str, float]]:
+        """Deposit requested byproduct amounts into occupying Resource B tiles order-invariantly."""
+        if self.byproduct_amounts is None:
+            return 0.0, {cell_id: 0.0 for cell_id, _, _ in deposits}
+        assert self.config.byproduct is not None
+        return self._deposit_pool_batch(
+            self.byproduct_amounts,
+            self.config.byproduct.capacity,
+            deposits,
+            method_name="deposit_byproduct_batch",
+        )
 
     def enrich_soil_batch(
         self, deaths: Sequence[tuple[str, Sequence[float]]]
@@ -621,34 +775,63 @@ class ResourceGrid:
             )
         return regenerated
 
-    def diffuse(self) -> float:
-        """Conservatively diffuse resources to 4-connected neighbors with reflective boundaries."""
-        d = self.config.diffusion_rate
-        if d == 0.0:
+    def _diffuse_pool(
+        self, pool_amounts: np.ndarray, capacity: float, rate: float
+    ) -> float:
+        if rate == 0.0:
             return 0.0
-        a = self.amounts
-        delta = np.zeros_like(a)
+        delta = np.zeros_like(pool_amounts)
         moved = 0.0
-        if a.shape[1] > 1:
-            fx = d * (a[:, :-1] - a[:, 1:])
+        if pool_amounts.shape[1] > 1:
+            fx = rate * (pool_amounts[:, :-1] - pool_amounts[:, 1:])
             delta[:, :-1] -= fx
             delta[:, 1:] += fx
             moved += float(np.sum(np.abs(fx)))
-        if a.shape[0] > 1:
-            fy = d * (a[:-1, :] - a[1:, :])
+        if pool_amounts.shape[0] > 1:
+            fy = rate * (pool_amounts[:-1, :] - pool_amounts[1:, :])
             delta[:-1, :] -= fy
             delta[1:, :] += fy
             moved += float(np.sum(np.abs(fy)))
-        updated = a + delta
+        updated = pool_amounts + delta
         if (
             not np.isfinite(updated).all()
             or float(np.min(updated)) < -1e-12
-            or float(np.max(updated)) > self.config.capacity + 1e-12
+            or float(np.max(updated)) > capacity + 1e-12
         ):
             raise ValueError("diffusion produced out-of-bounds resource amounts")
-        np.clip(updated, 0.0, self.config.capacity, out=updated)
-        self.amounts[...] = updated
+        np.clip(updated, 0.0, capacity, out=updated)
+        pool_amounts[...] = updated
         return float(moved)
+
+    def diffuse(self) -> float:
+        """Conservatively diffuse Resource A to 4-connected neighbors with reflective boundaries."""
+        return self._diffuse_pool(
+            self.amounts, self.config.capacity, self.config.diffusion_rate
+        )
+
+    def diffuse_byproduct(self) -> float:
+        """Conservatively diffuse Resource B to 4-connected neighbors with reflective boundaries."""
+        if self.byproduct_amounts is None:
+            return 0.0
+        assert self.config.byproduct is not None
+        return self._diffuse_pool(
+            self.byproduct_amounts,
+            self.config.byproduct.capacity,
+            self.config.byproduct.diffusion_rate,
+        )
+
+    def decay_byproduct(self) -> float:
+        """Apply exponential decay to Resource B and return exact decayed total."""
+        if self.byproduct_amounts is None:
+            return 0.0
+        assert self.config.byproduct is not None
+        rate = self.config.byproduct.decay_rate
+        if rate == 0.0:
+            return 0.0
+        before = self.byproduct_amounts.copy()
+        updated = np.clip(before * (1.0 - rate), 0.0, self.config.byproduct.capacity)
+        self.byproduct_amounts[...] = updated
+        return float(np.sum(before - self.byproduct_amounts))
 
     def snapshot(self) -> dict:
         return {
@@ -684,6 +867,17 @@ class ResourceGrid:
             ),
             "fertility": (
                 None if self.fertility is None else self.fertility.tolist()
+            ),
+            "byproduct_config": (
+                None
+                if self.config.byproduct is None
+                else asdict(self.config.byproduct)
+            ),
+            "total_byproduct": self.total_byproduct,
+            "byproduct_amounts": (
+                None
+                if self.byproduct_amounts is None
+                else self.byproduct_amounts.tolist()
             ),
         }
 
@@ -905,6 +1099,7 @@ class LifecycleAgent(Agent):
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
         profile_one_reproduce_enabled: bool = True,
+        metabolism_type: int = 0,
     ) -> None:
         if (
             not isinstance(genome, CPPNGenome)
@@ -934,6 +1129,12 @@ class LifecycleAgent(Agent):
                 raise ValueError(
                     "generation > 0 agent requires a nonempty string parent_agent_id"
                 )
+        if (
+            not isinstance(metabolism_type, Integral)
+            or isinstance(metabolism_type, bool)
+            or int(metabolism_type) not in (0, 1)
+        ):
+            raise ValueError("metabolism_type must be 0 or 1")
         resolved_birth_profile, interpreter = _build_lifecycle_interpreter(
             birth_profile,
             profile_one_contraction_slot,
@@ -948,6 +1149,7 @@ class LifecycleAgent(Agent):
         self._birth_profile = resolved_birth_profile
         self._profile_one_contraction_slot = int(profile_one_contraction_slot)
         self._profile_one_reproduce_enabled = profile_one_reproduce_enabled
+        self._metabolism_type = int(metabolism_type)
         super().__init__(genome, interpreter, id=f"agent-{self._agent_order:06d}")
 
     @property
@@ -974,16 +1176,23 @@ class LifecycleAgent(Agent):
     def profile_one_reproduce_enabled(self) -> bool:
         return self._profile_one_reproduce_enabled
 
+    @property
+    def metabolism_type(self) -> int:
+        return self._metabolism_type
+
     def inherit_offspring(
         self,
         agent_order: int,
         *,
         genome: CPPNGenome | None = None,
         flip_birth_profile: bool = False,
+        flip_metabolism_type: bool = False,
     ) -> LifecycleAgent:
         """Create an independent offspring Agent inheriting genotype and rules."""
         if not isinstance(flip_birth_profile, bool):
             raise ValueError("flip_birth_profile must be a boolean")
+        if not isinstance(flip_metabolism_type, bool):
+            raise ValueError("flip_metabolism_type must be a boolean")
         if flip_birth_profile:
             if self._raw_birth_profile is None:
                 raise ValueError(
@@ -992,6 +1201,11 @@ class LifecycleAgent(Agent):
             next_birth_profile: int | None = 1 - self._birth_profile
         else:
             next_birth_profile = self._raw_birth_profile
+        next_metabolism = (
+            1 - self._metabolism_type
+            if flip_metabolism_type
+            else self._metabolism_type
+        )
         return LifecycleAgent(
             self.genome.copy() if genome is None else genome,
             agent_order=agent_order,
@@ -1000,6 +1214,7 @@ class LifecycleAgent(Agent):
             birth_profile=next_birth_profile,
             profile_one_contraction_slot=self._profile_one_contraction_slot,
             profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
+            metabolism_type=next_metabolism,
         )
 
 
@@ -1050,6 +1265,10 @@ class _LifecycleCell(Cell):
     @property
     def development_position(self) -> tuple[float, ...]:
         return self._development_position
+
+    @property
+    def metabolism_type(self) -> int:
+        return self._agent.metabolism_type
 
     @property
     def agent_id(self) -> str:
@@ -1137,6 +1356,9 @@ class SharedLifecycleWorld(World):
         founder_positions: (
             tuple[tuple[float, float], tuple[float, float]] | None
         ) = None,
+        initial_metabolism_type: int = 0,
+        second_metabolism_type: int | None = None,
+        metabolism_mutation_prob: float = 0.0,
     ):
         if not isinstance(environment_sensing, bool):
             raise ValueError("environment_sensing must be a boolean")
@@ -1292,10 +1514,47 @@ class SharedLifecycleWorld(World):
         )
         if transfer_rate > 0.25:
             raise ValueError("bond_energy_transfer_rate must be within [0, 0.25]")
+        if (
+            not isinstance(initial_metabolism_type, Integral)
+            or isinstance(initial_metabolism_type, bool)
+            or int(initial_metabolism_type) not in (0, 1)
+        ):
+            raise ValueError("initial_metabolism_type must be 0 or 1")
+        if second_metabolism_type is not None:
+            if second_genome is None:
+                raise ValueError(
+                    "second_metabolism_type requires second_genome"
+                )
+            if (
+                not isinstance(second_metabolism_type, Integral)
+                or isinstance(second_metabolism_type, bool)
+                or int(second_metabolism_type) not in (0, 1)
+            ):
+                raise ValueError("second_metabolism_type must be 0 or 1")
+        meta_mut_prob = _require_finite_real(
+            metabolism_mutation_prob, "metabolism_mutation_prob"
+        )
+        if meta_mut_prob > 1.0:
+            raise ValueError("metabolism_mutation_prob must be within [0, 1]")
+        has_byproduct = (
+            resource_config is not None and resource_config.byproduct is not None
+        )
+        if (
+            int(initial_metabolism_type) == 1
+            or (
+                second_metabolism_type is not None
+                and int(second_metabolism_type) == 1
+            )
+            or meta_mut_prob > 0.0
+        ) and not has_byproduct:
+            raise ValueError(
+                "Type 1 metabolism and metabolism_mutation_prob > 0 require resource_config.byproduct"
+            )
 
         self.max_cells = int(max_cells)
         self._energy_max = max_energy
         self.birth_profile_mutation_prob = bp_mut_prob
+        self.metabolism_mutation_prob = meta_mut_prob
         self.bond_energy_transfer_rate = transfer_rate
         self.environment_sensing = environment_sensing
         self.zero_environment_inputs = zero_environment_inputs
@@ -1320,9 +1579,14 @@ class SharedLifecycleWorld(World):
         self._initial_resource = (
             0.0 if self.resource_grid is None else self.resource_grid.total_resource
         )
+        self._initial_byproduct = (
+            0.0 if self.resource_grid is None else self.resource_grid.total_byproduct
+        )
         self._cumulative_totals: dict[str, float] = {
             "regenerated": 0.0,
             "intake": 0.0,
+            "intake_a": 0.0,
+            "intake_b": 0.0,
             "bond_energy_transferred": 0.0,
             "maintenance_due": 0.0,
             "maintenance_paid": 0.0,
@@ -1330,6 +1594,10 @@ class SharedLifecycleWorld(World):
             "action_due": 0.0,
             "action_paid": 0.0,
             "action_shortfall": 0.0,
+            "type0_metabolic_paid": 0.0,
+            "byproduct_excreted": 0.0,
+            "byproduct_diffused": 0.0,
+            "byproduct_decayed": 0.0,
             "bud_cost_paid": 0.0,
             "reproduce_cost_paid": 0.0,
             "death_energy_lost": 0.0,
@@ -1355,6 +1623,16 @@ class SharedLifecycleWorld(World):
         }
         self._candidate_ids: tuple[str, ...] | None = None
 
+        founder_metabolisms = (
+            (int(initial_metabolism_type),)
+            if second_genome is None
+            else (
+                int(initial_metabolism_type),
+                int(initial_metabolism_type)
+                if second_metabolism_type is None
+                else int(second_metabolism_type),
+            )
+        )
         founders = []
         cells = []
         for order, g in enumerate(genomes):
@@ -1364,6 +1642,7 @@ class SharedLifecycleWorld(World):
                 birth_profile=birth_profile,
                 profile_one_contraction_slot=profile_one_contraction_slot,
                 profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+                metabolism_type=founder_metabolisms[order],
             )
             self._register_agent_lineage(agent, birth_control_interval=0)
             position = (
@@ -1476,7 +1755,9 @@ class SharedLifecycleWorld(World):
             env = np.zeros(len(SENSING_INPUT_IDS), dtype=float)
         else:
             assert self.resource_grid is not None
-            local, gx, gy = self.resource_grid.sense_local(cell.position)
+            local, gx, gy = self.resource_grid.sense_local(
+                cell.position, metabolism_type=cell.metabolism_type
+            )
             norm_energy = float(cell.energy) / self._energy_max
             env = np.array([local, gx, gy, norm_energy], dtype=float)
         if not self.bond_signaling:
@@ -1533,6 +1814,7 @@ class SharedLifecycleWorld(World):
             "generation": agent.generation,
             "birth_control_interval": int(birth_control_interval),
             "birth_profile": agent.birth_profile,
+            "metabolism_type": agent.metabolism_type,
             "profile_one_contraction_slot": agent.profile_one_contraction_slot,
             "profile_one_reproduce_enabled": agent.profile_one_reproduce_enabled,
             "hidden_nodes": len(agent.genome.nodes) - agent.genome.output_size,
@@ -1573,6 +1855,14 @@ class SharedLifecycleWorld(World):
         ss = np.random.SeedSequence([self.seed, 0x53545255, int(child_agent_order)])
         return np.random.Generator(np.random.PCG64(ss))
 
+    def _metabolism_mutation_rng(
+        self, child_agent_order: int
+    ) -> np.random.Generator:
+        # Stream tag 0x4D455441 ('META') decouples metabolism_type flips from
+        # parameter, structural, and birth_profile RNG streams.
+        ss = np.random.SeedSequence([self.seed, 0x4D455441, int(child_agent_order)])
+        return np.random.Generator(np.random.PCG64(ss))
+
     @property
     def extinct(self) -> bool:
         return len(self.cells) == 0
@@ -1594,10 +1884,16 @@ class SharedLifecycleWorld(World):
         return {
             "initial_energy": self._initial_energy,
             "initial_resource": self._initial_resource,
+            "initial_byproduct": self._initial_byproduct,
             "current_resource": (
                 0.0
                 if self.resource_grid is None
                 else self.resource_grid.total_resource
+            ),
+            "current_byproduct": (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_byproduct
             ),
             "current_cell_energy": float(sum(float(c.energy) for c in self.cells)),
             **self._cumulative_totals,
@@ -1822,10 +2118,16 @@ class SharedLifecycleWorld(World):
             bp_rng = self._birth_profile_mutation_rng(self._next_agent_order)
             if float(bp_rng.random()) < self.birth_profile_mutation_prob:
                 birth_profile_mutated = True
+        metabolism_mutated = False
+        if self.metabolism_mutation_prob > 0.0:
+            meta_rng = self._metabolism_mutation_rng(self._next_agent_order)
+            if float(meta_rng.random()) < self.metabolism_mutation_prob:
+                metabolism_mutated = True
         child_agent = parent_agent.inherit_offspring(
             self._next_agent_order,
             genome=mutated_genome,
             flip_birth_profile=birth_profile_mutated,
+            flip_metabolism_type=metabolism_mutated,
         )
         child_genome_hash = _genome_hash(child_agent.genome)
         child = self._new_cell(
@@ -1868,6 +2170,8 @@ class SharedLifecycleWorld(World):
             child_profile=child.profile,
             child_birth_profile=child_agent.birth_profile,
             birth_profile_mutated=birth_profile_mutated,
+            child_metabolism_type=child_agent.metabolism_type,
+            metabolism_mutated=metabolism_mutated,
             structural_mutation=_copy_structural_record(structural_record),
             genome_hash=child_genome_hash,
             mutation_count=len(mutation_records),
@@ -1921,7 +2225,7 @@ class SharedLifecycleWorld(World):
                 cells_by_id[cid].energy = updated
         return float(total_transferred)
 
-    def _apply_metabolism(self) -> dict[str, float]:
+    def _apply_metabolism(self) -> tuple[dict[str, float], list[tuple[_LifecycleCell, float]]]:
         totals = {
             "maintenance_due": 0.0,
             "maintenance_paid": 0.0,
@@ -1929,7 +2233,9 @@ class SharedLifecycleWorld(World):
             "action_due": 0.0,
             "action_paid": 0.0,
             "action_shortfall": 0.0,
+            "type0_metabolic_paid": 0.0,
         }
+        paid_by_cell: list[tuple[_LifecycleCell, float]] = []
         action_rate = self.cost_config.contraction_cost_rate
         for cell in self.cells:
             maint_due = self.cost_config.maintenance_cost_for(cell.profile)
@@ -1945,13 +2251,39 @@ class SharedLifecycleWorld(World):
             energy = max(0.0, energy - action_paid)
 
             cell.energy = energy
+            actual_paid = maint_paid + action_paid
+            paid_by_cell.append((cell, actual_paid))
             totals["maintenance_due"] += maint_due
             totals["maintenance_paid"] += maint_paid
             totals["maintenance_shortfall"] += maint_shortfall
             totals["action_due"] += action_due
             totals["action_paid"] += action_paid
             totals["action_shortfall"] += action_shortfall
-        return totals
+            if cell.metabolism_type == 0:
+                totals["type0_metabolic_paid"] += actual_paid
+        return totals, paid_by_cell
+
+    def _excrete_byproduct(
+        self, paid_by_cell: Sequence[tuple[_LifecycleCell, float]]
+    ) -> float:
+        if (
+            self.resource_grid is None
+            or self.resource_grid.byproduct_amounts is None
+            or self.resource_grid.config.byproduct is None
+        ):
+            return 0.0
+        frac = self.resource_grid.config.byproduct.excretion_fraction
+        if frac <= 0.0:
+            return 0.0
+        deposits = [
+            (cell.id, cell.position, frac * paid)
+            for cell, paid in paid_by_cell
+            if cell.metabolism_type == 0 and paid > 0.0
+        ]
+        if not deposits:
+            return 0.0
+        excreted, _ = self.resource_grid.deposit_byproduct_batch(deposits)
+        return float(excreted)
 
     def _apply_deaths(self) -> tuple[float, float]:
         if self.death_config is None or not self.cells:
@@ -2229,6 +2561,11 @@ class SharedLifecycleWorld(World):
                 if self.resource_grid is None
                 else self.resource_grid.total_resource
             )
+            byproduct_before = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_byproduct
+            )
             cell_energy_before = float(sum(float(c.energy) for c in self.cells))
             self.cells.sort(key=lambda c: c.birth_order)
             super().step()
@@ -2238,13 +2575,19 @@ class SharedLifecycleWorld(World):
             self._phase = "intake"
             self._check_deadline()
             intake = 0.0
+            intake_a = 0.0
+            intake_b = 0.0
             shared_scarce_tiles = 0
             if self.resource_grid is not None:
                 recipients = {} if self._paired_founders else None
                 intake, _ = self.resource_grid.harvest(
                     self.cells, scarce_recipients=recipients
                 )
+                intake_a = self.resource_grid.last_intake_a
+                intake_b = self.resource_grid.last_intake_b
                 self._cumulative_totals["intake"] += intake
+                self._cumulative_totals["intake_a"] += intake_a
+                self._cumulative_totals["intake_b"] += intake_b
                 if recipients:
                     roots = {
                         c.id: self._agent_lineage[c.agent_id]["founder_agent_id"]
@@ -2262,9 +2605,13 @@ class SharedLifecycleWorld(World):
             ] += bond_energy_transferred
             self._phase = "metabolism"
             self._check_deadline()
-            metabolism = self._apply_metabolism()
+            metabolism, paid_by_cell = self._apply_metabolism()
             for key, amount in metabolism.items():
                 self._cumulative_totals[key] += amount
+            self._phase = "excretion"
+            self._check_deadline()
+            byproduct_excreted = self._excrete_byproduct(paid_by_cell)
+            self._cumulative_totals["byproduct_excreted"] += byproduct_excreted
             self._phase = "death"
             self._check_deadline()
             death_energy_lost, corpse_energy_returned = self._apply_deaths()
@@ -2298,20 +2645,44 @@ class SharedLifecycleWorld(World):
                 else self.resource_grid.diffuse()
             )
             self._cumulative_totals["resource_diffused"] += resource_diffused
+            byproduct_diffused = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.diffuse_byproduct()
+            )
+            self._cumulative_totals["byproduct_diffused"] += byproduct_diffused
+            byproduct_decayed = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.decay_byproduct()
+            )
+            self._cumulative_totals["byproduct_decayed"] += byproduct_decayed
             self._check_deadline()
             resource_after = (
                 0.0
                 if self.resource_grid is None
                 else self.resource_grid.total_resource
             )
+            byproduct_after = (
+                0.0
+                if self.resource_grid is None
+                else self.resource_grid.total_byproduct
+            )
             cell_energy_after = float(sum(float(c.energy) for c in self.cells))
             interval_balance = {
                 "control_interval": start,
                 "resource_before": resource_before,
                 "resource_after": resource_after,
+                "byproduct_before": byproduct_before,
+                "byproduct_after": byproduct_after,
                 "regenerated": regenerated,
                 "resource_diffused": resource_diffused,
+                "byproduct_excreted": byproduct_excreted,
+                "byproduct_diffused": byproduct_diffused,
+                "byproduct_decayed": byproduct_decayed,
                 "intake": intake,
+                "intake_a": intake_a,
+                "intake_b": intake_b,
                 "bond_energy_transferred": bond_energy_transferred,
                 "cell_energy_before": cell_energy_before,
                 "cell_energy_after": cell_energy_after,
@@ -2404,6 +2775,7 @@ class SharedLifecycleWorld(World):
                     "parent_agent_id": agent.parent_agent_id,
                     "generation": agent.generation,
                     "birth_profile": agent.birth_profile,
+                    "metabolism_type": agent.metabolism_type,
                     "profile_one_contraction_slot": agent.profile_one_contraction_slot,
                     "profile_one_reproduce_enabled": agent.profile_one_reproduce_enabled,
                     "cell_ids": [
@@ -2424,6 +2796,7 @@ class SharedLifecycleWorld(World):
                     "development_position": list(c.development_position),
                     "state": c.state.tolist(),
                     "profile": c.profile,
+                    "metabolism_type": c.metabolism_type,
                     "energy": float(c.energy),
                     "age": c.age,
                     "raw_output": (
@@ -2460,6 +2833,7 @@ class SharedLifecycleWorld(World):
             "bond_signaling": self.bond_signaling,
             "zero_bond_signals": self.zero_bond_signals,
             "birth_profile_mutation_prob": self.birth_profile_mutation_prob,
+            "metabolism_mutation_prob": self.metabolism_mutation_prob,
             "structural_mutation_config": (
                 None
                 if self.structural_mutation_config is None

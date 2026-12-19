@@ -4589,6 +4589,344 @@ def test_shared_lifecycle_soil_fertility_starvation_max_age_conservation_and_rep
     assert_balance_conservation(wa)
 
 
+def test_byproduct_config_and_metabolism_validation():
+    from simulation.shared_lifecycle import ByproductConfig
+
+    with pytest.raises(ValueError, match="capacity"):
+        ByproductConfig(capacity=-0.1)
+    with pytest.raises(ValueError, match="initial_fill"):
+        ByproductConfig(initial_fill=1.1)
+    with pytest.raises(ValueError, match="excretion_fraction"):
+        ByproductConfig(excretion_fraction=1.01)
+    with pytest.raises(ValueError, match="diffusion_rate"):
+        ByproductConfig(diffusion_rate=0.26)
+    with pytest.raises(ValueError, match="decay_rate"):
+        ByproductConfig(decay_rate=1.1)
+    with pytest.raises(ValueError, match="excretion_fraction"):
+        ByproductConfig(excretion_fraction=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="byproduct"):
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+            byproduct="bad",  # type: ignore[arg-type]
+        )
+
+    g = make_lifecycle_genome(reproduce_gate=1.0)
+    with pytest.raises(ValueError, match="metabolism_type"):
+        LifecycleAgent(g.copy(), metabolism_type=2)
+    with pytest.raises(ValueError, match="metabolism_type"):
+        LifecycleAgent(g.copy(), metabolism_type=True)  # type: ignore[arg-type]
+
+    res_no_b = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5,
+    )
+    with pytest.raises(ValueError, match="byproduct"):
+        SharedLifecycleWorld(g.copy(), resource_config=res_no_b, initial_metabolism_type=1)
+    with pytest.raises(ValueError, match="byproduct"):
+        SharedLifecycleWorld(g.copy(), resource_config=res_no_b, metabolism_mutation_prob=0.1)
+    with pytest.raises(ValueError, match="second_metabolism_type"):
+        SharedLifecycleWorld(
+            g.copy(),
+            resource_config=ResourceGridConfig(
+                width=5, height=5, cell_size=1.0, capacity=2.0,
+                regen_per_interval=0.5, max_intake_per_cell=1.5,
+                byproduct=ByproductConfig(excretion_fraction=0.5),
+            ),
+            second_metabolism_type=1,
+        )
+
+
+def test_resource_grid_byproduct_harvest_deposit_diffuse_decay_sense_and_order_invariance():
+    from simulation.shared_lifecycle import ByproductConfig, SoilFertilityConfig
+
+    class _StubCell:
+        def __init__(self, cid: str, pos: tuple[float, float], energy: float, emax: float, mtype: int) -> None:
+            self.id = cid
+            self.position = np.array(pos, dtype=float)
+            self.energy = energy
+            self.energy_max = emax
+            self.metabolism_type = mtype
+
+    # 1) Disabled path (byproduct=None)
+    g_off = ResourceGrid(
+        ResourceGridConfig(
+            width=3, height=3, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.0,
+        )
+    )
+    assert g_off.byproduct_amounts is None
+    assert g_off.total_byproduct == 0.0
+    assert g_off.snapshot()["byproduct_config"] is None
+    assert g_off.snapshot()["byproduct_amounts"] is None
+
+    # 2) Disjoint Pool A / Pool B harvest, fertility depletion strictly on A, order-invariance, energy_max cap
+    bp = ByproductConfig(
+        capacity=4.0, initial_fill=0.5, excretion_fraction=0.8,
+        diffusion_rate=0.10, decay_rate=0.10,
+    )
+    sf = SoilFertilityConfig(
+        initial_fertility=0.5, baseline_fertility=0.5, min_fertility=0.1,
+        max_fertility=2.0, harvest_depletion_rate=0.2,
+    )
+    rcfg = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=1.0,
+        soil_fertility=sf, byproduct=bp,
+    )
+    ga, gb = ResourceGrid(rcfg), ResourceGrid(rcfg)
+    # Center tile has A=2.0, B=2.0. Type 0 takes A; Type 1 takes B.
+    ca0 = _StubCell("a0", (0.0, 0.0), 1.0, 2.0, 0)
+    ca1 = _StubCell("a1", (0.0, 0.0), 0.5, 2.0, 1)
+    cb0 = _StubCell("a0", (0.0, 0.0), 1.0, 2.0, 0)
+    cb1 = _StubCell("a1", (0.0, 0.0), 0.5, 2.0, 1)
+    ta, pa = ga.harvest([ca0, ca1])
+    tb, pb = gb.harvest([cb1, cb0])
+    assert ta == pytest.approx(tb, abs=1e-14)
+    assert pa == pb
+    assert ga.last_intake_a == pytest.approx(1.0, abs=1e-14)
+    assert ga.last_intake_b == pytest.approx(1.5, abs=1e-14)
+    assert ca0.energy <= ca0.energy_max and ca1.energy <= ca1.energy_max
+    assert ga.amounts[1, 1] == pytest.approx(1.0, abs=1e-14)
+    assert ga.byproduct_amounts is not None and gb.byproduct_amounts is not None
+    assert ga.byproduct_amounts[1, 1] == pytest.approx(0.5, abs=1e-14)
+    np.testing.assert_array_equal(ga.amounts, gb.amounts)
+    np.testing.assert_array_equal(ga.byproduct_amounts, gb.byproduct_amounts)
+    # Fertility depletion applied strictly to A intake (1.0), NOT B intake (1.5): 0.5 - 0.2 * 1.0 = 0.3
+    assert ga.fertility is not None
+    assert ga.fertility[1, 1] == pytest.approx(0.3, abs=1e-14)
+
+    # 3) deposit_byproduct_batch order-invariance & duplicate ID rejection
+    gd1, gd2 = ResourceGrid(rcfg), ResourceGrid(rcfg)
+    gd1.byproduct_amounts[...] = 3.5  # room = 0.5 on center tile (capacity=4.0)
+    gd2.byproduct_amounts[...] = 3.5
+    deps = [("c0", (0.0, 0.0), 0.4), ("c1", (0.0, 0.0), 0.6), ("off", (50.0, 50.0), 1.0)]
+    d1, m1 = gd1.deposit_byproduct_batch(deps)
+    d2, m2 = gd2.deposit_byproduct_batch(list(reversed(deps)))
+    assert d1 == pytest.approx(0.5, abs=1e-12) and d1 == pytest.approx(d2, abs=1e-14)
+    assert m1["c0"] == pytest.approx(0.2, abs=1e-12) and m1["c1"] == pytest.approx(0.3, abs=1e-12)
+    assert m1["off"] == 0.0 and m1 == m2
+    with pytest.raises(ValueError, match="duplicate cell_id"):
+        gd1.deposit_byproduct_batch([("c0", (0.0, 0.0), 0.1), ("c0", (0.0, 0.0), 0.1)])
+
+    # 4) diffuse_byproduct mass conservation & decay_byproduct exact loss
+    gd1.byproduct_amounts[...] = 0.0
+    gd1.byproduct_amounts[1, 1] = 2.0
+    moved_b = gd1.diffuse_byproduct()
+    assert moved_b == pytest.approx(0.8, abs=1e-12)
+    assert gd1.total_byproduct == pytest.approx(2.0, abs=1e-12)
+    decayed_b = gd1.decay_byproduct()
+    assert decayed_b == pytest.approx(0.2, abs=1e-12)
+    assert gd1.total_byproduct == pytest.approx(1.8, abs=1e-12)
+
+    # 5) sense_local switches between A (cap=2.0) and B (cap=4.0) cleanly
+    gs = ResourceGrid(rcfg)
+    gs.amounts[...] = 0.0
+    gs.amounts[1, 2] = 2.0  # right of center -> norm A = 1.0, grad_x(A) = +0.5
+    gs.byproduct_amounts[...] = 0.0
+    gs.byproduct_amounts[1, 0] = 4.0  # left of center -> norm B = 1.0, grad_x(B) = -0.5
+    loc_a, gx_a, gy_a = gs.sense_local((0.0, 0.0), metabolism_type=0)
+    loc_b, gx_b, gy_b = gs.sense_local((0.0, 0.0), metabolism_type=1)
+    assert (loc_a, gx_a, gy_a) == pytest.approx((0.0, 0.5, 0.0))
+    assert (loc_b, gx_b, gy_b) == pytest.approx((0.0, -0.5, 0.0))
+
+    # 6) validate() catches out-of-bounds and NaN byproduct_amounts
+    gs.validate()
+    gs.byproduct_amounts[0, 0] = 9.0
+    with pytest.raises(ValueError, match="byproduct"):
+        gs.validate()
+    gs.byproduct_amounts[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="byproduct"):
+        gs.validate()
+
+
+def test_shared_lifecycle_crossfeeding_conservation_short_energy_no_perpetual_motion_and_rng_decoupling():
+    from simulation.shared_lifecycle import ByproductConfig
+
+    # 1) Energy-short Type 0 cell excretes strictly fraction * actual_paid (< fraction * due).
+    bp_short = ByproductConfig(capacity=2.0, initial_fill=0.0, excretion_fraction=0.8)
+    res_short = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.0, max_intake_per_cell=0.0, initial_fill=0.0,
+        byproduct=bp_short,
+    )
+    w_short = SharedLifecycleWorld(
+        make_lifecycle_genome(),
+        seed=0,
+        initial_energy=0.1,
+        energy_max=2.0,
+        resource_config=res_short,
+        cost_config=EnergyCostConfig(maintenance_cost=0.5),
+        death_config=DeathConfig(kill_at_zero_energy=True, corpse_return_fraction=0.0),
+    )
+    w_short.step()
+    bal = w_short.balance_history[-1]
+    assert bal["maintenance_due"] == pytest.approx(0.5)
+    assert bal["maintenance_paid"] == pytest.approx(0.1)
+    assert bal["byproduct_excreted"] == pytest.approx(0.08, abs=1e-12)
+    assert bal["byproduct_excreted"] < 0.8 * bal["maintenance_due"]
+
+    # 2) Zero-regeneration thermodynamic non-increasing test (Type 0 + Type 1 active; no perpetual motion!).
+    g_rep = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    bp_zero = ByproductConfig(
+        capacity=2.0, initial_fill=0.25, excretion_fraction=0.8,
+        diffusion_rate=0.10, decay_rate=0.0,
+    )
+    res_zero = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.0, max_intake_per_cell=1.5, initial_fill=0.5,
+        diffusion_rate=0.10, byproduct=bp_zero,
+    )
+    w_thermo = SharedLifecycleWorld(
+        g_rep.copy(),
+        second_genome=g_rep.copy(),
+        founder_positions=((-0.6, 0.0), (0.6, 0.0)),
+        initial_metabolism_type=0,
+        second_metabolism_type=1,
+        seed=0,
+        initial_energy=6.0,
+        energy_max=6.0,
+        max_cells=32,
+        resource_config=res_zero,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=10, corpse_return_fraction=0.8),
+        separation_config=SeparationConfig(1.5, 0.8),
+    )
+    assert w_thermo.resource_grid is not None
+    u_prev = (
+        w_thermo.resource_grid.total_resource
+        + w_thermo.resource_grid.total_byproduct
+        + sum(float(c.energy) for c in w_thermo.cells)
+    )
+    for _ in range(15):
+        w_thermo.step()
+        entry = w_thermo.balance_history[-1]
+        # Exact Pool B conservation
+        assert abs(
+            (entry["byproduct_after"] - entry["byproduct_before"])
+            - (entry["byproduct_excreted"] - entry["intake_b"] - entry["byproduct_decayed"])
+        ) <= 1e-12
+        # Exact Pool A conservation
+        assert abs(
+            (entry["resource_after"] - entry["resource_before"])
+            - (entry["regenerated"] - entry["intake_a"] + entry["corpse_energy_returned"])
+        ) <= 1e-12
+        assert entry["intake"] == pytest.approx(entry["intake_a"] + entry["intake_b"], abs=1e-12)
+        u_now = (
+            entry["resource_after"]
+            + entry["byproduct_after"]
+            + entry["cell_energy_after"]
+        )
+        assert u_now <= u_prev + 1e-12
+        u_prev = u_now
+    assert w_thermo.cumulative_balance["intake_a"] > 0.0
+    assert w_thermo.cumulative_balance["intake_b"] > 0.0
+
+    # 3) Type 1 alone never excretes into B (even when paying maintenance!).
+    w_t1 = SharedLifecycleWorld(
+        make_lifecycle_genome(),
+        initial_metabolism_type=1,
+        seed=0,
+        initial_energy=4.0,
+        energy_max=6.0,
+        resource_config=ResourceGridConfig(
+            width=5, height=5, cell_size=1.0, capacity=2.0,
+            regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=1.0,
+            byproduct=ByproductConfig(capacity=2.0, initial_fill=0.0, excretion_fraction=0.8),
+        ),
+        cost_config=EnergyCostConfig(maintenance_cost=0.4),
+        death_config=DeathConfig(kill_at_zero_energy=True),
+    )
+    w_t1.step()
+    assert w_t1.balance_history[-1]["intake_a"] == 0.0
+    assert w_t1.balance_history[-1]["intake_b"] == 0.0
+    assert w_t1.balance_history[-1]["byproduct_excreted"] == 0.0
+
+    # 4) Decoupled metabolism_mutation_prob RNG replays identically and flips 0 <-> 1.
+    res_mut = ResourceGridConfig(
+        width=7, height=7, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.6, max_intake_per_cell=1.5, initial_fill=1.0,
+        diffusion_rate=0.10,
+        byproduct=ByproductConfig(capacity=2.0, initial_fill=0.5, excretion_fraction=0.8, diffusion_rate=0.10),
+    )
+
+    def run_mut():
+        w = SharedLifecycleWorld(
+            g_rep.copy(),
+            seed=7,
+            initial_energy=6.0,
+            energy_max=6.0,
+            max_cells=32,
+            resource_config=res_mut,
+            cost_config=EnergyCostConfig(
+                maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+            ),
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=20),
+            separation_config=SeparationConfig(1.5, 0.8),
+            metabolism_mutation_prob=0.5,
+        )
+        for _ in range(10):
+            w.step()
+        return w
+
+    wa, wb = run_mut(), run_mut()
+    assert wa.snapshot() == wb.snapshot()
+    assert wa.snapshot()["metabolism_mutation_prob"] == 0.5
+    assert wa.events == wb.events
+    assert wa.balance_history == wb.balance_history
+    assert any(e["metabolism_type"] == 1 for e in wa.agent_lineage)
+
+    # 5) Decoupled 'META' RNG must not perturb CPPN 'MUTA' draws when MutationConfig is active.
+    from simulation.cppn import MutationConfig
+
+    mc = MutationConfig(0.5, 0.5, 0.1, 0.2, 0.2)
+
+    def first_birth(meta_prob: float) -> dict:
+        w = SharedLifecycleWorld(
+            g_rep.copy(),
+            seed=11,
+            initial_energy=6.0,
+            energy_max=6.0,
+            max_cells=16,
+            resource_config=res_mut,
+            cost_config=EnergyCostConfig(
+                maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0,
+            ),
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=20),
+            separation_config=SeparationConfig(1.5, 0.8),
+            mutation_config=mc,
+            metabolism_mutation_prob=meta_prob,
+        )
+        for _ in range(5):
+            w.step()
+            births = [
+                e for e in w.events if e["event"] == "agent_birth" and e["status"] == "born"
+            ]
+            if births:
+                return births[0]
+        raise AssertionError("expected at least one agent_birth")
+
+    b_zero = first_birth(0.0)
+    b_one = first_birth(1.0)
+    assert b_zero["mutations"] == b_one["mutations"]
+    assert b_zero["genome_hash"] == b_one["genome_hash"]
+    assert b_zero["child_metabolism_type"] == 0
+    assert b_one["child_metabolism_type"] == 1
+    assert b_one["metabolism_mutated"] is True
+
+    # 6) ResourceGrid.sense_local rejects metabolism_type=1 when byproduct is None.
+    grid_no_bp = ResourceGrid(
+        ResourceGridConfig(3, 3, 1.0, 2.0, 0.5, 1.0, 1.0, byproduct=None)
+    )
+    with pytest.raises(ValueError, match="byproduct"):
+        grid_no_bp.sense_local((0.0, 0.0), metabolism_type=1)
+
+
 
 
 
