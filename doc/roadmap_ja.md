@@ -1,6 +1,6 @@
 # ロードマップ
 
-**状態:** Phase 0〜5 はすべて実験した範囲の完了ゲートを満たした（テストスイート 793 passed、回帰なし）。現在は **長期ブランチ** を進めており、共有有限生態系（`SharedLifecycleWorld`）上で **第 1〜15 診断および 2D 媒質推進物理診断** までを実装・独立再実行検証済み。詳細な契約・実測表・限界は [共有環境での自律 Agent ライフサイクル契約](SharedLifecycleContract_ja.md) および [最小個体実験の契約](MinimalOrganismContract_ja.md) を正本とし、本書では一覧・現在地・今後の検討順を管理する（詳細は [長期ブランチ](#長期ブランチ) を参照）。
+**状態:** Phase 0〜5 はすべて実験した範囲の完了ゲートを満たした（テストスイート 811 passed、回帰なし）。**長期ブランチ**では、共有有限生態系（`SharedLifecycleWorld`）上で **第 1〜15 診断および 2D 媒質推進物理診断** までを実装・独立再実行検証済み。第 15 診断をもって生態系側の基礎整備をいったん区切り、現在は **ボトムアップな多細胞形態・運動・器官進化（案 3）** に移行し、**Step 1-A（NEAT 遺伝基盤：innovation 追跡・交配・互換距離 speciation ＋ 複合 2D パターン診断）** までを実装・独立再実行検証済み（詳細は [承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) を参照）。詳細な契約・実測表・限界は [共有環境での自律 Agent ライフサイクル契約](SharedLifecycleContract_ja.md) および [最小個体実験の契約](MinimalOrganismContract_ja.md) を正本とする。
 
 ## 目的と読み方
 
@@ -38,13 +38,13 @@ Phase 1 の遺伝基盤と Phase 2 の身体基盤は、Phase 0 の契約後に�
 
 | 領域 | 現在あるもの |
 |---|---|
-| CPPN 表現・変異 | `simulation\cppn.py` の直接評価 CPPN、`to_dict()` / `from_dict()`、`mutate()`（weight・bias・activation）、`split_connection()` / `add_connection()` / `mutate_structure()`（明示的 RNG・I/O 保護・記録付き）。 |
+| CPPN 表現・変異 | `simulation\cppn.py` の直接評価 CPPN、`to_dict()` / `from_dict()`、`mutate()`（weight・bias・activation）、`split_connection()` / `add_connection()` / `mutate_structure()`（明示的 RNG・I/O 保護・記録付き）、および後方互換の NEAT 遺伝基盤（`InnovationTracker`・`NEATGenome`・`crossover`・`compatibility_distance`・`speciate`、Step 1-A）。 |
 | 解釈・Profile | `ProfiledInterpreter` / `SharedLifecycleInterpreter` による Profile ごとの出力割当。誕生時固定の `Profile 0/1`（生殖-体細胞分化）、単一個体での `Interpreter` slot 変異・二重用途介入（Phase 4）。 |
 | 2D 慣性物理コア | `simulation\physics\inertial.py` の半陰的 Euler 慣性物理、接触反発、同 Agent 内 `PhysicalBond` ばね駆動、および opt-in の 2D 媒質推進抗力（RFT `bond_normal_drag`・二乗抗力 `quadratic_drag`・明示安定ガード `drag_stability_limit`）。 |
 | 自律共有生態系 | `simulation\shared_lifecycle.py` の `SharedLifecycleWorld`。`bud`（個体内成長）と `reproduce`（独立子孫 Agent 生成＋運動量保存分離）の分離、4 境界強制、結合介在エネルギー輸送、独立 RNG ストリームによるパラメータ／構造／`birth_profile` 自律変異。 |
 | 有限資源・環境改変 | `ResourceGrid` の有限 2D 再生資源（均質／空間不均一／周期反転マップ）、順序不変の比例分配採取・死骸エネルギー還元（`deposit_batch`）、保存的 4 近傍 2D 拡散（`diffuse`）、動的土壌肥沃度（`SoilFertilityConfig`：採取疲弊・死亡堆肥化・基底回帰）、および opt-in 副産物資源 B（`ByproductConfig`：Type 0 実支払代謝からの排泄・2D 拡散・減衰・離散代謝型 `0/1` と独立 RNG `'META'`）。厳密な 3 プール＋全系エネルギー収支保存則（実測誤差 $\le 6.68\times 10^{-12}$）。 |
 | 知覚・多細胞協調 | opt-in の 22 入力環境・エネルギーセンシング（`[local_resource, grad_x, grad_y, normalized_energy]`、`zero_environment_inputs` 遮断対照）および 26 入力結合介在シグナル伝達（4 結合スロット別 `tanh(other.state[2])`、2 フェーズ同期・同 Agent 内閉じ、`zero_bond_signals` 遮断対照）。 |
-| 実験・検証・可視化 | Phase 1〜4 選択/介入ランナー、`experiments\shared_lifecycle\ecology.py`（`save_final_genomes` 対応）と各種診断スイート（全件独立再実行検証・自動遮断因果検定・失敗/timeout 分離・git/SHA-256 記録・PNG/GIF 自動生成）。全スイート 793 passed。 |
+| 実験・検証・可視化 | Phase 1〜4 選択/介入ランナー、`experiments\cppn_diagnostic\neat.py`（Step 1-A 複合 2D 診断）、`experiments\shared_lifecycle\ecology.py`（`save_final_genomes` 対応）と各種診断スイート（全件独立再実行検証・自動遮断因果検定・失敗/timeout 分離・git/SHA-256 記録・PNG/GIF 自動生成）。全スイート 811 passed。 |
 
 標準の `move` やレガシー `AgentBudding` は検証用足場として残しており、身体を介した移動や自律生殖の証拠とは区別する。
 
@@ -375,13 +375,26 @@ Phase 3〜5 で実測されたボトルネックに基づき、検証可能な�
 | **物質循環**（Atom / Matter / 複数資源） | 最小 2 物質（資源 A → Type 0 → 排泄 B → Type 1、3 プール厳密保存則、第 15 診断）まで実証済み | 3 段階以上の連鎖・相利循環（B の再還元／毒性除去）・材料置換 |
 | **3D 化・化学空間** | 未着手（保留） | 2D では試せない明確な身体・生態の問いが生じた時点で検討 |
 
-### 次の検討候補（提案・未承認）
+### 承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）
 
-順序と採否は都度合意して決める。
-
-1. **`Interpreter`（slot 割当）変異の共有生態系接続:** `SharedLifecycleWorld` の生殖時変異へ独立 RNG ストリームで出力割当変異を追加し、Genome × Profile × Interpreter 三位一体の共進化を検証する。
-2. **自律進化ボトルネックの突破実験:** RFT 主体（低二乗抗力）媒質での 2D 屈曲体遊泳進化、既存振動状態（`state[0]` 等）の結合参照、または拡大グリッド＋高運動コストでの方向性走化性の自律獲得を比較する。
-3. **2 系統クロスフィーディングの深化（相利共生・形態分化）:** 副産物 B の過剰蓄積による Type 0 阻害（相利解毒）や、Type 0（移動探索）と Type 1（追従採餌）の形態・行動分化の共進化を調べる。
+- **状態:** 承認済み（方針決定；各ステップの具体的な I/O・実験契約は次セッション以降で 1 変更ずつ合意して設計する）
+- **背景・判断理由:**
+  - 第 8〜15 診断を通じて資源循環・土壌肥沃度・クロスフィーディング等の環境・生態系インフラは十分に整った一方、対象個体はほぼ 1〜2 細胞の点（あるいは手組の 3 細胞鎖）に留まっており、`SharedLifecycleWorld` の世界全体 `max_cells=64` 枠や「1 種類のバネ・2 種類の Profile・無性生殖のみ・`Interpreter` 変異未接続」のまま環境ルールだけを増やすと、本来の大目標である **「発生・身体・環境・継承の相互作用から、ボトムアップに多様な生命らしい形態・挙動・機能（ありえたかもしれない生き物）を生み出す」** 方向から離れ、一般的な生態系シミュレーションへ寄ってしまう。
+  - そこで生態系側の追加拡張をいったん区切り、**多細胞発生・2D 物理運動・NEAT（innovation＋交配＋speciation）・Profile/Interpreter 表現力** を主軸とする 2 段階＋生態系還流（案 3）へ舵を切り直す。
+- **不採用とした代替案:**
+  - 生態系ルール拡張を最優先で続ける案（相利共生・3 段階食物網等）：1〜2 細胞の点でも成立してしまい、形態・行動のボトムアップ創発が後回しになるため見送り。
+  - NEAT＋多細胞推進（Step 1）のみ、または Profile/Interpreter 表現力拡張（Step 2）のみに絞る案：探索能力（NEAT/交配）と身体表現力（部位別分化・読み替え）の両輪が必要なため、Step 1 → Step 2 の順に段階導入する案 3 を選択。
+- **段階計画（1 変更 1 診断・既存完全互換・独立再実行の原則を維持）:**
+  1. **Step 1（NEAT＋交配 × 種 Cell からの多細胞発生 × 2D 物理推進）:**
+     - **Step 1-A（完了・独立再実行検証済み）:** `simulation\cppn.py` に既存 `CPPNGenome`（`schema_version: 1`）完全互換の `InnovationTracker`・`NEATGenome`・`crossover`・`compatibility_distance`・`speciate` を導入し、18 入力・8 出力・208 接続グラフの単体検証と複合 2D パターン 3 条件×5 seed×2 再実行診断（`outputs\neat_composite_step1a_v2`：種分化ありで平均 `3.2〜3.4` 種維持 vs 全体選択 `1.4` 種；[正本](MinimalOrganismContract_ja.md#neat-遺伝基盤innovation-追跡交配互換距離種分化と複合-2d-パターン診断step-1-a)）を確認した。
+     - **Step 1-B（次の着手対象）:** 64 細胞総枠の生態系から一旦分離した「1 個体が 8〜25 細胞程度まで発生・行動できる 2D 媒質（RFT＋二乗抗力）」を舞台に、Step 1-A の NEAT 交配・種分化と種 Cell 発生を接続し、人間が最終形態や運動スクリプトを指定せずに多様な多細胞形態と協調運動（泳ぐ・うねる・這う・回転する等）がボトムアップに進化するかを検証する。
+     - 外部選択や新規性探索を使う場合は、Phase 3/4 と同様に World の法則や自律生殖・OEE とは明確に区別して記録する。
+  2. **Step 2（発生と器官分化の表現力拡張：Genome × Profile × Interpreter の本丸）:**
+     - 現行の「1 種類のバネ・2 種類の Profile」の制約を段階的に広げ、発生座標・CPPN 出力から部位ごとの細胞性質（収縮筋・剛体骨格・センサー・結合剛性／自然長など）や複数 Profile が決まる仕組みと、`Interpreter`（出力 slot 割当）変異による機能転用（Exaptation）を導入・比較する。
+  3. **Step 3（共有生態系 `SharedLifecycleWorld` への還流）:**
+     - Step 1〜2 で「見て面白い多様な多細胞体・運動・器官」がボトムアップに進化する表現力と探索条件が確認できた段階で、整備済みの共有生態系（第 1〜15 診断の資源・土壌・シグナル・クロスフィーディング）へ還流し、自律生殖・生態的相互作用と統合する。
+- **再検討条件:** Step 1 の段階で 1 個体多細胞物理の計算コストがボトルネック化した場合や、表現力不足により交配・NEAT だけでは形態が単調に留まることが実測された場合は、Step 2 の要素（結合特性や部位別 Profile 等）の前倒しを検討する。
+- **保留中の生態系側候補（Step 3 以降または必要時）:** `Interpreter` 変異の `SharedLifecycleWorld` 直接接続、拡大グリッドでの自律センシング獲得、2 系統クロスフィーディングの相利共生（B 蓄積阻害・解毒）および形態分化共進化。
 
 組合せ空間が大きいこと、未知物質を登録できること、質量収支を持つことだけでは、
 エネルギー整合性、機能の積み上げ、OEE を保証しない。
@@ -418,5 +431,5 @@ open-endedness は長期の lineage、表現型、相互作用、環境変化か
 ## 直近の実施順
 
 - **Phase 0〜5（完了）:** 最小個体契約（Phase 0）、CPPN 遺伝基盤（Phase 1）、慣性物理＋種 Cell 発生（Phase 2）、引張外乱による外部選択・checkpoint・親子比較（Phase 3、432 rollout）、構造変異・Profile・Interpreter 割当・二重用途介入（Phase 4）、共有環境での自律 Agent ライフサイクルと有限生態実験（Phase 5）を順次完了し、各契約書へ記録した。
-- **長期ブランチ（第 1〜14 診断＋2D 推進物理・完了）:** Phase 5 で見えた `bud=0`・単細胞固定・局所枯渇・等方粘性の制約を 1 診断 1 テーマの小変更で順に解き、多細胞輸送・役割分化・構造/`birth_profile` 自律変異・拡散×死骸還元・22 入力センシング・2D 推進物理接続・26 入力結合シグナル・動的土壌肥沃度・長期自律進化と自動遮断因果検定までを opt-in 契約として検証した。
-- **これからの進め方:** 引き続き「1 変更 1 診断・既存完全互換・独立再実行・機構実証と進化主張の分離」を維持し、[次の検討候補](#次の検討候補提案未承認)（複数系統共存・2 物質循環、`Interpreter` 変異接続、自律進化ボトルネック突破）から合意した 1 テーマずつ進める。
+- **長期ブランチ（第 1〜15 診断＋2D 推進物理・完了）:** Phase 5 で見えた `bud=0`・単細胞固定・局所枯渇・等方粘性・単系統独占の制約を 1 診断 1 テーマの小変更で順に解き、多細胞輸送・役割分化・構造/`birth_profile` 自律変異・拡散×死骸還元・22 入力センシング・2D 推進物理接続・26 入力結合シグナル・動的土壌肥沃度・長期自律進化と自動遮断因果検定・最小 2 物質クロスフィーディングと 2 系統共存までを opt-in 契約として検証した。
+- **これからの進め方（案 3・承認済み）:** 生態系インフラの追加整備をいったん区切り、[承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) に従い **Step 1（NEAT＋交配 × 種 Cell からの多細胞発生 × 2D 物理推進）→ Step 2（部位別 Profile / 結合特性 / `Interpreter` 変異）→ Step 3（共有生態系への還流）** の順で進める。Step 1-A（NEAT 遺伝基盤＋複合 2D 診断）を完了したため、次の着手点は **Step 1-B（1 個体多細胞 2D 推進進化アリーナの契約：細胞数上限・媒質パラメータ・外部選択/多様性条件）** を合意して設計すること。

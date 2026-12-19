@@ -2086,6 +2086,8 @@ python -m experiments.body_observation.selection --out outputs\body_selection_ma
 | 構造変更の由来（innovation） | どの親のどの遺伝子に何を変更したかを記録し、変更後の genotype と系譜を保存・再開後も追えるようにする。個体内のノード ID の一致だけで、別系統の遺伝子が同じ祖先に由来すると判定しない |
 | 互換性 | 既存の固定構造の genotype を読み込んで評価できることを保つ。系統間の互換距離、交叉、種分化は P4-02 の前提にしない。それらが必要になった段階で、系統間で共有する innovation の識別方法と外部ライブラリ採用の要否を再検討する |
 
+**Step 1-A での再検討結果（承認・実装済み）:** ボトムアップ多細胞進化（案 3・Step 1）で交配と種分化が必要になったため上記を再検討し、外部ライブラリは採用せず、既存の `CPPNGenome`（`schema_version: 1`）を無変更のまま `simulation\cppn.py` に `InnovationTracker`・`NEATConnectionGene`・`NEATGenome`・`crossover`・`compatibility_distance`・`speciate` を追加した。具体的な契約と診断結果は本書の [NEAT 遺伝基盤と複合 2D パターン診断（Step 1-A）](#neat-遺伝基盤innovation-追跡交配互換距離種分化と複合-2d-パターン診断step-1-a) を正本とする。
+
 操作の具体条件は以下の P4-02 の部分契約に従う。変異の発生確率や種分化の閾値はここでは決めない。
 
 ### 接続分割（P4-02 の部分契約・実装済み）
@@ -2118,6 +2120,8 @@ python -m experiments.body_observation.selection --out outputs\body_selection_ma
 **承認済み:** P4-03 の初回比較では、種分化あり・なしの両条件に同じ接続分割・接続追加を使い、ノード・接続の削除や遺伝する無効化は導入しない。どちらの操作でも系統上のノード数・接続数は減らないため、比較結果は縮小できない変異規則の下での観察に限る。共通の構造サイズ上限と変異できなかった機会の記録方法は、次節の変異規則に従う。
 
 削除と無効化は目的が異なるため、一括では導入しない。上限に達した個体が多く、新しい構造を試せるかどうかが比較結果を左右する場合は、まず**接続削除**を再検討する。**遺伝する無効化・再有効化**は、使われなくなった経路が系統に残り、後に再利用されるかを問う実験の前に検討する。P4-07 の機能無効化は寄与を切り分ける実験介入であり、それ自体は遺伝する変異を要求しない。
+
+**Step 1-A での部分更新（承認・実装済み）:** 接続削除および「任意の有効辺を確率的に無効化・再有効化する変異」は引き続き導入しない一方、`NEATGenome` では**接続分割（`split_connection`）された元辺を系統間交配で整列させる目的**に限り `enabled=False` として保持する仕様へ更新した（従来の無性専用 `CPPNGenome.split_connection` は元辺削除のまま維持）。なお、標準 NEAT の「片親で無効なら 75% の確率で子でも無効」とする規則は、劣位親の分割後経路（disjoint/excess）を捨てた際に共通元辺まで無効化して経路断絶を起こすため採用せず、優位親優先交配では優位親の `enabled` を継承し、同点交配では親 A の `enabled` を起点として親 B 由来の代替有効経路が成立した辺のみ無効化する規則とした（詳細は [NEAT 遺伝基盤と複合 2D パターン診断（Step 1-A）](#neat-遺伝基盤innovation-追跡交配互換距離種分化と複合-2d-パターン診断step-1-a) を参照）。
 
 ### 初回の小集団比較で問うこと（P4-03・初回条件は承認済み、実行済み）
 
@@ -2704,4 +2708,73 @@ P0-02 の身体実験条件は、その後の上記判断で仕様確定した�
 
 - **観察と限界:** 単細胞・対称 2 細胞（`tests\test_inertial_physics.py`）・等方線形・`drive-off` では重心変位がゼロ（$\le 10^{-10}$）に留まる一方、3 細胞 L 字の位相差駆動（RFT）および 3 細胞鎖の片側駆動（二乗抗力＋接触反発の伸縮非対称性）では周期ごとに正味の重心推進が生じ、位相入替／反対端駆動・90° 回転・180° 鏡映で推進ベクトルが厳密に対称変換（鏡映・回転・反転）することを確認した。自律生態（`SharedLifecycleWorld`）への接続や環境センシング・進化的獲得は次段階の課題である。
 - **成果物と検証:** `outputs\propulsion_diagnostic_10s` および `outputs\propulsion_diagnostic_v1`（`summary.json`, `propulsion_comparison.png`, `propulsion_trajectories.png`, 各ケース `metrics.csv/.npz`・`metadata.json`）。`tests\test_inertial_physics.py`（4 件追加、計 64 件）、`tests\test_propulsion_diagnostic.py`（新規 2 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **758 passed**（回帰なし）。
+
+## NEAT 遺伝基盤（innovation 追跡・交配・互換距離種分化）と複合 2D パターン診断（Step 1-A）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 1（最初の着手単位 Step 1-A）
+
+**状態:** 承認済み・実装済み・30 試行独立再実行検証済み（固定グリッド上の CPPN 非シミュレーション診断および 18 入力・8 出力・208 接続の身体規模単体検証であり、多細胞発生・2D 推進運動・自律生殖・OEE の証拠ではない）
+
+### 決定事項・理由・不採用案・再検討条件
+
+- **決定（Step 1 の着手順と表現分離）:** 1 個体多細胞 2D 推進アリーナ（Step 1-B）へ進む前に、`simulation\cppn.py` へ NEAT 遺伝基盤（`InnovationTracker`, `NEATConnectionGene`, `NEATGenome`, `crossover`, `compatibility_distance`, `speciate`）を導入し、複合 2D パターン診断で検証した。
+- **理由:**
+  - 既存の `CPPNGenome`（`schema_version: 1`）は JSON フィールド集合と `asdict(ConnectionGene)` まで厳密テストされており直接書き換えると既存資産と衝突するため、Core Design Contract（「遺伝子型の記述とコンパイル済み評価器は分けてよいが別制御 NN にはしない」）に従い `NEATGenome` を分離し、全辺 DAG 検証と有効辺（`enabled=True`）の直接評価を内部 `CPPNGenome` へ委譲した。
+  - P4-03 の `structure_key()` は隠れノード順列の全探索（上限 6 個＝720 通り）のため、身体用初期 CPPN（18 入力・隠れ 8・出力 8・208 接続）には適用できなかった。innovation 整列による `compatibility_distance` により $O(|V| + |E|)$ で身体規模グラフの種分化・交配を扱えるようにした。
+- **不採用とした代替案:**
+  - 2D 推進アリーナを既存無性変異のみで先行実装する案：次段で交配・種分化を入れる際に選択ランナーと保存スキーマを二重実装することになるため不採用。
+  - `enabled` フラグを持たせず分割時に元辺を削除する案：未分割個体と分割済み個体の交配で元辺が非共通遺伝子と誤認され、分割後経路と二重有効化されるため不採用。
+  - 交配で劣位親の非共通辺も高確率で合流させる案：不要辺による肥大化（bloat）を招くため、まずは標準 NEAT（非共通辺は優位親からのみ継承、同点時のみ閉路・構造上限検査付きで両親から継承）を採用した。
+- **再検討条件:** 次段 Step 1-B（多細胞 2D 推進進化）において、連続値評価下で異系統の構造変異（新規辺どうし）が合流しないことが進化上のボトルネックと確認された場合は、劣位親の非共通辺の低確率マージや接続削除変異の導入を検討する。
+
+### 遺伝表現・交配・種分化の実装契約（`simulation\cppn.py`）
+
+- **`InnovationTracker(input_size, output_size, output_ids)`:**
+  - I/O 契約を固定し、初回の `NEATGenome.from_cppn`（または `initial_node_ids` 指定）で始祖計算ノード ID 集合 `_initial_node_ids` を確定し `_next_node_id = max(input_size, max(_initial_node_ids) + 1)` へ進める。ノード ID 集合が異なる既存 `CPPNGenome`（別々にローカル分割された個体など）の `from_cppn` は `ValueError` で拒否し、P4-01 の同祖判定契約を守る。
+  - 有向辺 `(source, target)` と `innovation` の全単射、および `split_innovation -> 挿入 node_id リスト` を管理し、別系統で同じ辺が分割された場合は同じ `node_id` と前後辺 `innovation` を再利用する。
+- **`NEATGenome`:**
+  - `nodes` は `node.id` 昇順、`connections` は `edge.innovation` 昇順タプルに正規化する。無効辺を含む全接続グラフで `(source, target)` 重複禁止・`innovation` 重複禁止・非循環（DAG）を検証し、有効辺のみを `_evaluator: CPPNGenome` へコンパイルして `activate()` / `to_cppn()` を実行する。
+  - `mutate_structure` の `max_connections` は**有効接続数（`enabled_connections`）**に対する上限として判定する（`split` 1 回で `hidden +1, enabled_connections +1, total_connections +2`）。
+- **`crossover(parent_a, parent_b, rng, *, preference="first"|"second"|"equal", max_hidden=None, max_enabled_connections=None)`:**
+  - `preference in ("first", "second")`：優位親の全ノード・全接続・`enabled` を骨格とし、共通 `node.id` の `NodeGene` と共通 `innovation` の `weight` を 50/50 抽選する。
+  - `preference == "equal"`：親 A の全ノード・全接続・`enabled` を起点とし、親 B の非共通辺を `innovation` 昇順で 1 本ずつ試行する。「親 A 有効・親 B 無効」の共通辺は代替有効経路が存在する場合のみ無効化し、全辺グラフでの閉路生成または `max_hidden` / `max_enabled_connections` 超過を起こす辺は `skipped_cycle_innovations` / `skipped_limit_innovations` に記録して棄却する。
+- **互換距離と種分化:**
+  - `CompatibilityConfig(c_excess=2.0, c_disjoint=2.0, c_weight=0.4, c_bias=0.2, c_activation=0.5, distance_threshold=0.75, small_genome_threshold=1)` により $\delta$ を $O(|V| + |E|)$ で計算する。
+  - `speciate(genomes, config, *, representatives=(), next_species_id=0)` は評価値を受け取らない純粋な分類関数とし、各種内の最良個体（`(error, slot)` 最小）による次世代代表更新と種別親枠配分は実験ランナー側が担う。
+
+### 複合 2D パターン診断の条件・予算と実測結果（`experiments\cppn_diagnostic\neat.py`）
+
+- **課題（`composite_2d_pattern`）：** `(-1.0, -0.5, 0.0, 0.5, 1.0)^2` の 25 点グリッド上の 2 出力（出力 0：局在リング $t_0(x,y) = e^{-3((x-0.35)^2+(y+0.25)^2)} - 0.5e^{-2(x^2+y^2)}$、出力 1：結合周期波 $t_1(x,y) = \sin(\pi x)\cos(\pi y) + 0.5\sin(\pi(x+y))$）の全 50 スカラー値 MSE 最小化。
+- **初期集団と固定予算：** 2 入力・隠れ 4（`tanh`）・出力 2（`identity`）・16 接続から開始。`population_size=24, generations=25`（各試行 624 個体・15,600 入力点評価）、`selected_parents=8`、`MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`、`StructuralMutationConfig(0.10, 0.15, max_hidden=12, max_connections=32, add_weight_range=1.0)`、`seeds=(0..4)` × `replicates=("first", "repeat")`（計 30 試行・18,720 個体評価）。
+- **比較構造（`neat_full` を軸とする 2 組の単一要因比較）：**
+  1. `neat_full`（種別順位巡回親枠＋交配 `0.75`・異種交配 `0.10`）vs `neat_asexual`（種別順位巡回親枠＋交配 `0.0`）
+  2. `neat_full` vs `neat_global`（全体上位親枠＋交配 `0.75`；種分化は観測記録のみ）
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.cppn_diagnostic.neat --execute --run-root outputs\neat_composite_step1a_new\runs --out-dir outputs\neat_composite_step1a_new\analysis
+```
+
+- **実測結果（`outputs\neat_composite_step1a_v2`）：** 全 30 試行が `22.00s`（1 試行 `0.57〜0.92s`）で完走し、全 15 ペアで `first == repeat`（`candidates.jsonl` 全行・`tracker.json`・`parent_pools.json`・`species_summary.csv`・`metrics`）が完全一致、閉路/上限違反エラーは 0 件だった。
+
+| 条件（5 seed 平均） | 最終 `min_error` 平均（中央値） | 最終 `median_error` 平均 | 最終種数（最大種数平均） | 累計 innovation 数平均 | 交配・生殖内訳（5 seed 計 3,000 子） |
+|---|---:|---:|---:|---:|---|
+| `neat_full` | `0.3210` (`0.3205`) | `0.3520` | **`3.2`** (`3.8`) | **`110.4`** | 同種 `1,618`・異種 `193`・異種代替 `17`・単一種 `383`・無性 `789` |
+| `neat_asexual` | `0.3131` (`0.3112`) | `0.3352` | **`3.4`** (`3.8`) | `102.0` | 無性 `3,000` |
+| `neat_global` | `0.3121` (`0.3115`) | `0.3244` | **`1.4`** (`3.6`) | `89.8` | 全体交配 `2,211`・無性 `789` |
+
+| seed | 初期 `min_error`（3 条件共通） | 最終 `min_error`（`full` / `asexual` / `global`） | 最終種数（`full` / `asexual` / `global`） |
+|---:|---:|---:|---:|
+| 0 | `0.416294` | **`0.306528`** / `0.309185` / `0.309075` | `3` / `4` / `1` |
+| 1 | `0.473167` | `0.320511` / `0.311227` / **`0.309999`** | `3` / `3` / `1` |
+| 2 | `0.378381` | `0.320579` / `0.326605` / **`0.315892`** | `4` / `3` / `2` |
+| 3 | `0.415268` | `0.346558` / `0.316431` / **`0.311487`** | `4` / `4` / `1` |
+| 4 | `0.515020` | `0.310966` / **`0.302070`** / `0.314038` | `2` / `3` / `2` |
+
+- **観察と限界:**
+  - **種分化による構造多様性保持（観察事実）：** 種分化なし（`neat_global`）では序盤に平均 `3.6` 種まで分岐した後、全体上位選択によって第 25 世代には平均 `1.4` 種（5 seed 中 3 seed で単一種）へ収束したのに対し、種別順位巡回配分を行う `neat_full` / `neat_asexual` は第 25 世代でも平均 `3.2` / `3.4` 種を維持し、探索された累計 innovation 数も `neat_full`（`110.4`）が最多となった。
+  - **単一目的関数近似における誤差とのトレードオフ（観察事実と解釈）：** 25 世代の静的 MSE 最小化単体では、`neat_full` が最終 `min_error` で `neat_asexual` を下回ったのは 2/5 seed（seed 0, 2）、`neat_global` を下回ったのは 2/5 seed（seed 0, 4）であり、5 seed 平均では `neat_global`（`0.3121`）・`neat_asexual`（`0.3131`）がわずかに低かった。限られた 8 親枠を 3〜4 種へ分散配分しエリート保存なしで 75% 交配する条件では、単一ピークへの短期集中よりも複数構造ニッチの維持に評価予算が使われるためであり、交配が静的函数近似を一様に高速化するとは主張しない。また「無性×種分化なし」の 4 条件目は本予算に含めない。
+- **成果物:** `outputs\neat_composite_step1a_v2\runs`（30 試行の `candidates.jsonl`, `tracker.json`, `parent_pools.json`, `species_summary.csv`, `metrics.csv/.npz`, `provenance.json`）および `outputs\neat_composite_step1a_v2\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`）。単体テスト `tests\test_neat_cppn.py`（14 件）と `tests\test_neat_diagnostic.py`（4 件）を追加（全スイート **811 passed**）。
+
 
