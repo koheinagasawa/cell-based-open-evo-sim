@@ -321,3 +321,275 @@ def test_small_differentiation_suite_replay_and_three_visual_artifacts(tmp_path)
     with Image.open(analysis_dir / "best_gaits.gif") as gif:
         assert gif.format == "GIF"
         assert getattr(gif, "n_frames", 1) >= 2
+
+
+def _constant_contraction_3tissue_genome() -> NEATGenome:
+    """Develops [0 (stem), 2 (skeleton), 1 (muscle)] with strictly constant nonzero contraction."""
+    nodes = (
+        NodeGene(18, "identity", 0.0),
+        NodeGene(19, "identity", 0.0),
+        NodeGene(20, "identity", 0.0),
+        NodeGene(21, "identity", 0.0),
+        NodeGene(22, "identity", 1.0),   # bud_gate = 1.0
+        NodeGene(23, "identity", 1.0),   # +x
+        NodeGene(24, "identity", 0.0),
+        NodeGene(25, "identity", 0.75),  # constant +0.75 raw contraction (no state input!)
+        NodeGene(26, "identity", 0.0),
+        NodeGene(27, "identity", 0.0),
+        NodeGene(28, "identity", 2.0),   # skeleton at dev_x=0
+        NodeGene(29, "gaussian", -2.0),  # ~1 at dev_x=1 -> muscle
+    )
+    conns = (
+        ConnectionGene(0, 29, 2.0),
+        ConnectionGene(29, 27, 5.0),
+    )
+    return _to_neat(CPPNGenome(18, 11, nodes, conns, tuple(range(18, 29))))
+
+
+def test_legacy_bitwise_init_and_prime_uniform_66_scaffold():
+    import hashlib
+    from collections import Counter
+    from experiments.cppn_diagnostic import runner as cppn_runner
+
+    # 1. Exact Step 2-A legacy scaffold + founder genome serialization lock:
+    scaf0 = nd._seed_sparse_scaffold(0)
+    tr = InnovationTracker(18, 11, nd._OUTPUT_IDS, initial_node_ids=nd._OUTPUT_IDS)
+    g0 = nd._initial_sparse_genome(cppn_runner._rng([0, 0, 0, 0]), scaf0, tr)
+    payload = json.dumps({"scaffold": scaf0, "g0": g0.to_dict()}, sort_keys=True)
+    assert (
+        hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        == "61bc94cdab66bd10e7032463641808ff7d9262c0e4969d3d9325052e4e738a7a"
+    )
+
+    # 2. Step 2-A' uniform 66-edge template & degree symmetry:
+    prime = nd.step2a_prime_template()
+    assert (
+        prime.generations == 15
+        and prime.control_steps == 215
+        and prime.growth_until_interval == 35
+        and prime.measure_start_interval == 95
+        and prime.clamp_settling_contraction is False
+        and prime.initial_edge_count == 66
+        and prime.min_edges_per_output == 6
+        and prime.weight_init_scale == 1.5
+        and prime.bias_init_scale == 0.5
+        and prime.structural.max_connections == 96
+        and prime.structural.add_weight_range == 1.5
+    )
+    for seed in (0, 1, 2):
+        p_scaf = nd._seed_sparse_scaffold(
+            seed,
+            initial_edge_count=prime.initial_edge_count,
+            min_edges_per_output=prime.min_edges_per_output,
+        )
+        assert len(p_scaf) == 66 and len(set(p_scaf)) == 66
+        assert Counter(dst for _, dst in p_scaf) == {out_id: 6 for out_id in nd._OUTPUT_IDS}
+        p_tr = InnovationTracker(18, 11, nd._OUTPUT_IDS, initial_node_ids=nd._OUTPUT_IDS)
+        pg = nd._initial_sparse_genome(
+            cppn_runner._rng([seed, 0, 0, 0]),
+            p_scaf,
+            p_tr,
+            weight_init_scale=prime.weight_init_scale,
+            bias_init_scale=prime.bias_init_scale,
+        )
+        assert all(-0.5 <= n.bias <= 0.5 for n in pg.nodes)
+        assert all(-1.5 <= c.weight <= 1.5 for c in pg.connections)
+
+    # 3. Validation guards:
+    with pytest.raises(ValueError, match="clamp_settling_contraction"):
+        nd.DifferentiationArenaConfig(clamp_settling_contraction=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="initial_edge_count"):
+        nd.DifferentiationArenaConfig(min_edges_per_output=6, initial_edge_count=33)
+    g_const = _constant_contraction_3tissue_genome()
+    with pytest.raises(ValueError, match="frozen_commands"):
+        nd._DifferentiatedArenaWorld(
+            g_const.to_cppn(),
+            drive_off=True,
+            frozen_commands={"cell-000000": 0.5},
+        )
+    bad_frozen = nd._DifferentiatedArenaWorld(
+        g_const.to_cppn(),
+        drive_off=False,
+        frozen_commands={},
+    )
+    with pytest.raises(KeyError):
+        bad_frozen.step()
+
+
+def test_unclamped_equilibration_frozen_drive_and_full_resolution_waveforms():
+    genome = _constant_contraction_3tissue_genome()
+    cfg_unclamped = nd.DifferentiationArenaConfig(
+        control_steps=75,
+        growth_until_interval=15,
+        measure_start_interval=55,
+        clamp_settling_contraction=False,
+        max_cells=6,
+    )
+    cfg_clamped = replace(cfg_unclamped, clamp_settling_contraction=True)
+
+    # 1. Equilibration checkpoints: unclamped stays +0.75 on stem/muscle; clamped zeroes 15..54.
+    w_un = nd._DifferentiatedArenaWorld(
+        genome.to_cppn(),
+        max_cells=cfg_unclamped.max_cells,
+        physics_config=nd.build_base_physics_config(cfg_unclamped),
+        growth_until_interval=cfg_unclamped.growth_until_interval,
+        measure_start_interval=cfg_unclamped.measure_start_interval,
+        clamp_settling_contraction=False,
+    )
+    w_cl = nd._DifferentiatedArenaWorld(
+        genome.to_cppn(),
+        max_cells=cfg_clamped.max_cells,
+        physics_config=nd.build_base_physics_config(cfg_clamped),
+        growth_until_interval=cfg_clamped.growth_until_interval,
+        measure_start_interval=cfg_clamped.measure_start_interval,
+        clamp_settling_contraction=True,
+    )
+    for step_idx in range(56):
+        w_un.step()
+        w_cl.step()
+        if step_idx in (16, 36, 54):
+            un_cmds = [c["applied_contraction"] for c in w_un.last_completed_snapshot["cells"]]
+            cl_cmds = [c["applied_contraction"] for c in w_cl.last_completed_snapshot["cells"]]
+            assert un_cmds == pytest.approx([0.75, 0.0, 0.75])
+            assert cl_cmds == [0.0, 0.0, 0.0]
+        if step_idx == 55:
+            un_cmds = [c["applied_contraction"] for c in w_un.last_completed_snapshot["cells"]]
+            assert un_cmds == pytest.approx([0.75, 0.0, 0.75])
+
+    # 2. Constant controller under unclamped ablation (frame_stride=1):
+    # adult_propulsion_on and adult_frozen_drive must match at EVERY interval!
+    ab_stride1 = nd.run_differentiated_ablation_assay(
+        genome, cfg_unclamped, frame_stride=1
+    )
+    assert ab_stride1["baseline_arm"] == "adult_frozen_drive"
+    on_arm = ab_stride1["adult_propulsion_on"]
+    fr_arm = ab_stride1["adult_frozen_drive"]
+    off_arm = ab_stride1["adult_drive_off"]
+    assert on_arm["displacement"] == fr_arm["displacement"]
+    assert on_arm["frames"] == fr_arm["frames"]
+    assert on_arm["command_series"] == fr_arm["command_series"]
+    assert all(row == [0.0, 0.0, 0.0] for row in off_arm["command_series"])
+    assert off_arm["displacement"] > on_arm["displacement"] + 1e-3
+    # Homogenized offset=0 stores pre-branch applied_contraction (0.0 on skeleton), then unlocks at offset=1!
+    homo_cmds = ab_stride1["adult_homogenized"]["command_series"]
+    assert homo_cmds[0] == pytest.approx([0.75, 0.0, 0.75])
+    assert homo_cmds[1] == pytest.approx([0.75, 0.75, 0.75])
+
+    # 3. Default frame_stride=3 keeps full 1-interval command_series length (measure_len + 1 = 21),
+    # and homo_neat_full matches ON == homogenized across displacement, frames, and command_series!
+    ab_stride3 = nd.run_differentiated_ablation_assay(genome, cfg_unclamped)
+    assert len(ab_stride3["adult_propulsion_on"]["frames"]) < 21
+    assert len(ab_stride3["adult_propulsion_on"]["command_series"]) == 21
+
+    ab_homo = nd.run_differentiated_ablation_assay(
+        genome, replace(cfg_unclamped, condition="homo_neat_full"), frame_stride=1
+    )
+    assert ab_homo["adult_homogenized"] == ab_homo["adult_propulsion_on"]
+
+
+def test_waveform_metrics_passivity_and_step2a_prime_cli_preset(tmp_path, monkeypatch):
+    import inspect
+
+    # 1. Exact deadband, short-history, and per-cell oscillation checks:
+    flips, ptp = nd._command_waveform_metrics([[0.5], [0.0], [-1e-7], [-0.5], [0.5]])
+    assert flips == 2 and ptp == pytest.approx(1.0)
+    assert nd._command_waveform_metrics([]) == (0, 0.0)
+    assert nd._command_waveform_metrics([[0.4, -0.2]]) == (0, 0.0)
+    # Cross-cell non-cyclic false positive (1 flip on cell 0, 1 flip on cell 1) must be False:
+    assert (
+        nd._has_oscillating_cell([[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5]]) is False
+    )
+    assert (
+        nd._has_oscillating_cell([[0.5, 0.0], [-0.5, 0.0], [0.5, 0.0]]) is True
+    )
+
+    # 2. Selection passivity check: waveform metrics never affect selection or champion!
+    small_prime = replace(
+        nd.step2a_prime_template(),
+        population_size=4,
+        generations=2,
+        selected_parents=2,
+        control_steps=16,
+        growth_until_interval=5,
+        measure_start_interval=8,
+        max_cells=6,
+        trial_timeout_seconds=90.0,
+    )
+    dir_a = tmp_path / "passivity_a"
+    dir_b = tmp_path / "passivity_b"
+    monkeypatch.setattr(nd, "_command_waveform_metrics", lambda _h: (999, 99.0))
+    nd.run_differentiation_trial(small_prime, dir_a)
+    monkeypatch.setattr(nd, "_command_waveform_metrics", lambda _h: (0, 0.0))
+    nd.run_differentiation_trial(small_prime, dir_b)
+    assert _read_json(dir_a / "parent_pools.json") == _read_json(dir_b / "parent_pools.json")
+    assert _read_json(dir_a / "champion_ablation.json")["champion_id"] == _read_json(
+        dir_b / "champion_ablation.json"
+    )["champion_id"]
+    rows_a = _read_jsonl(dir_a / "candidates.jsonl")
+    rows_b = _read_jsonl(dir_b / "candidates.jsonl")
+    assert [r["genotype"] for r in rows_a] == [r["genotype"] for r in rows_b]
+    monkeypatch.undo()
+
+    # 3. Suite timeout defaults, custom vs --preset=step2a_prime checks, --execute propagation, and GIF resilience:
+    sig = inspect.signature(nd.execute_differentiation_suite)
+    assert sig.parameters["suite_timeout_seconds"].default == 14400.0
+
+    custom_suite = tmp_path / "custom_suite"
+    custom_analysis = tmp_path / "custom_analysis"
+    nd.execute_differentiation_suite(
+        custom_suite,
+        seeds=(0,),
+        conditions=nd.CONDITIONS,
+        template=small_prime,
+    )
+    # Explicit --preset=step2a_prime against a custom suite must raise ValueError!
+    with pytest.raises(ValueError, match="preset mismatch"):
+        nd.main(
+            [
+                "--preset=step2a_prime",
+                "--run-root",
+                str(custom_suite),
+                "--out-dir",
+                str(tmp_path / "rejected_custom"),
+            ]
+        )
+    # Comparing without --preset accepts custom suite cleanly:
+    nd.main(["--run-root", str(custom_suite), "--out-dir", str(custom_analysis)])
+    custom_summary = _read_json(custom_analysis / "summary.json")
+    assert custom_summary["preset"] == "custom"
+    assert custom_summary["ablation_rollouts"] == 6 * 6
+    assert custom_summary["gif_representative"]["baseline_arm"] == "adult_frozen_drive"
+
+    # Full CLI --preset step2a_prime --execute path (with lightweight template + single seed):
+    monkeypatch.setattr(nd, "step2a_prime_template", lambda: small_prime)
+    monkeypatch.setattr(nd, "SEEDS", (0,))
+    exec_suite = tmp_path / "exec_prime_suite"
+    exec_analysis = tmp_path / "exec_prime_analysis"
+    nd.main(
+        [
+            "--preset",
+            "step2a_prime",
+            "--execute",
+            "--run-root",
+            str(exec_suite),
+            "--out-dir",
+            str(exec_analysis),
+        ]
+    )
+    exec_summary = _read_json(exec_analysis / "summary.json")
+    assert exec_summary["preset"] == "step2a_prime"
+    assert exec_summary["repeat_matches"] is True
+    monkeypatch.undo()
+
+    # Early-ineligible adult_propulsion_on (1 frame) must still render GIF cleanly alongside longer arms:
+    sample_ab = _read_json(
+        custom_suite / "first" / "diff_neat_full" / "seed_0" / "champion_ablation.json"
+    )
+    sample_ab["adult_propulsion_on"]["frames"] = sample_ab["adult_propulsion_on"]["frames"][:1]
+    sample_ab["adult_propulsion_on"]["command_series"] = sample_ab["adult_propulsion_on"]["command_series"][:1]
+    early_gif = tmp_path / "early_inelig.gif"
+    nd._save_best_gaits_gif(early_gif, sample_ab, label_prefix="Early inelig test")
+    with Image.open(early_gif) as gif:
+        assert gif.format == "GIF"
+        assert getattr(gif, "n_frames", 1) >= 2
+

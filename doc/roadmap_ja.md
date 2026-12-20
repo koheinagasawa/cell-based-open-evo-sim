@@ -1,6 +1,6 @@
 # ロードマップ
 
-**状態:** Phase 0〜5 はすべて実験した範囲の完了ゲートを満たした（テストスイート 828 passed、回帰なし）。**長期ブランチ**では、共有有限生態系（`SharedLifecycleWorld`）上で **第 1〜15 診断および 2D 媒質推進物理診断** までを実装・独立再実行検証済み。第 15 診断をもって生態系側の基礎整備をいったん区切り、現在は **ボトムアップな多細胞形態・運動・器官進化（案 3）** を進めており、**Step 1（NEAT 遺伝基盤＋多細胞 2D 推進アリーナ）完了**に続き **Step 2-A（発生時の 3 組織 Profile 分化：幹・高収縮筋・高剛性骨格 ＋ 4 分岐成体遮断検定）** までを実装・独立再実行検証済み（詳細は [承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) を参照）。詳細な契約・実測表・限界は [共有環境での自律 Agent ライフサイクル契約](SharedLifecycleContract_ja.md) および [最小個体実験の契約](MinimalOrganismContract_ja.md) を正本とする。
+**状態:** Phase 0〜5 はすべて実験した範囲の完了ゲートを満たした（テストスイート 831 passed、回帰なし）。**長期ブランチ**では、共有有限生態系（`SharedLifecycleWorld`）上で **第 1〜15 診断および 2D 媒質推進物理診断** までを実装・独立再実行検証済み。第 15 診断をもって生態系側の基礎整備をいったん区切り、現在は **ボトムアップな多細胞形態・運動・器官進化（案 3）** を進めており、**Step 1（NEAT 遺伝基盤＋多細胞 2D 推進アリーナ）完了**に続き **Step 2-A（3 組織 Profile 分化）および Step 2-A'（クランプ廃止・自由整定評価による自発周期振動と軸ばね物理天井の切り分け）** までを実装・独立再実行検証済み（詳細は [承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) を参照）。詳細な契約・実測表・限界は [共有環境での自律 Agent ライフサイクル契約](SharedLifecycleContract_ja.md) および [最小個体実験の契約](MinimalOrganismContract_ja.md) を正本とする。
 
 ## 目的と読み方
 
@@ -44,7 +44,7 @@ Phase 1 の遺伝基盤と Phase 2 の身体基盤は、Phase 0 の契約後に�
 | 自律共有生態系 | `simulation\shared_lifecycle.py` の `SharedLifecycleWorld`。`bud`（個体内成長）と `reproduce`（独立子孫 Agent 生成＋運動量保存分離）の分離、4 境界強制、結合介在エネルギー輸送、独立 RNG ストリームによるパラメータ／構造／`birth_profile` 自律変異。 |
 | 有限資源・環境改変 | `ResourceGrid` の有限 2D 再生資源（均質／空間不均一／周期反転マップ）、順序不変の比例分配採取・死骸エネルギー還元（`deposit_batch`）、保存的 4 近傍 2D 拡散（`diffuse`）、動的土壌肥沃度（`SoilFertilityConfig`：採取疲弊・死亡堆肥化・基底回帰）、および opt-in 副産物資源 B（`ByproductConfig`：Type 0 実支払代謝からの排泄・2D 拡散・減衰・離散代謝型 `0/1` と独立 RNG `'META'`）。厳密な 3 プール＋全系エネルギー収支保存則（実測誤差 $\le 6.68\times 10^{-12}$）。 |
 | 知覚・多細胞協調 | opt-in の 22 入力環境・エネルギーセンシング（`[local_resource, grad_x, grad_y, normalized_energy]`、`zero_environment_inputs` 遮断対照）および 26 入力結合介在シグナル伝達（4 結合スロット別 `tanh(other.state[2])`、2 フェーズ同期・同 Agent 内閉じ、`zero_bond_signals` 遮断対照）。 |
-| 実験・検証・可視化 | Phase 1〜4 選択/介入ランナー、`experiments\cppn_diagnostic\neat.py`（Step 1-A）、`experiments\body_observation\neat_locomotion.py`（Step 1-B）、`experiments\body_observation\neat_differentiation.py`（Step 2-A 3 組織分化＋4 分岐遮断＋解剖ギャラリー/GIF）、`experiments\shared_lifecycle\ecology.py` と各種診断スイート。全スイート 828 passed。 |
+| 実験・検証・可視化 | Phase 1〜4 選択/介入ランナー、`experiments\cppn_diagnostic\neat.py`（Step 1-A）、`experiments\body_observation\neat_locomotion.py`（Step 1-B）、`experiments\body_observation\neat_differentiation.py`（Step 2-A / 2-A' 3 組織分化＋5 分岐遮断＋解剖ギャラリー/波形付き GIF）、`experiments\shared_lifecycle\ecology.py` と各種診断スイート。全スイート 831 passed。 |
 
 標準の `move` やレガシー `AgentBudding` は検証用足場として残しており、身体を介した移動や自律生殖の証拠とは区別する。
 
@@ -391,8 +391,8 @@ Phase 3〜5 で実測されたボトルネックに基づき、検証可能な�
      - 外部選択は Phase 3/4 と同様に World の法則や自律生殖・OEE とは明確に区別して記録した。
   2. **Step 2（発生と器官分化の表現力拡張：Genome × Profile × Interpreter の本丸）:**
      - **Step 2-A（完了・独立再実行検証済み）:** `inertial.py` の細胞別剛性/ひずみ対応と `DifferentiatedOrganismWorld`（18 入力・11 出力、機能制約付き 3 組織プリセット `0:幹 / 1:筋肉[出芽不可] / 2:骨格[収縮不可]`）を導入し、3.0 秒延長緩和下の 18 試行＋4 分岐遮断検定（`outputs\neat_differentiation_step2a_v1`；[正本](MinimalOrganismContract_ja.md#発生時の-3-組織-profile-分化幹収縮筋剛体骨格と-2d-推進進化比較step-2-a)）を実行した。交配が 3/3 seed で無性を上回り、3 細胞双筋 V 字個体が均質化を `+52.7%` 上回る一方大きく成長する系統は筋肉を抑制する成長-筋分化ジレンマを定量分離した。同時に、`best_gaits.gif` と `applied_contraction` 時系列の検証により、区間 `35..64` の `0.0` 収縮固定を `t=65` で解除した反動の**単発伸び（全 9 最良個体で `t=70..185` の `sign_flips=0`）**が得点源になっており、持続的な周期振動遊泳はまだ進化していないことも特定した。
-     - **Step 2-A'（次の着手対象・持続遊泳評価の切り分け）:** 物理は軸方向ばねのまま、`0.0` 収縮クランプによる単発伸び抜け道を排して定常後の持続移動を評価する実験契約を設計し、軸方向ばね単独で周期振動（`sign_flips > 0`）が進化するか・物理天井がどこにあるかを切り分ける。
-     - **Step 2-B（後続）:** 持続遊泳評価（および必要に応じた最小の関節曲げ物理）の上で、`DifferentiatedOrganismWorld` の `ProfiledInterpreter` に **Profile ごとの出力 slot 割当変異（Slot Assignment Evolution）と機能転用（Exaptation）** を接続し、成長-分化ジレンマの突破を比較検証する。
+     - **Step 2-A'（完了・独立再実行検証済み）:** コア物理（軸方向ばね）無変更・振動報酬ゼロのまま、`0.0` 収縮クランプ廃止＋`6.0s` 自由整定＋入出力対称一様 66 辺初期化＋`adult_frozen_drive` 5 分岐遮断（`step2a_prime` パッケージ、18 試行；[正本](MinimalOrganismContract_ja.md#クランプ廃止自由整定評価下での軸方向ばね持続遊泳と自発周期振動の切り分けstep-2-a)）を実行した。非振動 8 主試行はすべて `0.00004〜0.00019` へ落ちて単発伸び抜け道が完全に塞がり、唯一 `diff_neat_full` seed 0（`g15:i10`）で 4 細胞 3 組織直鎖 `[幹, 幹, 骨格, 筋肉]` が自発リミットサイクル（`flips=129, ptp=1.999`）を獲得して非振動の 280 倍超（`0.05462`）、かつ成体遮断で `adult_homogenized` の **5.80 倍**（`0.0298` vs `0.0051`）の周期推進を示した。同時に、全振幅周期振動＋3 組織分担でも軸方向ばね単独では 12 秒で `~0.055` 細胞直径（手組 RFT 上限 `0.056` と同等）が物理天井であることも確定した。
+     - **次の着手対象（関節曲げ物理の opt-in 導入と Step 2-B `Interpreter` 割当変異）:** 数体長規模の目に見える屈曲遊泳を可能にする最小の関節角（曲げトルク）物理の opt-in 導入、および `DifferentiatedOrganismWorld` の `ProfiledInterpreter` における **Profile 別出力 slot 割当変異（Slot Assignment Evolution）** の導入順・契約を合意して進める。
   3. **Step 3（共有生態系 `SharedLifecycleWorld` への還流）:**
      - Step 1〜2 で「見て面白い多様な多細胞体・運動・器官」がボトムアップに進化する表現力と探索条件が確認できた段階で、整備済みの共有生態系（第 1〜15 診断の資源・土壌・シグナル・クロスフィーディング）へ還流し、自律生殖・生態的相互作用と統合する。
 - **再検討条件:** Step 1 の段階で 1 個体多細胞物理の計算コストがボトルネック化した場合や、表現力不足により交配・NEAT だけでは形態が単調に留まることが実測された場合は、Step 2 の要素（結合特性や部位別 Profile 等）の前倒しを検討する。
@@ -434,4 +434,4 @@ open-endedness は長期の lineage、表現型、相互作用、環境変化か
 
 - **Phase 0〜5（完了）:** 最小個体契約（Phase 0）、CPPN 遺伝基盤（Phase 1）、慣性物理＋種 Cell 発生（Phase 2）、引張外乱による外部選択・checkpoint・親子比較（Phase 3、432 rollout）、構造変異・Profile・Interpreter 割当・二重用途介入（Phase 4）、共有環境での自律 Agent ライフサイクルと有限生態実験（Phase 5）を順次完了し、各契約書へ記録した。
 - **長期ブランチ（第 1〜15 診断＋2D 推進物理・完了）:** Phase 5 で見えた `bud=0`・単細胞固定・局所枯渇・等方粘性・単系統独占の制約を 1 診断 1 テーマの小変更で順に解き、多細胞輸送・役割分化・構造/`birth_profile` 自律変異・拡散×死骸還元・22 入力センシング・2D 推進物理接続・26 入力結合シグナル・動的土壌肥沃度・長期自律進化と自動遮断因果検定・最小 2 物質クロスフィーディングと 2 系統共存までを opt-in 契約として検証した。
-- **これからの進め方（案 3・承認済み）:** 生態系インフラの追加整備をいったん区切り、[承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) に従い **Step 1（完了）→ Step 2-A（3 組織分化・完了）→ Step 2-A'（単発伸び抜け道除去と軸ばね持続遊泳の切り分け・次の着手対象）→ Step 2-B（Profile 別 `Interpreter` 割当変異）→ Step 3（共有生態系への還流）** の順で進める。次の着手点は、`0.0` 収縮クランプによる `t=65` 単発伸び抜け道を排した持続移動評価契約（Step 2-A'）を合意して検証すること。
+- **これからの進め方（案 3・承認済み）:** 生態系インフラの追加整備をいったん区切り、[承認済み次期方針](#承認済み次期方針ボトムアップ形態行動器官進化への舵切り案-3) に従い **Step 1（完了）→ Step 2-A / 2-A'（3 組織分化＋自由整定での自発周期振動と軸ばね天井の確定・完了）→ 関節曲げ物理 opt-in 導入 / Step 2-B（Profile 別 `Interpreter` 割当変異）→ Step 3（共有生態系への還流）** の順で進める。次の着手点は、Step 2-A' で確定した軸方向ばねの推進天井（`~0.055` 細胞分）を踏まえ、関節角（曲げトルク）物理の opt-in 導入と Step 2-B の着手順を合意すること。

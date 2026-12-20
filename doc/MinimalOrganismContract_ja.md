@@ -2883,6 +2883,55 @@ python -m experiments.body_observation.neat_differentiation --execute --run-root
      - 次段では、まず **緩和区間での `0.0` クランプを廃止して定常状態後の持続移動（周期振動 `sign_flips > 0`）のみが報われる評価契約** で軸方向ばね単独での周期振動進化の可否と物理天井を切り分け（Step 2-A'）、必要に応じて関節曲げ物理や **Step 2-B（Profile 別 `Interpreter` 出力 slot 割当変異）** へ進む。
 - **成果物:** `outputs\neat_differentiation_step2a_v1\runs` および `outputs\neat_differentiation_step2a_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, `best_gaits.gif`）。単体テスト `tests\test_differentiated_organism.py`（3 件）と `tests\test_neat_differentiation.py`（4 件）を追加（全スイート **828 passed**）。
 
+## クランプ廃止・自由整定評価下での軸方向ばね持続遊泳と自発周期振動の切り分け（Step 2-A'）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 2（Step 2-A'）
+
+**状態:** 承認済み・実装済み・18 試行（`4,608` 候補 rollout＋`108` 遮断 rollout）独立再実行検証済み（コア物理 `simulation\**` 無変更。Step 2-A との差は評価窓・自由整定・一様 66 辺初期化・15 世代を含む `step2a_prime` パッケージ全体の差であり、クランプ解除単独の単一要因差ではない。一方、Step 2-A' 内の 3 条件比較および 5 分岐成体遮断は単一要因対照である）
+
+### 決定事項・評価契約・5 分岐成体遮断の定義
+
+- **振動報酬を一切含まない自由整定評価（`step2a_prime_template()` / `--preset step2a_prime`）：**
+  - コア物理・発生コード（`simulation\**`）および `DifferentiationArenaConfig()` の Step 2-A 既定値は一切変更せず、同一ランナー内に `step2a_prime_template()` を追加した。
+  - **緩和クランプ廃止（`clamp_settling_contraction=False`）：** 単一連続 rollout を `control_steps=215`（成長 `0..34`［`3.5s`］、CPPN 収縮 ON のまま自由整定 `35..94`［`6.0s`］、変位計測 `95..215`［`12.0s`］）とした。適応度・親選択・交配優劣・種分化・最良個体選出はいずれも純粋な物理重心変位 $\|\mathbf{x}_{\text{COM}}(215) - \mathbf{x}_{\text{COM}}(95)\|$ のみを参照し、振動検知や周期ボーナスは**一切使用しない**（波形指標 `command_sign_flips`, `command_max_ptp`, `has_oscillating_cell` は事後観察・可視化専用）。
+  - **入出力対称な一様ランダム 66 辺初期化：** `state` や `contraction` を一切特別扱いせず、全 11 出力それぞれに 18 入力から一様非復元で 6 本ずつ（計 `66/198` 辺、`min_edges_per_output=6`）を引き、全重み `U(-1.5, 1.5)`・全出力バイアス `U(-0.5, 0.5)`・`StructuralMutationConfig(0.12, 0.18, 12, 96, 1.5)`、`population_size=16, generations=15`（世代 0 を含め 1 試行 `256` 候補）とした。
+- **`adult_frozen_drive` を加えた 5 分岐成体遮断検定：**
+  - クランプなし自由整定では、区間 `95` 時点で定数収縮個体が既に伸縮平衡長（例：`1.15`）に達して静止しているため、従来の `adult_drive_off`（`u=0.0`）をかけると自然長 `1.00` へ縮む**逆スナップ人工変位**が生じる。そこで区間 `94` 時点の各細胞実適用収縮 `applied_contraction` をそのまま固定保持する **`adult_frozen_drive`**（`self.preset_for(c).can_contract` を共有、Step 2-A' での主対照 `baseline_arm`）を追加し、`adult_propulsion_on` / `adult_homogenized` / `adult_frozen_drive` / `adult_drive_off` / `adult_isotropic` の 5 分岐＋1 区間全解像度 `command_series`（長さ `121`）を保存した。
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_differentiation --preset step2a_prime --execute --run-root outputs\neat_differentiation_step2a_prime_new\runs --out-dir outputs\neat_differentiation_step2a_prime_new\analysis
+```
+
+### 実測結果と 5 分岐遮断検定（`outputs\neat_differentiation_step2a_prime_v1`）
+
+- **実行・再現性：** 全 18 試行が `2612.36s`（1 試行 `103.7〜195.3s`）で完走し、全 `4,608` 候補 rollout で `ineligible = 0` 件・数値破綻 `0` 件、全 9 ペアで `first == repeat` が完全一致した。`homo_neat_full` の全試行で `adult_homogenized == adult_propulsion_on` がフレーム・`command_series` を含め完全一致し、`adult_isotropic <= 4.95e-15` を満たした。
+
+| 条件（3 seed 平均） | 最良変位 `best` 平均（最大） | 振動最良個体数 / 3 | 成体 `propulsion_on` 平均 | 成体 `homogenized` 平均 | 成体 `frozen_drive` 平均 | 成体 `drive_off`（逆スナップ含）平均 | 成体 `isotropic` 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `diff_neat_full` | **`0.01825`** (**`0.05462`**) | **`1 / 3`** | **`0.00996`** | `0.01128` | `0.00189` | `0.02938` | `2.66e-15` |
+| `homo_neat_full` | `0.00018` (`0.00019`) | `0 / 3` | `0.00019` | `0.00019` | `0.00020` | `0.07370` | `4.95e-15` |
+| `diff_neat_asexual` | `0.00010` (`0.00016`) | `0 / 3` | `0.00005` | `0.02948` | `0.00006` | `0.02866` | `2.67e-15` |
+
+| seed | 最良変位 `best`（`diff_full` / `homo_full` / `diff_asexual`） | `diff_neat_full` 最良個体（構成・反転数・`on` / `homo` / `frozen`） | 他条件の最良変位上限と反転数 |
+|---:|---|---|---|
+| 0 | **`0.05462`** / `0.00019` / `0.00005` | 4 Cell 直鎖 `[幹, 幹, 骨, 筋]`（`g15:i10`, **`flips=129, ptp=1.999`**; **`0.0298`** / `0.0051` / `0.0056`） | `homo`: `0.00019` (`flips=0`), `asexual`: `0.00005` (`flips=0`) |
+| 1 | `0.00010` / `0.00018` / `0.00016` | 8 Cell `S:7 M:1 K:0`（`g14:i10`, `flips=0`; `0.00002` / `0.0154` / `0.00002`） | 全条件 `flips=0`（`<= 0.00018`） |
+| 2 | `0.00004` / `0.00017` / `0.00011` | 7 Cell `S:6 M:0 K:1`（`g7:i10`, `flips=0`; `0.00009` / `0.0134` / `0.00009`） | 全条件 `flips=0`（`<= 0.00017`） |
+
+- **観察と限界（自発周期振動と 3 組織協調の実証、および軸方向ばねの物理天井の確定）：**
+  1. **単発伸び抜け道の完全消滅と `adult_frozen_drive` による検証（観察事実）：**
+     - 非振動（`flips=0`）に留まった 8 主試行では、最良変位がすべて **`0.00004〜0.00019`（細胞直径の `0.02%` 未満）** に落ち、`adult_propulsion_on` と `adult_frozen_drive` も `0.00001〜0.00025` で一致した（一方 `adult_drive_off` は事前収縮からの逆スナップで `0.011〜0.096` 動いており、`adult_frozen_drive` の導入がなければ単発逆スナップと能動ストロークを取り違えるところであった）。
+  2. **振動報酬ゼロからの自発リミットサイクルと 3 組織非対称シナジーの創発（核心的な観察事実）：**
+     - 唯一 **`diff_neat_full` seed 0（`g15:i10`）** において、振動を一切評価しない純変位適応度のみから、4 細胞直鎖 **`cell-0[幹] — cell-1[幹] — cell-2[骨格] — cell-3[筋肉]`** が進化した。
+     - 細胞別の `command_series`（区間 `95..215`）では、先端 `cell-0[幹]` が収縮姿勢（`~ -0.95, flips=0`）を保ち、中央 `cell-1[幹]`（`flips=74, ptp=1.997`）と末端 `cell-3[筋肉]`（`flips=60, ptp=1.999`、`strain=0.35`・出芽停止で尾端を確定）が高剛性・非収縮の `cell-2[骨格]`（`k=30, flips=0`）を挟んで異なる周期で全振幅振動し、非振動全試行の **280 倍以上（`0.05462`）** の持続変位を達成した。
+     - 成体遮断検定では `adult_propulsion_on`（`0.02976`）が `adult_frozen_drive`（`0.00556`）の **5.36 倍**、さらに全細胞を均質軟体（`k=10, s=0.20`）へ置き換えた **`adult_homogenized`（`0.00514`）の 5.80 倍**に達した。均質直鎖の往復伸縮では前後対称性により推進が相殺しやすいのに対し、「剛体骨格アンカー＋高ひずみ尾端筋」という 3 組織非対称構造が実質的な前後非対称ストロークを生んでいることが因果的に示された。
+  3. **軸方向ばね単独の物理天井と探索ボトルネック（次段への明確な根拠）：**
+     - 上記のとおり **`±1.0` 全振幅の周期振動（`flips=129`）と 3 組織分担（均質化の `5.80` 倍）が揃っても、軸方向伸縮ばね単独では 12 秒間の移動距離が `0.0546`（細胞直径の約 `5.5%`、手組 RFT スイマー上限 `0.056` とほぼ同水準）で頭打ちになる**ことが実測で確定した。結合軸方向の伸縮だけでは法線速度 $\mathbf{v}_\perp$ が立たず、RFT 抗力を水を掻く横振り推力へ変換できないためである。
+     - あわせて、初期対称体では振動しても変位が微小なため 9 試行中 8 試行で振動と非対称形態の同時獲得に至る前に固定点へ収束した。したがって「GIF 上で何体長もうねって泳ぐ生き物」を実現するには、**連続する結合間の関節角（曲げトルク）を駆動する最小の角度ばね物理の opt-in 導入**と、組織ごとの役割読み替えを可能にする **Step 2-B（Profile 別 `Interpreter` slot 割当変異）** が必要である。
+- **成果物:** `outputs\neat_differentiation_step2a_prime_v1\runs`、`outputs\neat_differentiation_step2a_prime_v1\analysis`、および描画改善版 `outputs\neat_differentiation_step2a_prime_v1\analysis_v2`（開始時ゴースト輪郭・`1.0` スケールバー・1 区間全解像度収縮波形付き `best_gaits.gif`、`anatomy_gallery.png`、`comparison.png`）。`tests\test_neat_differentiation.py` に決定論的テスト 3 件を追加（計 7 件、全スイート **831 passed**）。
+
 
 
 
