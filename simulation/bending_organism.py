@@ -18,6 +18,7 @@ from simulation.differentiated_organism import (
     TissuePreset,
 )
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
+from simulation.interpreter_genome import InterpreterGenome
 from simulation.physics.inertial import (
     AngularHinge,
     InertialPhysicsConfig,
@@ -60,8 +61,11 @@ BENDING_HOMOGENEOUS_PRESET = BendingTissuePreset(
 class BendingOrganismInterpreter(SlotBasedInterpreter):
     """12-element Raw Vector interpreter adding coarse-grained joint bend slot 11."""
 
-    def __init__(self) -> None:
-        super().__init__(
+    def __init__(
+        self,
+        slot_defs: Mapping[str, slice | int | np.ndarray] | None = None,
+    ) -> None:
+        resolved_defs = (
             {
                 "state": slice(0, 4),
                 "bud": slice(4, 7),
@@ -69,7 +73,10 @@ class BendingOrganismInterpreter(SlotBasedInterpreter):
                 "child_profile_logits": slice(8, 11),
                 "bend": 11,
             }
+            if slot_defs is None
+            else dict(slot_defs)
         )
+        super().__init__(resolved_defs)
 
     def interpret(self, output, profile=0) -> dict:
         if profile not in BENDING_TISSUE_PRESETS:
@@ -134,11 +141,17 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         physics_config: InertialPhysicsConfig | None = None,
         homogeneous_mode: bool = False,
         axial_only: bool = False,
+        slot_genome: InterpreterGenome | None = None,
         physics_substeps_override: int | None = None,
     ) -> None:
         if not isinstance(axial_only, bool):
             raise ValueError("axial_only must be a boolean")
+        if slot_genome is not None and (
+            not isinstance(slot_genome, InterpreterGenome) or slot_genome.raw_size != 12
+        ):
+            raise ValueError("slot_genome must be an InterpreterGenome with raw_size=12")
         self.axial_only = axial_only
+        self.slot_genome = slot_genome
         self._applied_bend_commands: dict[str, float] = {}
         self._cached_stiff_map: dict[str, float] | None = None
         self._cached_strain_map: dict[str, float] | None = None
@@ -161,7 +174,14 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         birth_profile: int | None,
         profile_one_contraction_slot: int,
     ) -> Agent:
-        profiles = {pid: BendingOrganismInterpreter() for pid in BENDING_TISSUE_PRESETS}
+        profiles = {
+            pid: BendingOrganismInterpreter(
+                None
+                if self.slot_genome is None
+                else self.slot_genome.to_slot_defs(pid)
+            )
+            for pid in BENDING_TISSUE_PRESETS
+        }
         return Agent(
             genome,
             ProfiledInterpreter(profiles, default_profile=0),
@@ -245,4 +265,6 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             [h.first, h.pivot, h.second, float(h.rest_angle)]
             for h in self.physics_solver.hinges
         ]
+        if self.slot_genome is not None:
+            snap["interpreter_slots"] = self.slot_genome.to_dict()
         return snap

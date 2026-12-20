@@ -2999,6 +2999,63 @@ python -m experiments.body_observation.neat_bending_locomotion --execute --run-r
      - これはまさに `ProjectGrandDesign.md` の中核仮説である **Step 2-B（`ProfiledInterpreter` における Profile ごとの出力 slot 割当変異＝組織文脈に応じた読み替え）** が突破すべき課題そのものであり、次段で固定 `Interpreter` 対照と直接比較する土台が完全に整った。
 - **成果物:** `outputs\neat_bending_step2a2_v1\runs` および `outputs\neat_bending_step2a2_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, 3 組織オール型代表 `best_gaits.gif`、および `_save_best_gaits_gif` による `bend_homo_full` seed 0 の個別追加描画 `best_homo_swimmer.gif`）。単体テスト `tests\test_angular_hinge_physics.py`（2 件）と `tests\test_neat_bending_locomotion.py`（2 件）を追加（全スイート **835 passed**）。
 
+## Profile 別 `Interpreter` スロット割当進化（直接表現）と機能転用の比較検証（Step 2-B）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 2（Step 2-B・完結）および `ProjectGrandDesign.md` §1〜§3 Phase B「スロット割当の進化」
+
+**状態:** 承認済み・実装済み・24 試行（`6,144` 候補 rollout＋`216` 遮断 rollout）独立再実行検証済み（外部選択による 4 条件単一要因対照および発生・成体 2 段階の配線リセット因果遮断であり、自律生殖や OEE の証拠ではない）
+
+### 設計判断・純粋分離契約・2 段階遮断の定義
+
+- **`ProjectGrandDesign.md` に忠実な役割分離（`simulation\interpreter_genome.py`）：**
+  - **`Genome`（間接表現・NEAT 専用）：** `CPPNGenome` / `NEATGenome`（`18 -> 12`）が空間座標・`state`・近傍から意味未定の `Raw Vector` を生成し、`innovation` 追跡・構造変異・NEAT 交配・**CPPN のみに基づく種分化（`speciation_uses_interpreter=False`）** で進化する。
+  - **`Interpreter`（直接表現・物理非依存の固定長ルックアップ表）：** `InterpreterGenome` は物理制約（出芽可否や収縮可否）を埋め込まない純粋な直接添字表として、各 Profile（`0: stem, 1: muscle, 2: skeleton`）ごとに `state: slice(0, 4)` を記憶バスに固定したうえで `bud(3), contraction(1), child_profile_logits(3), bend(1)`（各要素 `0..11`、計 24 整数、**同一添字の重複・共有読み出し＝二重用途可**）を保持する。独立 RNG ストリームによる**点置換変異（`slot_mutation_prob=0.05`）＋相同スロット単位の一様交叉（`p=0.5`）** のみで進化する（連続マッピング関数と連続 Profile ベクトルの共進化は §3 Phase C の将来範囲）。
+  - **全条件共通の第 0 世代既定配線：** 全 4 条件とも第 0 世代は全員 `InterpreterGenome.default()`（`bud=(4,5,6), contraction=7, logits=(8,9,10), bend=11`）で開始する。したがって進化後に観測される非既定配線はすべて世代 1 以降の変異・交配・選択で獲得されたものである。
+- **11 秒自由整定・4 条件単一要因対照・2 段階配線リセット遮断（`neat_interpreter_evolution.py`）：**
+  - **延長自由整定：** Step 2-A'' の残余弾性解放を抑えるため、`control_steps=265`（成長 `0..34`［`3.5s`］、自由整定 `35..144`［`11.0s`］、純重心変位計測 `145..265`［`12.0s`］）とした。
+  - **比較 4 条件（`16 × 15` 世代 × `3 seed` × `2 replicate`＝24 試行）：**
+    1. `interp_diff_full`：`Interpreter` 進化 ON ＋ 3 組織分化 ＋ 交配 `0.75`（三位一体の完全形）
+    2. `fixed_diff_full`：`Interpreter` 固定（`default()`） ＋ 3 組織分化 ＋ 交配 `0.75`（配線進化の単一要因対照）
+    3. `interp_homo_full`：`Interpreter` 進化 ON ＋ 均質対照 ＋ 交配 `0.75`（3 組織文脈切替の単一要因対照）
+    4. `interp_diff_asexual`：`Interpreter` 進化 ON ＋ 3 組織分化 ＋ 交配 `0.0`（共進化での交配効果）
+  - **発生面と行動面を分離する 2 段階の配線リセット遮断（計 9 rollout/試行）：**
+    - **`redev_default_interpreter`（`t=0` 再発生遮断）：** 同じ獲得 `CPPNGenome` のまま `Interpreter` のみ既定配線へ戻して種 Cell から再発生させ、発生形態と総変位への因果効果を測る。
+    - **区間 `145` 初速ゼロからの 7 分岐成体遮断：** `adult_propulsion_on` / **`adult_default_interpreter`（同一成体のまま区間 145 以降の読み先のみ既定へ戻し、行動読み替えの寄与を分離）** / `adult_axial_only` / `adult_homogenized` / `adult_frozen_drive`（`baseline_arm`） / `adult_drive_off` / `adult_isotropic`。
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_interpreter_evolution --execute --run-root outputs\neat_interpreter_step2b_new\runs --out-dir outputs\neat_interpreter_step2b_new\analysis
+```
+
+### 実測結果と 2 段階配線遮断検定（`outputs\neat_interpreter_step2b_v1`）
+
+- **実行・再現性：** 全 24 試行が `7848.89s`（1 試行 `122.6〜603.1s`）で完走し、全 `6,144` 候補中 `ineligible` は計 `2` 件（主試行 `1` 件：`interp_homo_full` seed 2 の `bond_limit` 1 件のみ、数値破綻 `0` 件）、全 12 ペアで `first == repeat` 完全一致、`runner_source_matches_current == True`、全 12/12 主試行で `adult_isotropic <= 5.20e-15` を満たした。`fixed_diff_full` の全試行で `redev_default == continuous` かつ `adult_default_interpreter == adult_propulsion_on`、`interp_homo_full` で `adult_homogenized == adult_propulsion_on` が厳密一致した。
+
+| 条件（3 seed 平均） | 最良変位 `best` 平均（最大） | `t=0` 既定配線再発生 `redev` 平均 | 第 15 世代平均筋肉細胞 `M` | 振動候補延べ数 | 成体 `propulsion_on` 平均 | 成体 `default_interp` 平均 | 成体 `frozen_drive` 平均 | 成体 `isotropic` 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `interp_diff_full` | **`0.12779`** (`0.17118`) | **`0.00369`** | **`0.563`** | **`37`** | `0.06218` | `0.10376` | `0.10674` | `5.20e-15` |
+| `fixed_diff_full` | `0.07723` (`0.13288`) | `0.07723` | `0.125` | `9` | `0.01581` | `0.01581` | `0.01539` | `3.11e-15` |
+| `interp_homo_full` | **`0.53494`** (**`0.72394`**) | **`0.00022`** | `0.000` | **`151`** | **`0.44561`** | `0.34072` | `0.38935` | `2.05e-15` |
+| `interp_diff_asexual` | `0.13904` (`0.22737`) | **`0.00058`** | **`0.729`** | `105` | `0.11386` | `0.50403` | `0.11224` | `1.11e-15` |
+
+| seed | 最良変位 `best`（`interp_diff` / `fixed_diff` / `interp_homo` / `interp_asex`） | 獲得された代表的な機能転用・二重用途配線と `t=0` 再発生遮断（`cont` → `redev`） |
+|---:|---|---|
+| 0 | **`0.1712`** / `0.0240` / `0.5251` / `0.0556` | `interp_diff` `g14:i3`（10c `S:9 K:1`, **`b_flips=315`**）：`P0.bud=[0,1,1]`（内部 `state[0..1]` を出芽制御へ転用）＋`P0.bend=9`（旧 `logit[1]` を曲げ駆動へ転用）；既定へ戻すと **`0.1712 → 0.0000`（1 細胞で停止）** |
+| 1 | **`0.1209`** / `0.0748` / `0.3558` / **`0.2274`** | `interp_asex` `g13:i6`（10c）：`P0.logits=[4,4,8]`（`bud_gate=raw[4]` を幹選択へ共有し早期筋肉停止を回避、`0.2274 → 0.0017`）<br>`interp_homo` `g14:i6`（12c）：`P0.bend=4`（成体 `on=0.3136` vs `adDef=0.0407`＝**7.70 倍**） |
+| 2 | `0.0913` / **`0.1329`** / **`0.7239`** / `0.1342` | `interp_homo` `g15:i13`（12c 10h, **`b_flips=798, c_flips=798`**）：**`P0.contraction=11, P0.bend=11`**（1 本の周期振動出力 `raw[11]` を軸収縮と関節曲げの双方へ同時接続する二重用途）＋`P0.bud=[4,5,5]`；既定へ戻すと **`0.7239 → 0.0002`（3 細胞）**、成体でも `on=0.5384 > adDef=0.4967 > fr=0.4819` |
+
+- **観察と限界（機能転用・二重用途の実証と、共有生態系 Step 3 への接続）：**
+  1. **`Interpreter` 進化による 3 組織下での筋肉動員・振動創発・変位伸長（単一要因比較の観察事実）：**
+     - 固定配線対照 `fixed_diff_full` と比べ、配線進化を入れた `interp_diff_full` は平均最良変位が **`0.0772 → 0.1278`（+65.5%、2/3 seed で優位、seed 0 は 7.13 倍）** に伸び、第 15 世代の平均筋肉細胞数が **`0.125 → 0.563` 個（4.5 倍、seed 0 では `1.19` 個）**、振動獲得候補数も **`9 → 37` 体（4.1 倍）** へ大幅に増加した。
+  2. **`t=0` 再発生遮断と成体遮断が証明した具体的な機能転用・二重用途（核心的知見）：**
+     - 配線進化 ON の **全 9 主試行（9/9）の最良個体で、`t=0` 既定配線再発生 `redev_default_interpreter` が `0.0000〜0.0111` へ激減**しており（なお `differing_slot_loci` 数自体は未発現座や均質モードの `P1/P2` 中立ドリフトを含むため、因果寄与は必ず本遮断差で判定する）、獲得された移動能力が `Interpreter` 配線変更に決定的に依存していたことが実証された。
+     - 特に (a) **`state[0..1]` の出芽ゲート・方向への転用と `logit` チャネルの曲げ駆動への転用**（`interp_diff_full` s0、`b_flips=315`）、(b) **`bud_gate (raw[4])` を幹選択 `logit` へ共有して出芽中の早期筋肉化による成長停止を防ぐ配線**（`interp_diff_asexual` s1）、(c) **単一の全振幅振動チャネル `raw[11]` を `contraction` と `bend` の両方へ繋ぐ二重用途**（`interp_homo_full` s2、`flips=798`、`0.7239` 細胞進行）という、`ProjectGrandDesign.md` §1 が予見した「生成規則を変えずに読み替えと重複利用で発生・行動を組み替える経路」がボトムアップに進化した。
+  3. **残る限界と Step 3（共有生態系 `SharedLifecycleWorld` 還流）への準備完了：**
+     - 細胞数維持コストのない開放水面（純移動距離最大化）では、末端成長を止めない均質 12 細胞鎖（`interp_homo_full` 平均 `0.5349`）が総距離で依然優位に立ち、3 組織条件でも集団内では筋肉細胞が平均 `0.56〜0.73` 個に増えた一方、単独最速個体は幹・骨格主体であった。また一部の試行（`interp_diff_asexual` s2 等）では、進化配線で大きく育った成体を区間 145 で既定配線に戻すと大きな単発曲げ解放（`adDef > on`）が生じるケースも分離観察された。
+     - 一方、細胞ごとに毎ステップ維持代謝エネルギーを支払う共有生態系（`SharedLifecycleWorld`）では「少ない細胞数で効率よく資源パッチへ泳ぐ燃費（推進距離／維持コスト）」が直接選択される。以上で **Step 1（NEAT・交配・種分化）および Step 2（3 組織発生分化・純 RFT 関節曲げ・`ProfiledInterpreter` スロット割当進化）のすべての基盤と単体因果検証が完了**し、次段 **Step 3（共有生態系 `SharedLifecycleWorld` への統合・還流）** へ進むゲートを満たした。
+- **成果物:** `outputs\neat_interpreter_step2b_v1\runs` および `outputs\neat_interpreter_step2b_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, 既定選出 `best_gaits.gif`、および `_save_best_gaits_gif` による個別追加描画 `best_interp_diff_oscillator.gif`［`interp_diff_full` s0, `b_flips=315`］・`best_interp_homo_swimmer.gif`［`interp_homo_full` s2, 12 細胞 `flips=798`］）。単体テスト `tests\test_interpreter_genome.py`（3 件）と `tests\test_neat_interpreter_evolution.py`（2 件）を追加（全スイート **840 passed**）。
+
 
 
 
