@@ -2825,5 +2825,64 @@ python -m experiments.body_observation.neat_locomotion --execute --run-root outp
   - **ロードマップ再検討条件（Step 2 への接続）の評価：** 単一種類の柔らかい結合（`k=10, max_strain=0.2`）と単一 Profile（全細胞同一 `Interpreter`）のままでは、全条件とも変位が約 `0.05〜0.08`（細胞直径未満）で頭打ちになり、大振幅の持続遊泳や明確な役割分担器官（剛体骨格＋収縮筋＋位相制御）へは進みにくいことが実測された。これは `roadmap_ja.md` の再検討条件（「表現力不足により交配・NEAT だけでは形態・運動が頭打ちになる場合」）に合致しており、次段 **Step 2（部位別 Profile・結合剛性/自然長分化・`Interpreter` 割当変異、および持続遊泳と一時的弾性展開を区別する長期/差分評価）** へ進む直接の根拠となる。
 - **成果物:** `outputs\neat_locomotion_step1b_v2\runs`（18 試行の `candidates.jsonl`, `champion_ablation.json`, `timing_log.json`, `tracker.json`, `parent_pools.json`, `species_summary.csv`, `metrics.csv/.npz`）および `outputs\neat_locomotion_step1b_v2\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `best_gaits.gif`［最大能動増分 `+0.0643` の `neat_asexual` seed 1・9 Cell 分岐木を描画］）。単体テスト `tests\test_minimal_organism_propulsion.py`（3 件）と `tests\test_neat_locomotion.py`（7 件）を追加（全スイート **821 passed**）。
 
+## 発生時の 3 組織 Profile 分化（幹・収縮筋・剛体骨格）と 2D 推進進化比較（Step 2-A）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 2（前半 Step 2-A）
+
+**状態:** 承認済み・実装済み・18 試行（3,168 候補 rollout＋90 遮断 rollout）独立再実行検証済み（外部選択による 3 組織プリセット体系の比較であり、組成比率固定の純空間配置シャッフル効果、自律生殖、OEE の証拠ではない）
+
+### 決定事項・物理契約・反事実介入の定義
+
+- **細胞別結合特性の拡張（`simulation\physics\inertial.py`・既存完全互換）：**
+  - `InertialPhysicsSolver.step` に任意の `cell_stiffness: Mapping[str, float] | None = None`（`> 0`）と `cell_max_strain: Mapping[str, float] | None = None`（`[0.0, 1.0)`）を追加した。両方 `None` のときは既存式を無変更で実行し、指定時は結合 $(u, v)$ のひずみを $\varepsilon_{uv} = \frac{1}{2}(s_u \text{cmd}_u + s_v \text{cmd}_v)$、剛性を $k_{uv} = \frac{1}{2}(k_u + k_v)$ として端入替対称・作用反作用厳守で計算する。
+- **3 組織プリセットと発生決定（`simulation\differentiated_organism.py`）：**
+  - `MinimalOrganismWorld` に公開挙動不変の内部拡張フックを追加したうえで、`DifferentiatedOrganismWorld`（18 入力・11 出力：`0..3` `state`、`4..6` `bud`、`7` `contraction`、`8..10` `child_profile_logits`）を継承実装した。`ProfiledInterpreter({0, 1, 2})` を備え、次段 Step 2-B で Profile 別 slot 割当変異へ直接拡張できる。
+  - **機能制約付き 3 組織プリセット（`TISSUE_PRESETS`）：** 種 Cell（`birth_order == 0`）は常に `Profile 0` で開始し、出芽予約時点（`reserve_birth`）で親の `int(np.argmax(child_profile_logits))` により子 Cell の Profile を決定・生涯固定する：
+    - `Profile 0` (`stem`)：出芽可、`stiffness=10.0, max_strain=0.15`
+    - `Profile 1` (`muscle`)：**出芽不可**（`reason="profile_bud_disabled"`）、`stiffness=10.0, max_strain=0.35`
+    - `Profile 2` (`skeleton`)：出芽可、`stiffness=30.0, max_strain=0.0`（**能動収縮不可** `_control_commands` でも `0.0`）
+  - **均質対照モード（`homogeneous_mode=True`）：** 同一の `18 -> 11` CPPN を評価しつつ、全細胞を `HOMOGENEOUS_PRESET`（`Profile 0`, 出芽・収縮可, `stiffness=10.0, max_strain=0.20`、物理ソルバーは `None, None` 既定経路）で実行する。
+- **延長緩和プロトコル・3 条件比較・4 分岐成体遮断検定（`neat_differentiation.py`）：**
+  - **延長緩和窓：** Step 1-B の発生ばね展開を抑えるため、単一 rollout のまま `control_steps=185`（発生 `0..34`［`3.5s`］、受動緩和 `35..64`［`3.0s`、適用収縮 `0.0`］、行動計測 `65..185`［`12.0s`］）とした。
+  - **比較 3 条件（全条件 `speciated=True`、`population_size=16, generations=10, selected_parents=6`、33 辺初期骨格、`seeds=(0, 1, 2)` × `("first", "repeat")`）：**
+    1. `diff_neat_full`：3 組織分化 ON ＋ 交配 `0.75`
+    2. `homo_neat_full`：`homogeneous_mode=True` ＋ 交配 `0.75`（3 組織プリセット体系一式の効果を均質軟体と比較）
+    3. `diff_neat_asexual`：3 組織分化 ON ＋ 交配 `0.0`（3 組織分化下での交配効果を分離）
+  - **区間 65 初速ゼロからの 4 分岐成体遮断検定：** (1) `adult_propulsion_on`、(2) `adult_homogenized`（同一成体配置を `homogeneous_mode=True` で複製し、骨格の収縮ゼロ制約も解除して全細胞 `k=10, strain=0.20` で実行）、(3) `adult_drive_off`、(4) `adult_isotropic`（$\le 10^{-11}$）。
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_differentiation --execute --run-root outputs\neat_differentiation_step2a_new\runs --out-dir outputs\neat_differentiation_step2a_new\analysis
+```
+
+### 実測結果と 4 分岐遮断検定（`outputs\neat_differentiation_step2a_v1`）
+
+- **実行・再現性：** 全 18 試行が `1482.94s`（1 試行 `39.5〜112.5s`）で完走し、全 3,168 候補 rollout で `ineligible = 0` 件・数値破綻 `0` 件、全 9 ペアで `first == repeat`（4 分岐遮断結果を含む全意味データ）が完全一致した。`homo_neat_full` の全 3 主試行で `adult_homogenized == adult_propulsion_on` が浮動小数点ビット単位で完全一致した。
+
+| 条件（3 seed 平均） | 最良変位 `best` 平均（最大） | 第 10 世代構成（幹 / 筋 / 骨） | 成体 `propulsion_on` 平均 | 成体 `homogenized` 平均 | 成体 `drive_off` 平均 | 成体 `isotropic` 最大 |
+|---|---:|---|---:|---:|---:|---:|
+| `diff_neat_full` | `0.07136` (**`0.13582`**) | `5.85` / `0.13` / `1.75`（計 **`7.73`**） | `0.07376` | `0.10044` | **`0.00218`** | `2.38e-15` |
+| `homo_neat_full` | **`0.08004`** (`0.10787`) | `7.00` / `0.00` / `0.00`（計 `7.00`） | **`0.08042`** | `0.08042` | `0.00532` | `3.38e-15` |
+| `diff_neat_asexual` | `0.04303` (`0.07526`) | `3.29` / **`1.06`** / `0.35`（計 `4.71`） | `0.04264` | `0.04993` | `0.00312` | `1.68e-15` |
+
+| seed | 最良変位 `best`（`diff_full` / `homo_full` / `diff_asexual`） | `diff_neat_full` 最良個体（構成・4 分岐 `on` / `homo` / `off`） | `diff_neat_asexual` 最良個体（構成・`on` / `homo` / `off`） |
+|---:|---|---|---|
+| 0 | `0.05001` / **`0.10787`** / `0.03913` | 11 Cell 4 分岐羽根型 `S:10 M:0 K:1`（`0.0497` / `0.0721` / `0.0012`） | 4 Cell 末端筋鎖 `S:3 M:1 K:0`（`0.0385` / `0.0416` / `0.0019`） |
+| 1 | **`0.13582`** / `0.05186` / `0.07526` | 10 Cell U 字遊泳体 `S:10 M:0 K:0`（**`0.1437`** / `0.1848` / **`0.0006`**） | 7 Cell 屈曲鎖 `S:7 M:0 K:0`（`0.0747` / `0.0986` / `0.0068`） |
+| 2 | `0.02826` / **`0.08038`** / `0.01469` | 7 Cell 基部骨格鎖 `S:6 M:0 K:1`（`0.0279` / `0.0444` / `0.0047`） | 3 Cell 双筋 V 字遊泳体 `S:1 M:2 K:0`（**`0.0147` > `homo 0.0096`** / `0.0007`） |
+
+- **観察と限界（固定 `Interpreter` 下での成長-筋分化ジレンマ、および `t=65` 単発伸び抜け道の発見）：**
+  1. **受動残余運動の抑制と、緩和クランプ解除に伴う「単発伸び（`sign_flips=0`）」抜け道の特定（重要な検証事実）：**
+     - 3.0 秒延長緩和により、発生中の受動残余運動（`adult_drive_off`）は全 9 最良個体で `0.0006〜0.0088` へ低減し、9 個体すべてで `adult_propulsion_on` が `drive_off` の **5.9 倍〜239 倍**（`diff_neat_full` seed 1：`0.1437` vs `0.0006`）となった。
+     - **しかし `best_gaits.gif` の目視確認を機に全 9 最良個体の `applied_contraction` 時系列を事後検証した結果、区間 `70..185` の符号反転回数は全 9 個体で `sign_flips = 0`（最大振幅変動 `max_ptp <= 0.0919`）であり、周期的な遊泳ストロークはまだ一切進化していないことが判明した。** 区間 `35..64` で収縮を `0.0` に固定して自然長 `1.0` に戻した後、区間 `65` で定数に近い収縮出力（例：`g8:i9` は `[0.84, 1.0, ..., 1.0]`）を一斉解除したため、**`t=65` 直後の 1 回の単調膨張／収縮の反動だけで重心が `0.015〜0.144`（細胞直径の約 `1.5%〜14%`）移動して静止する戦略**が選ばれ、`drive_off`（その 1 回の伸びも起きない）との差が大きくなっていた。したがって本実験の結果は「能動アクチュエーションの 1 ステップ応答差」ではあっても「持続的な周期遊泳の獲得」ではない。
+  2. **3 組織分化下での NEAT 交配の一貫優位（観察事実）：** `diff_neat_full` は **3/3 全 seed** で `diff_neat_asexual` を上回り（`+27.8%`, `+80.5%`, `+92.3%`）、11 出力（成長＋収縮＋3 組織選択）を同時に調整する課題で交配が明確に機能した。
+  3. **なぜ `diff_neat_full` が `homo_neat_full` を平均で上回らなかったか（`adult_homogenized` が示した成長-筋分化ジレンマ）：**
+     - `diff_neat_asexual` seed 2 の **3 細胞双筋 V 字個体（`S:1, M:2, K:0`）** では、高収縮筋（`strain=0.35`）の効果により `adult_propulsion_on`（`0.01470`）が `adult_homogenized`（`0.00963`）を **+52.7%** 上回った。しかし筋肉（`Profile 1`）は出芽不可であるため、早期に筋肉を出す系統は 3〜4 細胞で成長が止まった。
+     - 逆に 7〜11 細胞の大きな身体へ成長した `diff_neat_full` の個体群は、早期成長停止を避けるために筋肉（`M`）をほぼ抑制（平均 `0.13` 個）し、幹（`S`, `strain=0.15`）と骨格（`K`, `strain=0.0`）中心で構成された。その結果、幹の振幅上限 `0.15` が均質対照の `0.20` より 25% 小さいために、`adult_homogenized`（`0.20` へ引き上げ＋骨格収縮解禁）の方が大きく動いた。
+     - 次段では、まず **緩和区間での `0.0` クランプを廃止して定常状態後の持続移動（周期振動 `sign_flips > 0`）のみが報われる評価契約** で軸方向ばね単独での周期振動進化の可否と物理天井を切り分け（Step 2-A'）、必要に応じて関節曲げ物理や **Step 2-B（Profile 別 `Interpreter` 出力 slot 割当変異）** へ進む。
+- **成果物:** `outputs\neat_differentiation_step2a_v1\runs` および `outputs\neat_differentiation_step2a_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, `best_gaits.gif`）。単体テスト `tests\test_differentiated_organism.py`（3 件）と `tests\test_neat_differentiation.py`（4 件）を追加（全スイート **828 passed**）。
+
+
 
 

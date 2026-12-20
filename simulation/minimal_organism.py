@@ -92,17 +92,24 @@ class _BodyCell(Cell):
         development_position,
         energy: float,
         velocity,
+        *,
+        profile: int | None = None,
     ) -> None:
         self._world = world
         self._birth_order = birth_order
         self._development_position = tuple(float(x) for x in development_position)
+        resolved_profile = (
+            (0 if birth_order == 0 else world.agent.birth_profile)
+            if profile is None
+            else int(profile)
+        )
         super().__init__(
             position,
             world.agent.genome,
             id=f"cell-{birth_order:06d}",
             agent_id=world.agent.id,
             interpreter=world.agent.interpreter,
-            profile=0 if birth_order == 0 else world.agent.birth_profile,
+            profile=resolved_profile,
             state_size=4,
             max_neighbors=0,
             include_num_neighbors=False,
@@ -154,6 +161,7 @@ class _BirthReservation:
     offset: tuple[float, float]
     energy_before: float
     reserved_cost: float = 1.0
+    child_profile: int | None = None
 
 
 class _ReservedBudding:
@@ -169,6 +177,8 @@ class MinimalOrganismWorld(World):
     path uses the same World control/physics scheduling, without fields or messages.
     """
 
+    _expected_io_shape: tuple[int, int] = (18, 8)
+
     def __init__(
         self,
         genome: CPPNGenome,
@@ -182,12 +192,13 @@ class MinimalOrganismWorld(World):
         max_cells: int = 64,
         physics_config: InertialPhysicsConfig | None = None,
     ):
+        exp_in, exp_out = self._expected_io_shape
         if not isinstance(genome, CPPNGenome) or (
             genome.input_size,
             genome.output_size,
-        ) != (18, 8):
+        ) != (exp_in, exp_out):
             raise ValueError(
-                "the minimal organism requires a CPPN with 18 inputs and 8 outputs"
+                f"the minimal organism requires a CPPN with {exp_in} inputs and {exp_out} outputs"
             )
         if not isinstance(seed, Integral) or isinstance(seed, bool) or seed < 0:
             raise ValueError("seed must be a nonnegative integer")
@@ -223,7 +234,9 @@ class MinimalOrganismWorld(World):
                     "physics_config.max_cells must be at least world max_cells"
                 )
             resolved_physics = physics_config
-        self.agent = _BodyAgent(genome, birth_profile, profile_one_contraction_slot)
+        self.agent = self._build_agent(
+            genome, birth_profile, profile_one_contraction_slot
+        )
         self._record_birth_profile = birth_profile is not None
         self.events: list[dict] = []
         self.pending_births: list[_BirthReservation] = []
@@ -260,10 +273,42 @@ class MinimalOrganismWorld(World):
         )
         self.last_completed_snapshot = self.snapshot()
 
-    def _new_cell(self, birth_order, position, development_position, energy, velocity):
+    def _build_agent(
+        self,
+        genome: CPPNGenome,
+        birth_profile: int | None,
+        profile_one_contraction_slot: int,
+    ) -> Agent:
+        return _BodyAgent(genome, birth_profile, profile_one_contraction_slot)
+
+    def _new_cell(
+        self,
+        birth_order,
+        position,
+        development_position,
+        energy,
+        velocity,
+        *,
+        profile: int | None = None,
+    ):
         return _BodyCell(
-            self, birth_order, position, development_position, energy, velocity
+            self,
+            birth_order,
+            position,
+            development_position,
+            energy,
+            velocity,
+            profile=profile,
         )
+
+    def _pre_birth_rejection(self, parent: _BodyCell) -> str | None:
+        return None
+
+    def _child_profile_for_birth(self, parent: _BodyCell) -> int | None:
+        return None
+
+    def _expected_profile(self, cell: _BodyCell) -> int:
+        return 0 if cell.birth_order == 0 else self.agent.birth_profile
 
     def inputs_for(self, cell_id: str) -> np.ndarray:
         cells = {c.id: c for c in self.cells}
@@ -315,13 +360,14 @@ class MinimalOrganismWorld(World):
         degree = sum(
             parent.id in (b.first, b.second) for b in self.physics_solver.bonds
         )
-        reason = None
-        if degree >= 4:
-            reason = "degree_limit"
-        elif parent.energy < 1:
-            reason = "energy_limit"
-        elif len(self.cells) + len(self.pending_births) >= self.max_cells:
-            reason = "cell_limit"
+        reason = self._pre_birth_rejection(parent)
+        if reason is None:
+            if degree >= 4:
+                reason = "degree_limit"
+            elif parent.energy < 1:
+                reason = "energy_limit"
+            elif len(self.cells) + len(self.pending_births) >= self.max_cells:
+                reason = "cell_limit"
         scale = float(np.max(np.abs(vector[1:])))
         if reason is None and scale == 0:
             reason = "zero_direction"
@@ -331,7 +377,10 @@ class MinimalOrganismWorld(World):
         direction = vector[1:] / scale
         direction /= np.hypot(*direction)
         reservation = _BirthReservation(
-            parent.id, (float(direction[0]), float(direction[1])), float(parent.energy)
+            parent.id,
+            (float(direction[0]), float(direction[1])),
+            float(parent.energy),
+            child_profile=self._child_profile_for_birth(parent),
         )
         self.pending_births.append(reservation)
         self._birth_event(
@@ -372,6 +421,7 @@ class MinimalOrganismWorld(World):
             development_position,
             energy,
             parent.velocity,
+            profile=reservation.child_profile,
         )
         solver = InertialPhysicsSolver(
             (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
@@ -417,8 +467,7 @@ class MinimalOrganismWorld(World):
                 cell.genome is not self.agent.genome
                 or cell.interpreter is not self.agent.interpreter
                 or cell.agent_id != self.agent.id
-                or cell.profile
-                != (0 if cell.birth_order == 0 else self.agent.birth_profile)
+                or cell.profile != self._expected_profile(cell)
                 or cell.state.shape != (4,)
                 or not np.isfinite(cell.state).all()
                 or not np.isfinite(cell.energy)
@@ -435,6 +484,15 @@ class MinimalOrganismWorld(World):
             for c in self.cells
         }
 
+    def _step_solver(self):
+        if self._external_forces:
+            return self.physics_solver.step(
+                self.cells,
+                self._applied_commands,
+                external_forces=self._external_forces,
+            )
+        return self.physics_solver.step(self.cells, self._applied_commands)
+
     def _step_physics(self):
         self._phase = "physics"
         self._check_deadline()
@@ -442,13 +500,7 @@ class MinimalOrganismWorld(World):
             self._applied_commands = self._control_commands()
             self._commands_ready = True
             self._interval_diagnostics = dict.fromkeys(self._interval_diagnostics, 0.0)
-        if self._external_forces:
-            diagnostic = self.physics_solver.step(
-                self.cells, self._applied_commands,
-                external_forces=self._external_forces,
-            )
-        else:
-            diagnostic = self.physics_solver.step(self.cells, self._applied_commands)
+        diagnostic = self._step_solver()
         for name in self._interval_diagnostics:
             self._interval_diagnostics[name] = max(
                 self._interval_diagnostics[name], getattr(diagnostic, name)

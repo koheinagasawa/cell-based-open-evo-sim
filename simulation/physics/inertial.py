@@ -271,6 +271,8 @@ class InertialPhysicsSolver:
         commands: Mapping[str, float] | None = None,
         *,
         external_forces: Mapping[str, Sequence[float]] | None = None,
+        cell_stiffness: Mapping[str, float] | None = None,
+        cell_max_strain: Mapping[str, float] | None = None,
     ) -> PhysicsDiagnostics:
         ordered, ids, positions, velocities, index = self._read(particles)
         before = self._inspect(ordered, ids, positions, velocities, index, "before")
@@ -286,6 +288,38 @@ class InertialPhysicsSolver:
                 or not -1 <= value <= 1
             ):
                 raise ValueError(f"invalid interpreted command for {cell_id}")
+        resolved_stiffness: dict[str, float] | None = None
+        if cell_stiffness is not None:
+            if not isinstance(cell_stiffness, Mapping):
+                raise ValueError("cell_stiffness must be a cell-ID mapping")
+            resolved_stiffness = {}
+            for cell_id, val in cell_stiffness.items():
+                if cell_id not in index:
+                    raise ValueError(f"cell_stiffness references unknown cell: {cell_id}")
+                if (
+                    not isinstance(val, Real)
+                    or isinstance(val, bool)
+                    or not np.isfinite(float(val))
+                    or float(val) <= 0.0
+                ):
+                    raise ValueError(f"invalid cell_stiffness for {cell_id}")
+                resolved_stiffness[cell_id] = float(val)
+        resolved_strain: dict[str, float] | None = None
+        if cell_max_strain is not None:
+            if not isinstance(cell_max_strain, Mapping):
+                raise ValueError("cell_max_strain must be a cell-ID mapping")
+            resolved_strain = {}
+            for cell_id, val in cell_max_strain.items():
+                if cell_id not in index:
+                    raise ValueError(f"cell_max_strain references unknown cell: {cell_id}")
+                if (
+                    not isinstance(val, Real)
+                    or isinstance(val, bool)
+                    or not np.isfinite(float(val))
+                    or not 0.0 <= float(val) < 1.0
+                ):
+                    raise ValueError(f"invalid cell_max_strain for {cell_id}")
+                resolved_strain[cell_id] = float(val)
         if not ordered:
             return before
         config = self.config
@@ -333,15 +367,51 @@ class InertialPhysicsSolver:
                     i, j = index[bond.first], index[bond.second]
                     relative = positions[j] - positions[i]
                     length = float(np.linalg.norm(relative))
-                    command = 0.5 * (
-                        commands.get(bond.first, 0) + commands.get(bond.second, 0)
-                    )
-                    target = (ordered[i].radius + ordered[j].radius) * (
-                        1 + config.max_strain * command
-                    )
-                    force = (
-                        config.spring_stiffness * (length - target) * relative / length
-                    )
+                    if resolved_stiffness is None and resolved_strain is None:
+                        command = 0.5 * (
+                            commands.get(bond.first, 0) + commands.get(bond.second, 0)
+                        )
+                        target = (ordered[i].radius + ordered[j].radius) * (
+                            1 + config.max_strain * command
+                        )
+                        force = (
+                            config.spring_stiffness
+                            * (length - target)
+                            * relative
+                            / length
+                        )
+                    else:
+                        s_i = (
+                            config.max_strain
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.first, config.max_strain)
+                        )
+                        s_j = (
+                            config.max_strain
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.second, config.max_strain)
+                        )
+                        k_i = (
+                            config.spring_stiffness
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(
+                                bond.first, config.spring_stiffness
+                            )
+                        )
+                        k_j = (
+                            config.spring_stiffness
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(
+                                bond.second, config.spring_stiffness
+                            )
+                        )
+                        eps = 0.5 * (
+                            s_i * commands.get(bond.first, 0.0)
+                            + s_j * commands.get(bond.second, 0.0)
+                        )
+                        target = (ordered[i].radius + ordered[j].radius) * (1.0 + eps)
+                        k_ij = 0.5 * (k_i + k_j)
+                        force = k_ij * (length - target) * relative / length
                     forces[i] += force
                     forces[j] -= force
                     if config.bond_normal_drag > 0.0:
