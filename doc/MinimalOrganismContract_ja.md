@@ -2932,6 +2932,73 @@ python -m experiments.body_observation.neat_differentiation --preset step2a_prim
      - あわせて、初期対称体では振動しても変位が微小なため 9 試行中 8 試行で振動と非対称形態の同時獲得に至る前に固定点へ収束した。したがって「GIF 上で何体長もうねって泳ぐ生き物」を実現するには、**連続する結合間の関節角（曲げトルク）を駆動する最小の角度ばね物理の opt-in 導入**と、組織ごとの役割読み替えを可能にする **Step 2-B（Profile 別 `Interpreter` slot 割当変異）** が必要である。
 - **成果物:** `outputs\neat_differentiation_step2a_prime_v1\runs`、`outputs\neat_differentiation_step2a_prime_v1\analysis`、および描画改善版 `outputs\neat_differentiation_step2a_prime_v1\analysis_v2`（開始時ゴースト輪郭・`1.0` スケールバー・1 区間全解像度収縮波形付き `best_gaits.gif`、`anatomy_gallery.png`、`comparison.png`）。`tests\test_neat_differentiation.py` に決定論的テスト 3 件を追加（計 7 件、全スイート **831 passed**）。
 
+## 粗視化関節曲げ物理（`AngularHinge`）＋純線形 RFT 流線媒質での 4 条件遊泳進化比較（Step 2-A''）
+
+**関連タスク:** `roadmap_ja.md`「承認済み次期方針：ボトムアップ形態・行動・器官進化への舵切り（案 3）」の Step 2（Step 2-A''）
+
+**状態:** 承認済み・実装済み・24 試行（`6,144` 候補 rollout＋`168` 遮断 rollout）独立再実行検証済み（外部選択による 4 条件単一要因対照および 6 分岐成体遮断であり、自律生殖や OEE の証拠ではない）
+
+### 重要な物理設計判断（採用方式と将来のボトムアップ純度向上候補の記録）
+
+- **決定と背景（ピン結合木の力学的退化の解消）：**
+  - Step 2-A' により、母娘 1 辺のみの木構造＋1 次元軸方向ばねでは「曲げ剛性ゼロの自由ピン結合木」となるため、`±1.0` 全振幅の周期振動でも 12 秒移動上限が `~0.055` 細胞直径に留まり、かつ従来の等方抗力 `drag=1.0`・二乗抗力 `quadratic_drag=2.0` が縦方向の前進滑走まで強く制動していたことが確定した。
+- **採用した現在方式（方式 B：粗視化体節としての保存的 3 細胞関節曲げ `AngularHinge` ＋ 純線形 RFT 流線媒質）：**
+  - 1 列の細胞鎖を「有限の厚みと細胞骨格・背腹筋繊維を持つ体節列」とみなす**明示的な粗視化モデル**として、`simulation\physics\inertial.py` に opt-in の `AngularHinge(first, pivot, second, rest_angle)`（`hinges=()` 時は完全非介入、`InertialPhysicsConfig`・`differentiated_organism.py` は無変更）と、新規 `simulation\bending_organism.py`（`18 -> 12` 入出力、slot `11`＝`"bend"`）を導入した。
+  - **物理保存則：** 任意の 3 点配置・任意の指令に対し、ポテンシャル $U(\phi) = \frac{1}{2}k_h\,\text{wrap}_\pi(\phi - (\phi_0 + \Delta\phi))^2$ の厳密解析勾配により $\mathbf{F}_a + \mathbf{F}_p + \mathbf{F}_b = \mathbf{0}$ かつ $(\mathbf{x}_a - \mathbf{x}_p)\times\mathbf{F}_a + (\mathbf{x}_b - \mathbf{x}_p)\times\mathbf{F}_b = 0$ を機械精度で満たす（有限差分 6 成分一致誤差 $\le 10^{-8}$、等方媒質での重心ドリフト $\le 10^{-12}$）。`first < second` 正規化（逆順時は `rest_angle` 符号反転）と `1 : 2 : 1` ピボット中心重み（$k_h = 0.25 k_a + 0.50 k_p + 0.25 k_b$）を用い、末端ヒレの筋肉細胞も自関節を駆動できる。
+  - **純線形 RFT 流線媒質：** `drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, max_speed=15.0`（二乗抗力ゼロの純 RFT。手組 6 細胞発生スイマーは `95..215` で `>= 2.0` 細胞進行 vs 等方 `<= 1e-12`）。
+  - **3 組織の曲げプリセット（軸パラメータは `TISSUE_PRESETS` を完全継承）：** `stem (0)`: `kb=5.0, ang=0.50`（出芽可）、`muscle (1)`: `kb=12.0, ang=0.95`（出芽不可）、`skeleton (2)`: `kb=20.0, ang=0.0`（能動伸縮・能動曲げ `0.0`、出芽可）、`homogeneous`: `kb=7.0, ang=0.65`。
+- **見送った代替案と将来の純度向上候補（方式 A / 方式 C・再検討条件つきで保持）：**
+  - **方式 A（近接細胞間接着トラス ＋ 露出外皮のみ流体抗力、能動操作は既存の軸収縮のみ）：** 誕生時に近接する同個体細胞間にも自然長 $L_0$ の接着結合を張り、両側を自個体の三角形組織に挟まれた内部結合には外部流体抗力をかけない（露出外皮のみ水を受ける）方式。事前試算では `bend` スロットを一切追加せず軸収縮のみで 2×5 背腹 2 列シートが `1.26〜3.52` 細胞分泳ぐことを確認しており、`ProjectGrandDesign.md` のボトムアップ純度としては理想形である（**方式 C** は方式 A に受動角度弾性のみを加える折衷案）。
+  - **現段階で見送った理由：** 1 列鎖のままでは曲がらず最低 `6〜12` 細胞以上の 2 列／トラス形態と背腹逆位相制御の同時進化が必須となるため、初期段階の探索ハードルと Step 3 共有生態系（世界全体の `max_cells` 枠）での計算量がともに跳ね上がり、本来の検証目標（器官分化・`Interpreter` 進化・生態系還流）への到達を阻害するため。
+  - **再検討条件（Revisit Condition）：** Step 2-B（`Interpreter` 割当変異）および Step 3（共有生態系還流）で多様な形態・行動の進化が確認でき、より広い細胞数枠・計算予算のもとで「人間が曲げ操作すら与えず、2D 組織形態の背腹筋配列そのものからしなりを創発させる」純度向上フェーズへ進む時点で方式 A / C の導入を再検討する。
+
+### 比較 4 条件・6 分岐成体遮断・再現コマンド
+
+- **評価・初期化契約（`neat_bending_locomotion.py`）：**
+  - 振動・曲げ報酬ゼロのクランプなし単一連続 rollout（`control_steps=215`：成長 `0..34`、自由整定 `35..94`、計測 `95..215` の純重心変位 $\|\mathbf{x}_{\text{COM}}(215) - \mathbf{x}_{\text{COM}}(95)\|$）。
+  - 入出力対称な一様ランダム 72 辺初期化（`18 -> 12`、各出力に 6 入力、`w ~ U(-1.5, 1.5), b ~ U(-1.0, 1.0)`、`StructuralMutationConfig(0.12, 0.18, 12, 108, 1.5)`、`population_size=16, generations=15`、`seeds=(0, 1, 2)` × `("first", "repeat")`＝計 24 試行）。
+  - **比較 4 条件（`bend_diff_full` を軸とする 3 組の単一要因対照）：**
+    1. `bend_diff_full`：曲げ ON ＋ 3 組織分化 ＋ 交配 `0.75`
+    2. `bend_homo_full`：曲げ ON ＋ 均質対照 ＋ 交配 `0.75`（3 組織分化パッケージの効果）
+    3. `bend_diff_asexual`：曲げ ON ＋ 3 組織分化 ＋ 交配 `0.0`（NEAT 交配の効果）
+    4. `axial_diff_full`：**同一初期集団・同一純 RFT 媒質で `axial_only=True`（`hinges=()`：軸ばねのみ）** ＋ 3 組織分化 ＋ 交配 `0.75`（粗視化関節曲げ `AngularHinge` 自体の単一要因効果）
+  - **区間 95 初速ゼロからの 6 分岐成体遮断検定：** (1) `adult_propulsion_on`、(2) **`adult_axial_only`（同一成体から全 `AngularHinge` を除去）**、(3) `adult_homogenized`、(4) `adult_frozen_drive`（軸・曲げ両指令を区間 94 実適用値で固定、`baseline_arm`）、(5) `adult_drive_off`、(6) `adult_isotropic`（$\le 10^{-10}$）。
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_bending_locomotion --execute --run-root outputs\neat_bending_step2a2_new\runs --out-dir outputs\neat_bending_step2a2_new\analysis
+```
+
+### 実測結果と 6 分岐遮断検定（`outputs\neat_bending_step2a2_v1`）
+
+- **実行・再現性：** 全 24 試行が `4684.11s`（1 試行 `92.6〜311.3s`）で完走し、全 `6,144` 候補中 `ineligible` は計 `8` 件（主試行 `4` 件：すべて `bond_limit`、他幾何上限 `0` 件・数値破綻 `0` 件）、全 12 ペアで `first == repeat` 完全一致、`runner_source_matches_current == True`、等方対照 `adult_isotropic` は完走した 11/12 主試行すべてで `<= 3.58e-15`（`bend_homo_full` seed 0 のみ法線抗力除去時の減衰低下による過伸長で `bond_limit` 不適格）を満たした。`bend_homo_full` で `adult_homogenized == adult_propulsion_on`、`axial_diff_full` で `adult_axial_only == adult_propulsion_on` が波形系列まで完全一致した。
+
+| 条件（3 seed 平均） | 最良変位 `best` 平均（最大） | 振動候補延べ数 | 成体 `propulsion_on` 平均 | 成体 `axial_only` 平均 | 成体 `homogenized` 平均 | 成体 `frozen_drive` 平均 | 成体 `isotropic` 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bend_diff_full` | `0.31425` (`0.37193`) | `32` | `0.12218` | `0.00647` | `0.21748` | `0.05468` | `2.25e-15` |
+| `bend_homo_full` | **`0.71052`** (**`1.39883`**) | **`135`** | **`0.44349`** | `0.01829` | `0.44349` | `0.29513` | `2.19e-15` |
+| `bend_diff_asexual` | `0.20591` (`0.31477`) | `26` | `0.05261` | `0.00161` | `0.41496` | `0.05380` | `3.58e-15` |
+| `axial_diff_full` | `0.18459` (`0.26245`) | `2` | **`0.00079`** | `0.00079` | `0.01111` | `0.00085` | `2.70e-15` |
+
+| seed | 最良変位 `best`（`bend_diff` / `bend_homo` / `bend_asex` / `axial_diff`） | 能動周期遊泳チャンピオンの成体遮断（`on` / `ax` / `homo` / `fr`・曲げ反転数） |
+|---:|---|---|
+| 0 | `0.3356` / **`1.3988`** / `0.3148` / `0.0654` | `bend_diff` `g14:i3`（3c `S:1 M:0 K:2`, `b_flips=40`）：**`0.2162`** / `0.0008` / `0.0241` / `0.0142`<br>`bend_homo` `g8:i7`（7c 5h, `b_flips=26`）：**`0.6880`** / `0.0046` / `0.6880` / `0.1497` |
+| 1 | **`0.2352`** / `0.2214` / `0.1093` / `0.2259` | 全条件 `b_flips=0`（`axial_diff` 成体 `on = 0.0009`） |
+| 2 | `0.3719` / **`0.5114`** / `0.1937` / `0.2624` | `bend_homo` `g14:i0`（10c 8h, `b_flips=114`）：`0.4403` / `0.0106` / `0.4403` / `0.5301`（`axial_diff` 成体 `on = 0.0005`） |
+
+- **観察と限界（1 体長超の純 RFT 屈曲遊泳の実証と、Step 2-B への明確な接続）：**
+  1. **`AngularHinge` と純 RFT による 1 細胞直径超の本格屈曲遊泳の創発（観察事実）：**
+     - 対照 `axial_diff_full` では、初速ゼロ成体推進 `adult_propulsion_on` が全 3 seed で **`0.00048〜0.00104`（平均 `0.00079`）** と完全に静止した（連続変位 `0.065〜0.262` は低抗力 `drag=0.20`［減衰時定数 `5.0s`］における出芽運動量の慣性滑走であり、成体遮断で完全に分離された）。
+     - これに対し `bend_diff_full` は **3/3 全 seed** で `axial_diff_full` および `bend_diff_asexual` の双方を上回り、さらに `bend_homo_full` seed 0（`g8:i7`、7 細胞・5 ヒンジ鎖、`b_flips=26, c_flips=4`）は連続変位 **`1.3988` 細胞分（Step 2-A' 最良 `0.0546` の 25.6 倍）**、初速ゼロ成体からでも **`0.6880` 細胞分**（ヒンジ除去 `adult_axial_only = 0.0046` の **150 倍**、`adult_frozen_drive = 0.1497` の **4.60 倍**）うねって前進した。
+     - また `bend_diff_full` seed 0（`g14:i3`、3 細胞 `[幹, 骨格, 骨格]`、`b_flips=40`）は、高剛性骨格ピボット＋骨格シャフト（`cell-1, cell-2`）に対し端点幹細胞（`cell-0`）が高剛性ヒンジ（$k_h = 16.25$）を周期駆動する非対称オール構造を進化させ、初速ゼロ成体推進 `0.2162` がヒンジ除去（`0.0008`）の **275 倍**、`frozen_drive`（`0.0142`）の **15.2 倍**、均質化 `adult_homogenized`（$k_h=7.0$ に低下、`0.0241`）の **8.97 倍**に達した。
+  2. **低抗力媒質での残余弾性展開の混在（限界と遮断の有効性）：**
+     - `drag=0.20` では 7〜10 細胞屈曲鎖の曲げ緩和時定数（$\tau_{\text{bend}} \sim 8\text{ s}$）と並進減衰（`5.0s`）が `6.0s` 自由整定窓と同程度になるため、seed 1・2 では `b_flips=0` のまま緩やかな屈曲解放で進む個体（`adult_propulsion_on ≈ adult_frozen_drive`）も連続変位で得点した。`adult_propulsion_on - adult_frozen_drive` の差分指標を併用することで、真の周期ストローク個体（seed 0 の `+0.2019` および `+0.5383`）と受動解放個体を厳密に識別できている。
+  3. **固定 `Interpreter` 下での成長-筋分化ジレンマの決定的確認（Step 2-B の直接根拠）：**
+     - 曲げ物理下でも、`bend_diff_full` の第 15 世代平均筋肉細胞数は **`0.021` 個（ほぼゼロ）** に留まった。高トルク・大角度の筋肉（`kb=12, ang=0.95`）は出芽不可であるため、全組織が同一の固定 `Interpreter` を共有する限り、7〜10 細胞の長い鎖を作る系統は筋肉を抑制して幹（`ang=0.50`）と骨格（`ang=0.0`）のみになり、全細胞が `ang=0.65` でしなる `bend_homo_full`（平均 `0.7105`、振動候補 `135` 体）に大差をつけられた。
+     - これはまさに `ProjectGrandDesign.md` の中核仮説である **Step 2-B（`ProfiledInterpreter` における Profile ごとの出力 slot 割当変異＝組織文脈に応じた読み替え）** が突破すべき課題そのものであり、次段で固定 `Interpreter` 対照と直接比較する土台が完全に整った。
+- **成果物:** `outputs\neat_bending_step2a2_v1\runs` および `outputs\neat_bending_step2a2_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, 3 組織オール型代表 `best_gaits.gif`、および `_save_best_gaits_gif` による `bend_homo_full` seed 0 の個別追加描画 `best_homo_swimmer.gif`）。単体テスト `tests\test_angular_hinge_physics.py`（2 件）と `tests\test_neat_bending_locomotion.py`（2 件）を追加（全スイート **835 passed**）。
+
 
 
 

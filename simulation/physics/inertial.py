@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 from numbers import Integral, Real
 from typing import NoReturn, Protocol
 
@@ -37,6 +38,47 @@ class PhysicalBond:
         first, second = sorted((self.first, self.second))
         object.__setattr__(self, "first", first)
         object.__setattr__(self, "second", second)
+
+
+def _wrap_angle_pi(angle: float) -> float:
+    wrapped = math.atan2(math.sin(angle), math.cos(angle))
+    return math.pi if wrapped == -math.pi else wrapped
+
+
+@dataclass(frozen=True)
+class AngularHinge:
+    """Conservative 3-cell joint angle element normalized to first < second."""
+
+    first: str
+    pivot: str
+    second: str
+    rest_angle: float = 0.0
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.first, str)
+            or not isinstance(self.pivot, str)
+            or not isinstance(self.second, str)
+            or not self.first
+            or not self.pivot
+            or not self.second
+            or len({self.first, self.pivot, self.second}) != 3
+        ):
+            raise ValueError("angular hinge requires three distinct nonempty cell ids")
+        if (
+            not isinstance(self.rest_angle, Real)
+            or isinstance(self.rest_angle, bool)
+            or not math.isfinite(float(self.rest_angle))
+        ):
+            raise ValueError("rest_angle must be a finite real number")
+        angle = float(self.rest_angle)
+        first, second = self.first, self.second
+        if first > second:
+            first, second = second, first
+            angle = -angle
+        object.__setattr__(self, "first", first)
+        object.__setattr__(self, "second", second)
+        object.__setattr__(self, "rest_angle", _wrap_angle_pi(angle))
 
 
 @dataclass(frozen=True)
@@ -161,6 +203,7 @@ class InertialPhysicsSolver:
         bonds: Sequence[PhysicalBond] = (),
         *,
         config: InertialPhysicsConfig | None = None,
+        hinges: Sequence[AngularHinge] = (),
     ) -> None:
         self.config = config if config is not None else InertialPhysicsConfig()
         if not isinstance(self.config, InertialPhysicsConfig):
@@ -170,6 +213,24 @@ class InertialPhysicsSolver:
         self.bonds = tuple(sorted(bonds, key=lambda b: (b.first, b.second)))
         if len(set(self.bonds)) != len(self.bonds):
             raise ValueError("duplicate physical bond")
+        if any(not isinstance(h, AngularHinge) for h in hinges):
+            raise ValueError("hinges must contain AngularHinge values")
+        self.hinges = tuple(
+            sorted(hinges, key=lambda h: (h.pivot, h.first, h.second))
+        )
+        hinge_triples = [(h.pivot, h.first, h.second) for h in self.hinges]
+        if len(set(hinge_triples)) != len(hinge_triples):
+            raise ValueError("duplicate angular hinge")
+        if self.hinges:
+            bond_set = set(self.bonds)
+            for h in self.hinges:
+                if (
+                    PhysicalBond(h.first, h.pivot) not in bond_set
+                    or PhysicalBond(h.pivot, h.second) not in bond_set
+                ):
+                    raise ValueError(
+                        f"angular hinge ({h.first}, {h.pivot}, {h.second}) requires existing physical bonds"
+                    )
 
     def _read(
         self, particles: Sequence[Particle]
@@ -273,6 +334,9 @@ class InertialPhysicsSolver:
         external_forces: Mapping[str, Sequence[float]] | None = None,
         cell_stiffness: Mapping[str, float] | None = None,
         cell_max_strain: Mapping[str, float] | None = None,
+        bend_commands: Mapping[str, float] | None = None,
+        cell_bend_stiffness: Mapping[str, float] | None = None,
+        cell_max_bend_angle: Mapping[str, float] | None = None,
     ) -> PhysicsDiagnostics:
         ordered, ids, positions, velocities, index = self._read(particles)
         before = self._inspect(ordered, ids, positions, velocities, index, "before")
@@ -320,6 +384,65 @@ class InertialPhysicsSolver:
                 ):
                     raise ValueError(f"invalid cell_max_strain for {cell_id}")
                 resolved_strain[cell_id] = float(val)
+        resolved_bend_cmds: Mapping[str, float] | None = None
+        resolved_bend_k: dict[str, float] | None = None
+        resolved_bend_ang: dict[str, float] | None = None
+        if (
+            self.hinges
+            or bend_commands is not None
+            or cell_bend_stiffness is not None
+            or cell_max_bend_angle is not None
+        ):
+            if bend_commands is not None:
+                if not isinstance(bend_commands, Mapping):
+                    raise ValueError("bend_commands must be a cell-ID mapping")
+                for cell_id, val in bend_commands.items():
+                    if cell_id not in index:
+                        raise ValueError(
+                            f"bend_commands references unknown cell: {cell_id}"
+                        )
+                    if (
+                        not isinstance(val, Real)
+                        or isinstance(val, bool)
+                        or not np.isfinite(float(val))
+                        or not -1.0 <= float(val) <= 1.0
+                    ):
+                        raise ValueError(f"invalid bend command for {cell_id}")
+                resolved_bend_cmds = bend_commands
+            if cell_bend_stiffness is not None:
+                if not isinstance(cell_bend_stiffness, Mapping):
+                    raise ValueError("cell_bend_stiffness must be a cell-ID mapping")
+                resolved_bend_k = {}
+                for cell_id, val in cell_bend_stiffness.items():
+                    if cell_id not in index:
+                        raise ValueError(
+                            f"cell_bend_stiffness references unknown cell: {cell_id}"
+                        )
+                    if (
+                        not isinstance(val, Real)
+                        or isinstance(val, bool)
+                        or not np.isfinite(float(val))
+                        or float(val) < 0.0
+                    ):
+                        raise ValueError(f"invalid cell_bend_stiffness for {cell_id}")
+                    resolved_bend_k[cell_id] = float(val)
+            if cell_max_bend_angle is not None:
+                if not isinstance(cell_max_bend_angle, Mapping):
+                    raise ValueError("cell_max_bend_angle must be a cell-ID mapping")
+                resolved_bend_ang = {}
+                for cell_id, val in cell_max_bend_angle.items():
+                    if cell_id not in index:
+                        raise ValueError(
+                            f"cell_max_bend_angle references unknown cell: {cell_id}"
+                        )
+                    if (
+                        not isinstance(val, Real)
+                        or isinstance(val, bool)
+                        or not np.isfinite(float(val))
+                        or not 0.0 <= float(val) < math.pi
+                    ):
+                        raise ValueError(f"invalid cell_max_bend_angle for {cell_id}")
+                    resolved_bend_ang[cell_id] = float(val)
         if not ordered:
             return before
         config = self.config
@@ -420,6 +543,73 @@ class InertialPhysicsSolver:
                         vj = velocities[j]
                         forces[i] -= half_normal * (vi - float(np.dot(vi, unit)) * unit)
                         forces[j] -= half_normal * (vj - float(np.dot(vj, unit)) * unit)
+                if self.hinges:
+                    b_cmds = {} if resolved_bend_cmds is None else resolved_bend_cmds
+                    for hinge in self.hinges:
+                        ia, ip, ib = (
+                            index[hinge.first],
+                            index[hinge.pivot],
+                            index[hinge.second],
+                        )
+                        d1 = positions[ip] - positions[ia]
+                        d2 = positions[ib] - positions[ip]
+                        r1_sq = float(d1[0] * d1[0] + d1[1] * d1[1])
+                        r2_sq = float(d2[0] * d2[0] + d2[1] * d2[1])
+                        if r1_sq <= 1e-12 or r2_sq <= 1e-12:
+                            raise PhysicsFailure(
+                                "degenerate_hinge",
+                                "integration",
+                                (hinge.first, hinge.pivot, hinge.second),
+                                positions,
+                                velocities,
+                            )
+                        if resolved_bend_k is None:
+                            continue
+                        k_a = resolved_bend_k.get(hinge.first, 0.0)
+                        k_p = resolved_bend_k.get(hinge.pivot, 0.0)
+                        k_b = resolved_bend_k.get(hinge.second, 0.0)
+                        k_h = 0.25 * k_a + 0.50 * k_p + 0.25 * k_b
+                        if k_h == 0.0:
+                            continue
+                        ang_a = (
+                            0.0
+                            if resolved_bend_ang is None
+                            else resolved_bend_ang.get(hinge.first, 0.0)
+                        )
+                        ang_p = (
+                            0.0
+                            if resolved_bend_ang is None
+                            else resolved_bend_ang.get(hinge.pivot, 0.0)
+                        )
+                        ang_b = (
+                            0.0
+                            if resolved_bend_ang is None
+                            else resolved_bend_ang.get(hinge.second, 0.0)
+                        )
+                        delta = (
+                            0.25 * ang_a * float(b_cmds.get(hinge.first, 0.0))
+                            + 0.50 * ang_p * float(b_cmds.get(hinge.pivot, 0.0))
+                            + 0.25 * ang_b * float(b_cmds.get(hinge.second, 0.0))
+                        )
+                        phi = math.atan2(
+                            float(d1[0] * d2[1] - d1[1] * d2[0]),
+                            float(d1[0] * d2[0] + d1[1] * d2[1]),
+                        )
+                        err = math.atan2(
+                            math.sin(phi - (hinge.rest_angle + delta)),
+                            math.cos(phi - (hinge.rest_angle + delta)),
+                        )
+                        tau = -k_h * err
+                        fa_x = tau * (-float(d1[1])) / r1_sq
+                        fa_y = tau * float(d1[0]) / r1_sq
+                        fb_x = tau * (-float(d2[1])) / r2_sq
+                        fb_y = tau * float(d2[0]) / r2_sq
+                        forces[ia, 0] += fa_x
+                        forces[ia, 1] += fa_y
+                        forces[ib, 0] += fb_x
+                        forces[ib, 1] += fb_y
+                        forces[ip, 0] -= fa_x + fb_x
+                        forces[ip, 1] -= fa_y + fb_y
                 for cell_id, force in external.items():
                     forces[index[cell_id]] += force
                 new_velocity = velocities + forces / masses[:, None] * config.dt

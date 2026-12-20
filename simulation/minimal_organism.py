@@ -391,6 +391,12 @@ class MinimalOrganismWorld(World):
             energy_before=reservation.energy_before,
         )
 
+    def _solver_for_birth(self, parent, child) -> InertialPhysicsSolver:
+        return InertialPhysicsSolver(
+            (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
+            config=self.physics_solver.config,
+        )
+
     def _finish_birth(self, reservation: _BirthReservation) -> None:
         parent = next(c for c in self.cells if c.id == reservation.parent_id)
         offset = np.asarray(reservation.offset)
@@ -423,10 +429,7 @@ class MinimalOrganismWorld(World):
             parent.velocity,
             profile=reservation.child_profile,
         )
-        solver = InertialPhysicsSolver(
-            (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
-            config=self.physics_solver.config,
-        )
+        solver = self._solver_for_birth(parent, child)
         candidates = [*self.cells, child]
         self._candidate_ids = tuple(sorted(c.id for c in candidates))
         solver.inspect(candidates)
