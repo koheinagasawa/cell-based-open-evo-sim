@@ -4,7 +4,76 @@ Each particle must expose:
   - position: np.ndarray (D-dimensional)
   - radius:   float
 """
+
+from functools import lru_cache
+
 import numpy as np
+
+_MAX_CACHED_TRIU_N = 256
+
+
+@lru_cache(maxsize=64)
+def _triu_pairs_cached(n: int) -> tuple[np.ndarray, np.ndarray]:
+    idx_i, idx_j = np.triu_indices(n, k=1)
+    idx_i = idx_i.astype(np.int32, copy=False)
+    idx_j = idx_j.astype(np.int32, copy=False)
+    idx_i.setflags(write=False)
+    idx_j.setflags(write=False)
+    return idx_i, idx_j
+
+
+def _triu_pairs(n: int) -> tuple[np.ndarray, np.ndarray]:
+    if n <= _MAX_CACHED_TRIU_N:
+        return _triu_pairs_cached(n)
+    return np.triu_indices(n, k=1)
+
+
+def compute_repulsion_forces_arrays(
+    positions: np.ndarray, radii: np.ndarray, *, stiffness: float = 1.0
+) -> np.ndarray:
+    """Return (N, D) soft-repulsion forces from pre-extracted position/radius arrays.
+
+    Pairwise distances are scanned in vectorized upper-triangular order and
+    accumulated in exact ascending (i, j) order so results are IEEE-754
+    bit-identical to the scalar reference loop.
+    """
+    n = int(positions.shape[0])
+    if n == 0:
+        return np.empty((0, 0), dtype=float)
+    dim = int(positions.shape[1])
+    forces = np.zeros((n, dim), dtype=float)
+    if n < 2:
+        return forces
+
+    idx_i, idx_j = _triu_pairs(n)
+    diffs = positions[idx_i] - positions[idx_j]
+    if dim == 2:
+        dists = np.sqrt(diffs[:, 0] * diffs[:, 0] + diffs[:, 1] * diffs[:, 1])
+    else:
+        dists = np.sqrt((diffs * diffs).sum(axis=1))
+    overlaps = (radii[idx_i] + radii[idx_j]) - dists
+
+    # Use ~(overlaps <= 0.0) under invalid='ignore' so quiet NaNs propagate
+    # identically to Python's scalar 'if overlap <= 0.0: continue' without
+    # raising FloatingPointError under external errstate(invalid='raise').
+    with np.errstate(invalid="ignore"):
+        active = ~(overlaps <= 0.0)
+    for k_raw in np.flatnonzero(active):
+        k = int(k_raw)
+        i = int(idx_i[k])
+        j = int(idx_j[k])
+        dist = float(dists[k])
+        overlap = float(overlaps[k])
+        if dist < 1e-15:
+            direction = np.zeros(dim, dtype=float)
+            direction[0] = 1.0
+        else:
+            direction = diffs[k] / dist
+        f = (stiffness * overlap) * direction
+        forces[i] += f
+        forces[j] -= f
+
+    return forces
 
 
 def compute_repulsion_forces(particles, *, stiffness: float = 1.0) -> np.ndarray:
@@ -22,29 +91,9 @@ def compute_repulsion_forces(particles, *, stiffness: float = 1.0) -> np.ndarray
         return np.empty((0, 0), dtype=float)
 
     dim = len(particles[0].position)
-    forces = np.zeros((n, dim), dtype=float)
+    if n == 1:
+        return np.zeros((1, dim), dtype=float)
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            diff = particles[i].position - particles[j].position
-            dist = float(np.linalg.norm(diff))
-            sum_r = particles[i].radius + particles[j].radius
-            overlap = sum_r - dist
-
-            if overlap <= 0.0:
-                continue
-
-            if dist < 1e-15:
-                # Coincident: deterministic nudge along first axis
-                direction = np.zeros(dim, dtype=float)
-                direction[0] = 1.0
-            else:
-                direction = diff / dist
-
-            force_mag = stiffness * overlap
-            f = force_mag * direction
-
-            forces[i] += f
-            forces[j] -= f
-
-    return forces
+    positions = np.array([p.position for p in particles], dtype=float)
+    radii = np.fromiter((p.radius for p in particles), dtype=float, count=n)
+    return compute_repulsion_forces_arrays(positions, radii, stiffness=stiffness)

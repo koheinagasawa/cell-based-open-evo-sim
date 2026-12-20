@@ -46,6 +46,11 @@ from experiments.body_observation.neat_locomotion import (
     select_locomotion_parent_pool,
     update_locomotion_representatives,
 )
+from experiments.body_observation.parallel_trials import (
+    SuiteTrialTask,
+    failure_exception_name,
+    run_suite_trials,
+)
 from experiments.common.metrics import write_metrics_csv_npz
 from experiments.cppn_diagnostic import runner as cppn_runner
 from simulation.bending_organism import (
@@ -823,6 +828,7 @@ def _provenance(deadline: float) -> dict[str, object]:
     root = Path(__file__).resolve().parents[2]
     source_paths = (
         Path("experiments") / "body_observation" / "neat_interpreter_evolution.py",
+        Path("experiments") / "body_observation" / "parallel_trials.py",
         Path("experiments") / "body_observation" / "neat_differentiation.py",
         Path("experiments") / "body_observation" / "neat_locomotion.py",
         Path("simulation") / "interpreter_genome.py",
@@ -831,6 +837,7 @@ def _provenance(deadline: float) -> dict[str, object]:
         Path("simulation") / "minimal_organism.py",
         Path("simulation") / "interpreter.py",
         Path("simulation") / "physics" / "inertial.py",
+        Path("simulation") / "physics" / "repulsion.py",
         Path("simulation") / "cppn.py",
         Path("experiments") / "common" / "metrics.py",
     )
@@ -1444,8 +1451,9 @@ def execute_interpreter_suite(
     conditions: Sequence[Condition] = CONDITIONS,
     template: InterpreterArenaConfig | None = None,
     suite_timeout_seconds: float = 25200.0,
+    max_workers: int = 1,
 ) -> Path:
-    """Execute primary and independent repeat trials sequentially under explicit deadlines."""
+    """Execute primary and repeat trials sequentially (``max_workers=1``) or in parallel."""
     seeds = _seeds_tuple(seeds)
     cond_tuple = tuple(conditions)
     _require(
@@ -1462,6 +1470,12 @@ def execute_interpreter_suite(
         or float(suite_timeout_seconds) <= 0.0
     ):
         raise ValueError("suite_timeout_seconds must be positive and finite")
+    if (
+        not isinstance(max_workers, Integral)
+        or isinstance(max_workers, bool)
+        or int(max_workers) < 1
+    ):
+        raise ValueError("max_workers must be an integer >= 1")
     suite_timeout = float(suite_timeout_seconds)
 
     root = Path(run_root)
@@ -1480,10 +1494,12 @@ def execute_interpreter_suite(
         "execution_condition_order": list(cond_tuple),
         "replicates": list(REPLICATES),
         "suite_timeout_seconds": suite_timeout,
+        "max_workers": int(max_workers),
         "approved_budget": seeds == SEEDS and template == InterpreterArenaConfig(),
         "completed_trials": 0,
         "total_trials": total_trials,
         "active_trial": None,
+        "active_trials": [],
         "elapsed_seconds": 0.0,
         "failure": None,
         "command": [sys.executable, *sys.argv],
@@ -1492,48 +1508,50 @@ def execute_interpreter_suite(
     }
     cppn_runner._write_json(root / "suite.json", manifest)
 
-    completed = 0
     try:
         manifest["provenance"] = _provenance(suite_deadline)
         cppn_runner._write_json(root / "suite.json", manifest)
 
+        tasks: list[SuiteTrialTask] = []
         for replicate in REPLICATES:
             for condition in cond_tuple:
                 for seed in seeds:
-                    rem_suite = cppn_runner._remaining(suite_deadline)
-                    trial_timeout = min(template.trial_timeout_seconds, rem_suite)
-                    trial_cfg = replace(
-                        template,
-                        seed=seed,
-                        condition=condition,
-                        trial_timeout_seconds=trial_timeout,
-                    )
                     out = root / replicate / condition / f"seed_{seed}"
-                    rel_label = str(out.relative_to(root))
-                    manifest["active_trial"] = rel_label
-                    manifest["elapsed_seconds"] = time.perf_counter() - suite_started
-                    cppn_runner._write_json(root / "suite.json", manifest)
-
-                    t0 = time.perf_counter()
-                    run_interpreter_trial(trial_cfg, out)
-                    dt = time.perf_counter() - t0
-                    completed += 1
-                    manifest["completed_trials"] = completed
-                    manifest["elapsed_seconds"] = time.perf_counter() - suite_started
-                    cppn_runner._write_json(root / "suite.json", manifest)
-                    print(
-                        f"[{completed}/{total_trials}] {rel_label} completed in {dt:.2f}s",
-                        flush=True,
+                    tasks.append(
+                        SuiteTrialTask(
+                            label=str(out.relative_to(root)),
+                            out_dir=out,
+                            config=replace(template, seed=seed, condition=condition),
+                            template_trial_timeout=template.trial_timeout_seconds,
+                        )
                     )
+
+        run_suite_trials(
+            tasks=tasks,
+            worker_module="experiments.body_observation.neat_interpreter_evolution",
+            worker_func="run_interpreter_trial",
+            manifest=manifest,
+            manifest_path=root / "suite.json",
+            suite_started_perf=suite_started,
+            suite_timeout_seconds=suite_timeout,
+            max_workers=int(max_workers),
+            inline_callable=run_interpreter_trial,  # type: ignore[arg-type]
+        )
 
         manifest["active_trial"] = None
+        manifest["active_trials"] = []
         manifest["status"] = "trials_completed"
         manifest["elapsed_seconds"] = time.perf_counter() - suite_started
         cppn_runner._write_json(root / "suite.json", manifest)
     except _SUITE_ERRORS as exc:
+        manifest["active_trial"] = None
+        manifest["active_trials"] = []
         manifest["status"] = "failed"
         manifest["elapsed_seconds"] = time.perf_counter() - suite_started
-        manifest["failure"] = {"exception": type(exc).__name__, "message": str(exc)}
+        manifest["failure"] = {
+            "exception": failure_exception_name(exc),
+            "message": str(exc),
+        }
         cppn_runner._write_json(root / "suite.json", manifest)
         raise
     return root
@@ -2633,10 +2651,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=360.0,
         help="Cooperative comparison/plotting deadline in seconds (default: 360.0).",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of trial worker processes when --execute is set (default: 1).",
+    )
     args = parser.parse_args(argv)
     if args.execute:
         execute_interpreter_suite(
-            args.run_root, suite_timeout_seconds=args.suite_timeout
+            args.run_root,
+            suite_timeout_seconds=args.suite_timeout,
+            max_workers=args.workers,
         )
     summary = compare_interpreter_suite(
         args.run_root, args.out_dir, compare_timeout_seconds=args.compare_timeout
