@@ -944,6 +944,65 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\crossfeeding_v2\summary.json`、`part_a_crossfeeding.png`、`part_b_radiation.png`、`crossfeeding_spatial_snapshot.png`、`crossfeeding_animation.gif`（Part A 3 パネルアニメーション）、および `part_a/`（3 run）・`part_b/`（10 run）。
   - `tests\test_shared_lifecycle.py`（新規 3 件・計 86 件）、`tests\test_crossfeeding.py`（新規 3 件）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **793 passed**（回帰なし）。
 
+---
+
+## 案 3 Step 3-A: 3 組織発生分化・粗視化関節曲げ（`AngularHinge`）・純線形 RFT の共有生態系接続
+
+**状態:** 承認済み・実行済み（Step 3-A 完了；Step 3 全体は継続中。全 21 run + 21 独立再実行完走・完全一致、総実行時間 `71.9s`）  
+**問い:** Step 1〜2（`MinimalOrganismContract_ja.md` の Step 2-A''）で 1 個体アリーナ実証済みの 3 組織発生分化（`0:幹 / 1:筋肉 / 2:骨格`）・粗視化関節曲げ（`AngularHinge`）・純線形 RFT（`quadratic_drag=0.0`）を `SharedLifecycleWorld` へ opt-in 接続したとき、(Part A・手組機構実証) 単一種細胞から 4 細胞・2 ヒンジ・3 組織鎖へ発生し軸収縮ゼロ（`contraction=0`）の純屈曲進行波だけで駆動する個体は、軸ばね限定・等方粘性・駆動オフ対照では到達不能な富栄養パッチへ自力遊泳で到達・採餌・生存できるか、(Part B・記述的進化比較) 左右反転マクロ勾配＋22 入力センシング生態系（均一維持費 `0.40`）において `tissue_bending` / `axial_only` / `homogeneous_tissue` の 3 条件間にどのような差が生じるか。  
+**証拠レベル:** Part A は手組 22→15 純 CPPN＋対照介入・半刻み収束・等方解析解照合による「3 組織発生 → 純屈曲 RFT 遊泳 → 採餌・生存」の因果的機構実証（進化獲得ではない）。Part B は 5 seed の記述的比較であり、全 seed で 3 細胞以上の体とヒンジが発生しなかった（`hinge_intervals == 0`）ため、自律進化下での屈曲推進比較自体は未検証（比較不成立）である。
+
+### 追加した世界法則・解釈器・ハーネス契約（opt-in・既存完全互換）
+
+- **解釈器の拡張（`simulation\bending_organism.py`）:** `BendingOrganismInterpreter` を `slot_defs` と `raw_size`（既定 `12`）で一般化し、Step 2-A''（`18 -> 12`）と完全互換のまま `SharedLifecycleWorld` 向け `15` 出力（`state[0..3]=0..3, bud=4..6, contraction=7, reproduce=8..10, child_profile_logits=11..13, bend=14`）を共有可能とした。
+- **`SharedLifecycleWorld` の 3 組織・関節曲げ接続（`simulation\shared_lifecycle.py`）:**
+  - `EnergyCostConfig.bend_cost_rate: float = 0.0`（既定 `0.0` で既存完全互換）。
+  - `SharedLifecycleWorld(..., tissue_bending: bool = False, homogeneous_tissue: bool = False, axial_only: bool = False)` を追加。`tissue_bending=False` 時は既存 P5-01〜P5-05・第 1〜15 診断とビット単位で同一（`18_basic_birth_profile1`・`22_sensing`・`26_signaling` の変更前スナップショット・イベント・収支と完全一致）。
+  - `tissue_bending=True` 時は `output_size == 15`・`birth_profile == 0`・`profile_one_reproduce_enabled == False` を強制（幹細胞 `profile=0` のみ生殖可能、筋肉 `profile=1` は出芽不可、骨格 `profile=2` は収縮・曲げ不可）。`homogeneous_tissue=True` 時は全細胞へ `HOMOGENEOUS_BENDING_PRESET` を適用し出芽の `child_profile` を `0` 固定。`axial_only=True` 時は `AngularHinge` を生成せず曲げコマンド・曲げコストもゼロ固定。
+  - **ヒンジ生成・更新・コスト:** 同 Agent 内の `PhysicalBond` グラフから次数 $\ge 2$ の細胞をピボットとする全ソート済み隣接ペア `(u, pivot, v)` に `AngularHinge(u, pivot, v, rest_angle=0.0)` を動的生成・死亡プルーニングし、物理ステップ時に細胞別 `stiffness` / `max_strain` / `bend_stiffness` / `max_bend_angle` を渡す。曲げエネルギー費は `bend_cost_rate * abs(applied_bend)` を `action_due` へ合算し、`maint_paid` / `contraction_cost_paid` / `bend_cost_paid` を比例配分して厳密保存則を維持する（ピボットがヒンジを持たない場合は適用曲げ `0.0`・曲げ費 `0.0`）。
+- **生態系ランナーの互換拡張（`experiments\shared_lifecycle\ecology.py`）:** `profile_one_reproduce_enabled: bool | None = None`（`None` 時は `not tissue_bending` に解決、`tissue_bending=True` で `True` を渡すと `ValueError`）および `tissue_bending` / `homogeneous_tissue` / `axial_only` を追加。`tissue_bending=False` 時は既存の CSV 列・summary キーを不変に保ち、`tissue_bending=True` 時のみ 5 列（`profile2_cells`, `hinge_count`, `hinge_agents`, `mean_abs_applied_bend`, `bend_cost_paid`）と 13 summary キー（`non_stem_agent_births`, `hinge_intervals`, `multicellular3_intervals`, `non_stem_cell_intervals` 等）を追記する。
+
+### Consequential Decision（Part A 較正調整・承認済み）
+
+- **決定:** Part A 手組スイマー実験の変位検証点を `check_interval=200`（`mechanism_steps=300`）、初期・最大エネルギーを `initial_energy=energy_max=28.0`、発生後 4 細胞鎖の配置を `muscle(-2,0)-stem(-1,0)-stem(0,0)-skeleton(+1,0)`（富栄養パッチ境界 `x=+2.25` までの初期距離 `1.25`）とした。
+- **理由:** `BENDING_TISSUE_PRESETS[0]`（幹細胞: `bend_stiffness=5.0, max_bend_angle=0.50`）と純線形 RFT（`drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0`）・`contraction=0` の下では、理想矩形波駆動でも `T=100` での COM x 変位物理上限が `~0.53`（純 CPPN 実測 `+0.483`）であり `delta_com_x(100) >= 1.0` が物理的に到達不能だったため。また初期先端を `x=+2.0` とすると `isotropic` 対照のその場振動が境界 `x=+2.25` に一瞬触れて摂取が非ゼロ化する問題があり、開始位置を左へ 1 細胞ずらすことで対照群の摂取を厳密に `0.0` へ分離した。
+- **退けた代替案:** `BENDING_TISSUE_PRESETS` の物理定数（`bend_stiffness` 等）を Part A 専用に引き上げる案は Step 2-A'' との定数一貫性を崩すため不採用。`T=100` のまま変位ゲートを `>= 0.4` に引き下げる案よりも、物理定数を一切変えず 1 細胞直径超（`>= 1.0`）の明確な移動量と全対照餓死・採餌生存分離を同時に満たす `check_interval=200, E=28.0` を選択した。
+
+### 実験条件と実行結果（`outputs\bending_ecology_step3a_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -u -m experiments.shared_lifecycle.bending_ecology --out-dir outputs\bending_ecology_step3a_v1 --timeout-seconds 180.0`（再実行時は別の空の出力先を指定）。
+- **共通純線形 RFT 物理:** `dt=0.01`（半刻みのみ `0.005`）, `drag=0.20`, `bond_normal_drag=6.0`（等方のみ `0.0`）, `quadratic_drag=0.0`, `spring_stiffness=10.0`, `repulsion_stiffness=100.0`, `max_strain=0.20`, `max_overlap=0.35`, `max_bond_ratio=2.2`, `max_speed=15.0`, `max_cells=64`。
+- **技術的検証:** 全 21 run（Part A 6 + Part B 15）が `status=completed`（物理発散・タイムアウト 0 件、最大単一ラン時間 `0.57s << 180.0s`）、全 21 run で独立再実行が完全一致（`replay_exact_match=True`）、保存誤差は全 run で資源 $\le 6.8\times 10^{-13}$・Cell エネルギー $\le 6.3\times 10^{-13}$（許容 `1e-11`）、全 run で `non_stem_agent_births == 0`。
+
+#### Part A: 手組 22→15 純 CPPN 3 組織屈曲スイマー機構検証（`9×9`, `cell_size=0.9`, 富栄養 `ix>=7 [x>=2.25]`, `E0=Emax=28.0`, `m=0.025`, `c_cost=b_cost=0.01`, `contraction=0`, `reproduce=0`, 300 区間, 手組機構実証・非進化）
+
+| 条件 | 設定 | `T=200` 細胞（組織内訳） | `T=200` ヒンジ | `ΔCOM_x(200)` | 結果（絶滅区間） | 最終 Cell | 累計摂取 | 累計曲げ費 |
+|---|---|---|---:|---:|---|---:|---:|---:|
+| `bending_rft` | 3 組織・純線形 RFT・`dt=0.01` | 4（`0:2, 1:1, 2:1`） | 2 | **+1.2515** | **生存**（—） | **4** | **66.40** | 6.794 |
+| `bending_rft_half_dt` | 3 組織・純線形 RFT・`dt=0.005` | 4（`0:2, 1:1, 2:1`） | 2 | **+1.2520** | **生存**（—） | **4** | **66.40** | 6.794 |
+| `homogeneous_tissue` | 均質プリセット・純線形 RFT | 4（`0:4`） | 2 | **+1.3368** | **生存**（—） | **4** | **77.60** | 7.826 |
+| `axial_only` | 3 組織・ヒンジ無効（`0` 本） | 4（`0:2, 1:1, 2:1`） | 0 | **+0.0000** | **餓死**（t=252） | 0 | **0.00** | 0.000 |
+| `isotropic` | 3 組織・等方抗力（`RFT=0`） | 4（`0:2, 1:1, 2:1`） | 2 | **+0.0000** | **餓死**（t=206） | 0 | **0.00** | 4.616 |
+| `drive_off` | 3 組織・純線形 RFT・駆動オフ | 4（`0:2, 1:1, 2:1`） | 2 | **+0.0000** | **餓死**（t=252） | 0 | **0.00** | 0.000 |
+
+- **Part A ゲート判定（全通過）:** `dt=0.01` vs `dt=0.005` の相対差 `0.042%`（$\le 5\%$）、`isotropic` の `T=2..200` 変位と等方慣性ドリフト解析解（`0.0`）の誤差 `1.61e-15`（$\le 10^{-9}$）、全 3 対照に対する変位差 `+1.2515 >= 0.8`、および 300 区間での採餌生存 vs 3 対照餓死（`intake=0.0`）を確認した。
+
+#### Part B: 記述的自律進化比較（左右反転マクロ勾配 `9×9`, `T_switch=40`, `cell_size=1.0`, `d=0.10`, `f=0.8`, `max_age=40`, 均一維持費 `0.40`, `c_cost=b_cost=0.10`, `SeparationConfig(1.5, 0.2)`, 22→15 最小始祖, 5 seed `0..4` × 300 区間）
+
+| 条件 | 完走 / 比較有効性 | 生存（絶滅区間） | 平均最大 Cell | 平均累計摂取 | 平均 `birth` / `bud` | 最大世代 | 累計ヒンジ区間（最大ヒンジ） | 平均 3 細胞以上区間 | 平均非幹細胞区間 |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|
+| `tissue_bending` | 5/5 完走・**比較不成立**（`hinge_intervals=0`） | 0/5（86–211） | 10.2 | 390.2 | 22.6 / 15.2 | 4 | **0**（0） | **0.0** | 51.0 |
+| `axial_only` | 5/5 完走（基準対照） | 0/5（86–211） | 10.2 | 390.2 | 22.6 / 15.2 | 4 | 0（0） | 0.0 | 51.0 |
+| `homogeneous_tissue` | 5/5 完走・**比較不成立**（`hinge_intervals=0`） | 0/5（97–175） | 11.4 | 429.0 | 30.4 / 16.2 | 4 | **0**（0） | **0.0** | 0.0 |
+
+- **観察（事実）と解釈の分離:**
+  - **Part A:** 単一種細胞から 2 区間で 4 細胞・2 ヒンジ・3 組織鎖が発生し、`quadratic_drag=0` の純線形 RFT＋純屈曲進行波（`contraction=0`）だけで富栄養パッチへ到達・採餌・300 区間生存した一方、ヒンジ無効・等方粘性・駆動オフの全 3 対照は移動量 `0.0000`・摂取 `0.00` で餓死した。なお `homogeneous_tissue` は均質プリセットの `max_bend_angle=0.65`（幹細胞 `0.50` より大）により 3 組織版より速く到達（`+1.3368`, `intake=77.60`）しており、本 Part A は 3 組織が均質体を上回る優位性ではなく「3 組織＋ヒンジ＋純線形 RFT の生態系採餌ループ成立」を示す。
+  - **Part B:** 全 15 run で 3 細胞以上の多細胞体（`multicellular3_intervals=0`）およびヒンジ（`hinge_intervals=0`）が一度も発生せず、全 seed が区間 86–211 で絶滅したため、`tissue_bending` と `axial_only` は物理が完全に同一となり全 5 seed で一致した（屈曲推進の進化的評価としては**未検証／比較不成立**）。一方、`tissue_bending` / `axial_only` では非幹細胞（筋肉・骨格）への分化自体は平均 51.0 区間（4/5 seed）発生しており、`homogeneous_tissue` の方が出生数・累計摂取が多かった（`30.4 vs 22.6`, `429.0 vs 390.2`）差は、ヒンジ推進ではなく「非幹細胞分化によって生殖・出芽可能な幹細胞比率が下がるコスト」に起因する。
+- **成果物と検証:**
+  - `outputs\bending_ecology_step3a_v1\suite_summary.json`、`part_a\part_a_summary.json`、`part_a\part_a_mechanism.png`、`part_a\part_a_foraging_swim.gif`、`part_b\part_b_summary.json`、`part_b\part_b_evolution.png`、`part_b\part_b_final_snapshots.png`、および全 21 run ディレクトリ。
+  - `tests\test_bending_ecology.py`（新規 10 件：15 出力スロット/クリップ、互換/バリデーションガード、3 組織分化・幹細胞限定生殖、ヒンジ生成/プルーニング/再出芽、正曲げ方向検証、コマンド/コストゲートと複数 Agent 非干渉、90°/180° 回転体への安定出芽、`run_single_ecology` 厳密保存スモーク、Part A 4 細胞鎖発生＋等方解析解一致検証）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **861 passed**（回帰なし）。
+
+
 
 
 

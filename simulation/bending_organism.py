@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import math
+from numbers import Integral
 
 import numpy as np
 
@@ -59,12 +60,19 @@ BENDING_HOMOGENEOUS_PRESET = BendingTissuePreset(
 
 
 class BendingOrganismInterpreter(SlotBasedInterpreter):
-    """12-element Raw Vector interpreter adding coarse-grained joint bend slot 11."""
+    """Raw Vector interpreter supporting coarse-grained joint bending and tissue differentiation."""
 
     def __init__(
         self,
         slot_defs: Mapping[str, slice | int | np.ndarray] | None = None,
+        *,
+        raw_size: int = 12,
     ) -> None:
+        if not isinstance(raw_size, Integral) or isinstance(raw_size, bool) or int(raw_size) <= 0:
+            raise ValueError("raw_size must be a positive integer")
+        resolved_raw_size = int(raw_size)
+        if slot_defs is None and resolved_raw_size != 12:
+            raise ValueError("slot_defs must be explicitly provided when raw_size != 12")
         resolved_defs = (
             {
                 "state": slice(0, 4),
@@ -76,16 +84,21 @@ class BendingOrganismInterpreter(SlotBasedInterpreter):
             if slot_defs is None
             else dict(slot_defs)
         )
+        self.raw_size = resolved_raw_size
         super().__init__(resolved_defs)
 
     def interpret(self, output, profile=0) -> dict:
         if profile not in BENDING_TISSUE_PRESETS:
             raise ValueError(f"unsupported bending profile: {profile!r}")
         if isinstance(output, dict):
-            raise ValueError("expected a 12-element Raw Vector, not keyed outputs")
+            raise ValueError(
+                f"expected a {self.raw_size}-element Raw Vector, not keyed outputs"
+            )
         vector = np.asarray(output, dtype=float)
-        if vector.shape != (12,) or not np.isfinite(vector).all():
-            raise ValueError("expected a finite 12-element Raw Vector")
+        if vector.shape != (self.raw_size,) or not np.isfinite(vector).all():
+            raise ValueError(
+                f"expected a finite {self.raw_size}-element Raw Vector"
+            )
         slots = super().interpret(vector, profile)
         slots["contraction"] = float(np.clip(slots["contraction"], -1.0, 1.0))
         slots["bend"] = float(np.clip(slots["bend"], -1.0, 1.0))

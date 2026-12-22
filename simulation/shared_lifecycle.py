@@ -14,6 +14,13 @@ from typing import Literal
 import numpy as np
 
 from simulation.agent import Agent
+from simulation.bending_organism import (
+    BENDING_HOMOGENEOUS_PRESET,
+    BENDING_TISSUE_PRESETS,
+    BendingOrganismInterpreter,
+    BendingTissuePreset,
+    hinges_for_new_birth,
+)
 from simulation.cell import Cell
 from simulation.cppn import (
     CPPNGenome,
@@ -884,10 +891,11 @@ class ResourceGrid:
 
 @dataclass(frozen=True)
 class EnergyCostConfig:
-    """Explicit energy costs for maintenance, contraction, budding, and reproduction."""
+    """Explicit energy costs for maintenance, contraction, bending, budding, and reproduction."""
 
     maintenance_cost: float = 0.0
     contraction_cost_rate: float = 0.0
+    bend_cost_rate: float = 0.0
     bud_cost: float = 1.0
     reproduce_cost: float = 1.0
     reproduce_min_energy: float | None = None
@@ -905,6 +913,11 @@ class EnergyCostConfig:
             self,
             "contraction_cost_rate",
             _require_finite_real(self.contraction_cost_rate, "contraction_cost_rate"),
+        )
+        object.__setattr__(
+            self,
+            "bend_cost_rate",
+            _require_finite_real(self.bend_cost_rate, "bend_cost_rate"),
         )
         object.__setattr__(
             self, "bud_cost", _require_finite_real(self.bud_cost, "bud_cost")
@@ -1086,6 +1099,31 @@ def _build_lifecycle_interpreter(
     return resolved_birth_profile, ProfiledInterpreter(profiles, default_profile=0)
 
 
+def _build_tissue_bending_interpreter() -> ProfiledInterpreter:
+    """Build the 15-output 3-tissue interpreter (stem-only reproduce)."""
+    stem_slots: dict[str, slice | int] = {
+        "state": slice(0, 4),
+        "bud": slice(4, 7),
+        "contraction": 7,
+        "reproduce": slice(8, 11),
+        "child_profile_logits": slice(11, 14),
+        "bend": 14,
+    }
+    soma_slots: dict[str, slice | int] = {
+        "state": slice(0, 4),
+        "bud": slice(4, 7),
+        "contraction": 7,
+        "child_profile_logits": slice(11, 14),
+        "bend": 14,
+    }
+    stem_interp = BendingOrganismInterpreter(slot_defs=stem_slots, raw_size=15)
+    soma_interp = BendingOrganismInterpreter(slot_defs=soma_slots, raw_size=15)
+    return ProfiledInterpreter(
+        {0: stem_interp, 1: soma_interp, 2: soma_interp},
+        default_profile=0,
+    )
+
+
 class LifecycleAgent(Agent):
     """Evolutionary unit with explicit lineage metadata and inheritable rules."""
 
@@ -1100,14 +1138,18 @@ class LifecycleAgent(Agent):
         profile_one_contraction_slot: int = 7,
         profile_one_reproduce_enabled: bool = True,
         metabolism_type: int = 0,
+        tissue_bending: bool = False,
     ) -> None:
+        if not isinstance(tissue_bending, bool):
+            raise ValueError("tissue_bending must be a boolean")
+        expected_outputs = 15 if tissue_bending else 11
         if (
             not isinstance(genome, CPPNGenome)
             or genome.input_size not in SUPPORTED_INPUT_SIZES
-            or genome.output_size != 11
+            or genome.output_size != expected_outputs
         ):
             raise ValueError(
-                "shared lifecycle requires a CPPN with 18, 22, or 26 inputs and 11 outputs"
+                f"shared lifecycle requires a CPPN with 18, 22, or 26 inputs and {expected_outputs} outputs"
             )
         if (
             not isinstance(agent_order, Integral)
@@ -1135,11 +1177,33 @@ class LifecycleAgent(Agent):
             or int(metabolism_type) not in (0, 1)
         ):
             raise ValueError("metabolism_type must be 0 or 1")
-        resolved_birth_profile, interpreter = _build_lifecycle_interpreter(
-            birth_profile,
-            profile_one_contraction_slot,
-            profile_one_reproduce_enabled,
-        )
+        if tissue_bending:
+            if birth_profile is not None:
+                raise ValueError(
+                    "birth_profile is not supported when tissue_bending=True"
+                )
+            if (
+                not isinstance(profile_one_contraction_slot, Integral)
+                or isinstance(profile_one_contraction_slot, bool)
+                or int(profile_one_contraction_slot) != 7
+            ):
+                raise ValueError(
+                    "profile_one_contraction_slot must be 7 when tissue_bending=True"
+                )
+            if not isinstance(profile_one_reproduce_enabled, bool):
+                raise ValueError("profile_one_reproduce_enabled must be a boolean")
+            if profile_one_reproduce_enabled:
+                raise ValueError(
+                    "profile_one_reproduce_enabled must be False when tissue_bending=True"
+                )
+            resolved_birth_profile = 0
+            interpreter = _build_tissue_bending_interpreter()
+        else:
+            resolved_birth_profile, interpreter = _build_lifecycle_interpreter(
+                birth_profile,
+                profile_one_contraction_slot,
+                profile_one_reproduce_enabled,
+            )
         self._agent_order = int(agent_order)
         self._parent_agent_id = parent_agent_id
         self._generation = int(generation)
@@ -1150,7 +1214,12 @@ class LifecycleAgent(Agent):
         self._profile_one_contraction_slot = int(profile_one_contraction_slot)
         self._profile_one_reproduce_enabled = profile_one_reproduce_enabled
         self._metabolism_type = int(metabolism_type)
+        self._tissue_bending = tissue_bending
         super().__init__(genome, interpreter, id=f"agent-{self._agent_order:06d}")
+
+    @property
+    def tissue_bending(self) -> bool:
+        return self._tissue_bending
 
     @property
     def agent_order(self) -> int:
@@ -1215,6 +1284,7 @@ class LifecycleAgent(Agent):
             profile_one_contraction_slot=self._profile_one_contraction_slot,
             profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
             metabolism_type=next_metabolism,
+            tissue_bending=self._tissue_bending,
         )
 
 
@@ -1231,19 +1301,25 @@ class _LifecycleCell(Cell):
         velocity,
         *,
         is_seed: bool,
+        profile: int | None = None,
     ) -> None:
         self._world = world
         self._agent = agent
         self._birth_order = int(birth_order)
         self._is_seed = bool(is_seed)
         self._development_position = tuple(float(x) for x in development_position)
+        resolved_profile = (
+            (0 if self._is_seed else agent.birth_profile)
+            if profile is None
+            else int(profile)
+        )
         super().__init__(
             position,
             agent.genome,
             id=f"cell-{self._birth_order:06d}",
             agent_id=agent.id,
             interpreter=agent.interpreter,
-            profile=0 if self._is_seed else agent.birth_profile,
+            profile=resolved_profile,
             state_size=4,
             max_neighbors=0,
             include_num_neighbors=False,
@@ -1336,7 +1412,10 @@ class SharedLifecycleWorld(World):
         drive_off: bool = False,
         birth_profile: int | None = None,
         profile_one_contraction_slot: int = 7,
-        profile_one_reproduce_enabled: bool = True,
+        profile_one_reproduce_enabled: bool | None = None,
+        tissue_bending: bool = False,
+        homogeneous_tissue: bool = False,
+        axial_only: bool = False,
         initial_energy: float = 63.0,
         energy_max: float | None = None,
         max_cells: int = 64,
@@ -1360,6 +1439,52 @@ class SharedLifecycleWorld(World):
         second_metabolism_type: int | None = None,
         metabolism_mutation_prob: float = 0.0,
     ):
+        if not isinstance(tissue_bending, bool):
+            raise ValueError("tissue_bending must be a boolean")
+        if not isinstance(homogeneous_tissue, bool):
+            raise ValueError("homogeneous_tissue must be a boolean")
+        if not isinstance(axial_only, bool):
+            raise ValueError("axial_only must be a boolean")
+        if profile_one_reproduce_enabled is None:
+            resolved_profile_one_reproduce = not tissue_bending
+        else:
+            if not isinstance(profile_one_reproduce_enabled, bool):
+                raise ValueError("profile_one_reproduce_enabled must be a boolean")
+            resolved_profile_one_reproduce = profile_one_reproduce_enabled
+        if not tissue_bending:
+            if homogeneous_tissue:
+                raise ValueError(
+                    "homogeneous_tissue requires tissue_bending=True"
+                )
+            if axial_only:
+                raise ValueError("axial_only requires tissue_bending=True")
+            if (
+                isinstance(cost_config, EnergyCostConfig)
+                and cost_config.bend_cost_rate > 0.0
+            ):
+                raise ValueError(
+                    "cost_config.bend_cost_rate > 0 requires tissue_bending=True"
+                )
+        else:
+            if resolved_profile_one_reproduce:
+                raise ValueError(
+                    "profile_one_reproduce_enabled must be False when tissue_bending=True"
+                )
+            if birth_profile is not None:
+                raise ValueError(
+                    "birth_profile is not supported when tissue_bending=True"
+                )
+            if profile_one_contraction_slot != 7:
+                raise ValueError(
+                    "profile_one_contraction_slot must be 7 when tissue_bending=True"
+                )
+            if (
+                isinstance(cost_config, EnergyCostConfig)
+                and cost_config.profile_maintenance_costs is not None
+            ):
+                raise ValueError(
+                    "profile_maintenance_costs is not supported when tissue_bending=True"
+                )
         if not isinstance(environment_sensing, bool):
             raise ValueError("environment_sensing must be a boolean")
         if not isinstance(zero_environment_inputs, bool):
@@ -1389,14 +1514,15 @@ class SharedLifecycleWorld(World):
         expected_inputs = _expected_input_size(
             environment_sensing, bond_signaling
         )
+        expected_outputs = 15 if tissue_bending else 11
         genomes = (genome,) if second_genome is None else (genome, second_genome)
         for g in genomes:
             if not isinstance(g, CPPNGenome) or (g.input_size, g.output_size) != (
                 expected_inputs,
-                11,
+                expected_outputs,
             ):
                 raise ValueError(
-                    f"shared lifecycle requires a CPPN with {expected_inputs} inputs and 11 outputs"
+                    f"shared lifecycle requires a CPPN with {expected_inputs} inputs and {expected_outputs} outputs"
                 )
         if founder_positions is not None:
             if (
@@ -1553,6 +1679,9 @@ class SharedLifecycleWorld(World):
 
         self.max_cells = int(max_cells)
         self._energy_max = max_energy
+        self.tissue_bending = tissue_bending
+        self.homogeneous_tissue = homogeneous_tissue
+        self.axial_only = axial_only
         self.birth_profile_mutation_prob = bp_mut_prob
         self.metabolism_mutation_prob = meta_mut_prob
         self.bond_energy_transfer_rate = transfer_rate
@@ -1604,6 +1733,8 @@ class SharedLifecycleWorld(World):
             "corpse_energy_returned": 0.0,
             "resource_diffused": 0.0,
         }
+        if self.tissue_bending:
+            self._cumulative_totals["bend_cost_paid"] = 0.0
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
         self.failed = False
@@ -1613,6 +1744,14 @@ class SharedLifecycleWorld(World):
         self._phase = "initialization"
         self.drive_off = drive_off
         self._applied_commands: dict[str, float] = {}
+        self._applied_bend_commands: dict[str, float] = {}
+        self._cached_stiff_map: dict[str, float] | None = None
+        self._cached_strain_map: dict[str, float] | None = None
+        self._cached_bend_k_map: dict[str, float] | None = None
+        self._cached_bend_ang_map: dict[str, float] | None = None
+        self._last_physics_hinge_count = 0
+        self._last_physics_hinge_agents = 0
+        self._last_physics_mean_abs_bend = 0.0
         self._commands_ready = False
         self._external_forces: dict[str, np.ndarray] = {}
         self._deadline: float | None = None
@@ -1641,8 +1780,9 @@ class SharedLifecycleWorld(World):
                 agent_order=order,
                 birth_profile=birth_profile,
                 profile_one_contraction_slot=profile_one_contraction_slot,
-                profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+                profile_one_reproduce_enabled=resolved_profile_one_reproduce,
                 metabolism_type=founder_metabolisms[order],
+                tissue_bending=tissue_bending,
             )
             self._register_agent_lineage(agent, birth_control_interval=0)
             position = (
@@ -1684,6 +1824,24 @@ class SharedLifecycleWorld(World):
         )
         self.last_completed_snapshot = self.snapshot()
 
+    def preset_for(self, cell: _LifecycleCell) -> BendingTissuePreset:
+        """Return the bending tissue preset for a cell under tissue_bending mode."""
+        if self.homogeneous_tissue:
+            return BENDING_HOMOGENEOUS_PRESET
+        return BENDING_TISSUE_PRESETS[int(cell.profile)]
+
+    @property
+    def last_physics_hinge_count(self) -> int:
+        return self._last_physics_hinge_count
+
+    @property
+    def last_physics_hinge_agents(self) -> int:
+        return self._last_physics_hinge_agents
+
+    @property
+    def last_physics_mean_abs_bend(self) -> float:
+        return self._last_physics_mean_abs_bend
+
     def _new_cell(
         self,
         agent: LifecycleAgent,
@@ -1694,6 +1852,7 @@ class SharedLifecycleWorld(World):
         velocity,
         *,
         is_seed: bool,
+        profile: int | None = None,
     ) -> _LifecycleCell:
         return _LifecycleCell(
             self,
@@ -1705,6 +1864,7 @@ class SharedLifecycleWorld(World):
             self._energy_max,
             velocity,
             is_seed=is_seed,
+            profile=profile,
         )
 
     def inputs_for(self, cell_id: str) -> np.ndarray:
@@ -1943,7 +2103,9 @@ class SharedLifecycleWorld(World):
             parent.profile
         )
         reason = None
-        if kind == "bud" and degree >= 4:
+        if kind == "bud" and self.tissue_bending and not self.preset_for(parent).can_bud:
+            reason = "profile_bud_disabled"
+        if reason is None and kind == "bud" and degree >= 4:
             reason = "degree_limit"
         if reason is None and max_possible_energy < required_energy:
             reason = "energy_limit"
@@ -2046,6 +2208,14 @@ class SharedLifecycleWorld(World):
 
         if reservation.kind == "bud":
             development_position = np.asarray(parent.development_position) + unit_offset
+            if self.tissue_bending:
+                child_profile: int | None = (
+                    0
+                    if self.homogeneous_tissue
+                    else int(np.argmax(parent.output_slots["child_profile_logits"]))
+                )
+            else:
+                child_profile = None
             child = self._new_cell(
                 parent_agent,
                 self._next_birth_order,
@@ -2054,10 +2224,21 @@ class SharedLifecycleWorld(World):
                 energy,
                 parent.velocity,
                 is_seed=False,
+                profile=child_profile,
             )
+            if self.tissue_bending and not self.axial_only:
+                cell_map = {c.id: c for c in self.cells}
+                cell_map[child.id] = child
+                added_hinges = hinges_for_new_birth(
+                    self.physics_solver.bonds, cell_map, parent.id, child
+                )
+                next_hinges = (*self.physics_solver.hinges, *added_hinges)
+            else:
+                next_hinges = ()
             solver = InertialPhysicsSolver(
                 (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
                 config=self.physics_solver.config,
+                hinges=next_hinges,
             )
             candidates = [*self.cells, child]
             self._candidate_ids = tuple(sorted(c.id for c in candidates))
@@ -2235,8 +2416,11 @@ class SharedLifecycleWorld(World):
             "action_shortfall": 0.0,
             "type0_metabolic_paid": 0.0,
         }
+        if self.tissue_bending:
+            totals["bend_cost_paid"] = 0.0
         paid_by_cell: list[tuple[_LifecycleCell, float]] = []
         action_rate = self.cost_config.contraction_cost_rate
+        bend_rate = self.cost_config.bend_cost_rate
         for cell in self.cells:
             maint_due = self.cost_config.maintenance_cost_for(cell.profile)
             energy = float(cell.energy)
@@ -2245,7 +2429,14 @@ class SharedLifecycleWorld(World):
             energy = max(0.0, energy - maint_paid)
 
             applied = abs(float(self._applied_commands.get(cell.id, 0.0)))
-            action_due = action_rate * applied
+            contraction_due = action_rate * applied
+            if self.tissue_bending:
+                applied_bend = abs(float(self._applied_bend_commands.get(cell.id, 0.0)))
+                bend_due = bend_rate * applied_bend
+                action_due = contraction_due + bend_due
+            else:
+                bend_due = 0.0
+                action_due = contraction_due
             action_paid = min(energy, action_due)
             action_shortfall = action_due - action_paid
             energy = max(0.0, energy - action_paid)
@@ -2259,6 +2450,13 @@ class SharedLifecycleWorld(World):
             totals["action_due"] += action_due
             totals["action_paid"] += action_paid
             totals["action_shortfall"] += action_shortfall
+            if self.tissue_bending:
+                bend_paid = (
+                    bend_due * (action_paid / action_due)
+                    if action_due > 0.0
+                    else 0.0
+                )
+                totals["bend_cost_paid"] += bend_paid
             if cell.metabolism_type == 0:
                 totals["type0_metabolic_paid"] += actual_paid
         return totals, paid_by_cell
@@ -2350,6 +2548,7 @@ class SharedLifecycleWorld(World):
             cell.energy = 0.0
             cell.conn_out.clear()
             self._applied_commands.pop(cell.id, None)
+            self._applied_bend_commands.pop(cell.id, None)
             last_dead_cell_by_agent[cell.agent_id] = cell.id
             self.events.append(
                 {
@@ -2381,9 +2580,20 @@ class SharedLifecycleWorld(World):
             for b in self.physics_solver.bonds
             if b.first not in dying_ids and b.second not in dying_ids
         )
-        if len(surviving_bonds) != len(self.physics_solver.bonds):
+        surviving_hinges = tuple(
+            h
+            for h in self.physics_solver.hinges
+            if h.first not in dying_ids
+            and h.pivot not in dying_ids
+            and h.second not in dying_ids
+        )
+        if len(surviving_bonds) != len(self.physics_solver.bonds) or len(
+            surviving_hinges
+        ) != len(self.physics_solver.hinges):
             self.physics_solver = InertialPhysicsSolver(
-                surviving_bonds, config=self.physics_solver.config
+                surviving_bonds,
+                config=self.physics_solver.config,
+                hinges=surviving_hinges,
             )
 
         empty_agents = sorted(
@@ -2452,11 +2662,18 @@ class SharedLifecycleWorld(World):
             agent = self.agents.get(cell.agent_id)
             if agent is None:
                 raise ValueError(f"cell references unknown agent: {cell.agent_id}")
-            expected_profile = 0 if cell.is_seed else agent.birth_profile
+            if self.tissue_bending:
+                allowed_profiles = (
+                    (0,) if (cell.is_seed or self.homogeneous_tissue) else (0, 1, 2)
+                )
+                profile_ok = cell.profile in allowed_profiles
+            else:
+                expected_profile = 0 if cell.is_seed else agent.birth_profile
+                profile_ok = cell.profile == expected_profile
             if (
                 cell.genome is not agent.genome
                 or cell.interpreter is not agent.interpreter
-                or cell.profile != expected_profile
+                or not profile_ok
                 or cell.state.shape != (4,)
                 or not np.isfinite(cell.state).all()
                 or not np.isfinite(cell.energy)
@@ -2491,6 +2708,39 @@ class SharedLifecycleWorld(World):
         for cid, deg in bond_degrees.items():
             if deg > 4:
                 raise ValueError(f"cell bond degree exceeds 4: {cid} (degree={deg})")
+        if not self.tissue_bending or self.axial_only:
+            if self.physics_solver.hinges:
+                raise ValueError(
+                    "hinges must be empty when tissue_bending is False or axial_only is True"
+                )
+        elif self.physics_solver.hinges:
+            bond_set = {
+                frozenset((b.first, b.second)) for b in self.physics_solver.bonds
+            }
+            for hinge in self.physics_solver.hinges:
+                if (
+                    hinge.first not in cell_agents
+                    or hinge.pivot not in cell_agents
+                    or hinge.second not in cell_agents
+                ):
+                    raise ValueError(
+                        f"hinge references non-living cell: {hinge.first}-{hinge.pivot}-{hinge.second}"
+                    )
+                pivot_agent = cell_agents[hinge.pivot]
+                if (
+                    cell_agents[hinge.first] != pivot_agent
+                    or cell_agents[hinge.second] != pivot_agent
+                ):
+                    raise ValueError(
+                        f"hinge crosses agent boundary: {hinge.first}-{hinge.pivot}-{hinge.second}"
+                    )
+                if (
+                    frozenset((hinge.first, hinge.pivot)) not in bond_set
+                    or frozenset((hinge.pivot, hinge.second)) not in bond_set
+                ):
+                    raise ValueError(
+                        f"hinge edges missing from active bonds: {hinge.first}-{hinge.pivot}-{hinge.second}"
+                    )
         if self.resource_grid is not None:
             self.resource_grid.validate()
         self.physics_solver.inspect(self.cells)
@@ -2504,20 +2754,99 @@ class SharedLifecycleWorld(World):
     def _step_physics(self):
         self._phase = "physics"
         self._check_deadline()
-        if not self._commands_ready:
-            self._applied_commands = self._control_commands()
-            self._commands_ready = True
-            self._interval_diagnostics = dict.fromkeys(
-                self._interval_diagnostics, 0.0
-            )
-        if self._external_forces:
+        if not self.tissue_bending:
+            if not self._commands_ready:
+                self._applied_commands = self._control_commands()
+                self._commands_ready = True
+                self._interval_diagnostics = dict.fromkeys(
+                    self._interval_diagnostics, 0.0
+                )
+            if self._external_forces:
+                diagnostic = self.physics_solver.step(
+                    self.cells,
+                    self._applied_commands,
+                    external_forces=self._external_forces,
+                )
+            else:
+                diagnostic = self.physics_solver.step(
+                    self.cells, self._applied_commands
+                )
+        else:
+            if not self._commands_ready:
+                hinges = self.physics_solver.hinges
+                hinged_cell_ids = {
+                    cid
+                    for h in hinges
+                    for cid in (h.first, h.pivot, h.second)
+                }
+                applied_c: dict[str, float] = {}
+                applied_b: dict[str, float] = {}
+                stiff_map: dict[str, float] = {}
+                strain_map: dict[str, float] = {}
+                bend_k_map: dict[str, float] | None = {} if hinges else None
+                bend_ang_map: dict[str, float] | None = {} if hinges else None
+                cell_agent_map: dict[str, str] = {}
+                for cell in self.cells:
+                    preset = self.preset_for(cell)
+                    stiff_map[cell.id] = preset.stiffness
+                    strain_map[cell.id] = preset.max_strain
+                    if bend_k_map is not None and bend_ang_map is not None:
+                        bend_k_map[cell.id] = preset.bend_stiffness
+                        bend_ang_map[cell.id] = preset.max_bend_angle
+                    applied_c[cell.id] = (
+                        0.0
+                        if (self.drive_off or not preset.can_contract)
+                        else float(cell.output_slots["contraction"])
+                    )
+                    applied_b[cell.id] = (
+                        0.0
+                        if (
+                            self.drive_off
+                            or self.axial_only
+                            or not preset.can_contract
+                            or cell.id not in hinged_cell_ids
+                        )
+                        else float(cell.output_slots["bend"])
+                    )
+                    cell_agent_map[cell.id] = cell.agent_id
+                self._applied_commands = applied_c
+                self._applied_bend_commands = applied_b
+                self._cached_stiff_map = stiff_map
+                self._cached_strain_map = strain_map
+                self._cached_bend_k_map = bend_k_map
+                self._cached_bend_ang_map = bend_ang_map
+                self._last_physics_hinge_count = len(hinges)
+                self._last_physics_hinge_agents = len(
+                    {cell_agent_map[h.pivot] for h in hinges}
+                )
+                self._last_physics_mean_abs_bend = (
+                    float(
+                        np.mean(
+                            [
+                                abs(applied_b[cid])
+                                for cid in sorted(hinged_cell_ids)
+                            ]
+                        )
+                    )
+                    if hinged_cell_ids
+                    else 0.0
+                )
+                self._commands_ready = True
+                self._interval_diagnostics = dict.fromkeys(
+                    self._interval_diagnostics, 0.0
+                )
             diagnostic = self.physics_solver.step(
                 self.cells,
                 self._applied_commands,
-                external_forces=self._external_forces,
+                cell_stiffness=self._cached_stiff_map,
+                cell_max_strain=self._cached_strain_map,
+                cell_bend_stiffness=self._cached_bend_k_map,
+                cell_max_bend_angle=self._cached_bend_ang_map,
+                bend_commands=self._applied_bend_commands,
+                external_forces=self._external_forces
+                if self._external_forces
+                else None,
             )
-        else:
-            diagnostic = self.physics_solver.step(self.cells, self._applied_commands)
         for name in self._interval_diagnostics:
             self._interval_diagnostics[name] = max(
                 self._interval_diagnostics[name], getattr(diagnostic, name)
@@ -2756,7 +3085,34 @@ class SharedLifecycleWorld(World):
         ordered_agents = sorted(
             self.agents.values(), key=lambda a: a.agent_order
         )
-        return {
+        cells_payload = []
+        for c in sorted(self.cells, key=lambda c: c.birth_order):
+            entry = {
+                "id": c.id,
+                "agent_id": c.agent_id,
+                "birth_order": c.birth_order,
+                "is_seed": c.is_seed,
+                "position": c.position.tolist(),
+                "velocity": c.velocity.tolist(),
+                "development_position": list(c.development_position),
+                "state": c.state.tolist(),
+                "profile": c.profile,
+                "metabolism_type": c.metabolism_type,
+                "energy": float(c.energy),
+                "age": c.age,
+                "raw_output": (
+                    None if c.raw_output is None else c.raw_output.tolist()
+                ),
+                "requested_contraction": float(
+                    c.output_slots.get("contraction", 0)
+                ),
+                "applied_contraction": self._applied_commands.get(c.id, 0.0),
+            }
+            if self.tissue_bending:
+                entry["requested_bend"] = float(c.output_slots.get("bend", 0.0))
+                entry["applied_bend"] = self._applied_bend_commands.get(c.id, 0.0)
+            cells_payload.append(entry)
+        snap = {
             "time": self.time,
             "simulation_time": self.time * 0.1,
             "physical_time": self.physics_steps * self.physics_solver.config.dt,
@@ -2785,30 +3141,7 @@ class SharedLifecycleWorld(World):
                 for agent in ordered_agents
             ],
             "agent_lineage": self.agent_lineage,
-            "cells": [
-                {
-                    "id": c.id,
-                    "agent_id": c.agent_id,
-                    "birth_order": c.birth_order,
-                    "is_seed": c.is_seed,
-                    "position": c.position.tolist(),
-                    "velocity": c.velocity.tolist(),
-                    "development_position": list(c.development_position),
-                    "state": c.state.tolist(),
-                    "profile": c.profile,
-                    "metabolism_type": c.metabolism_type,
-                    "energy": float(c.energy),
-                    "age": c.age,
-                    "raw_output": (
-                        None if c.raw_output is None else c.raw_output.tolist()
-                    ),
-                    "requested_contraction": float(
-                        c.output_slots.get("contraction", 0)
-                    ),
-                    "applied_contraction": self._applied_commands.get(c.id, 0.0),
-                }
-                for c in sorted(self.cells, key=lambda c: c.birth_order)
-            ],
+            "cells": cells_payload,
             "bonds": [
                 [b.first, b.second]
                 for b in sorted(
@@ -2844,3 +3177,15 @@ class SharedLifecycleWorld(World):
             ),
             "cumulative_balance": self.cumulative_balance,
         }
+        if self.tissue_bending:
+            snap["tissue_bending"] = self.tissue_bending
+            snap["homogeneous_tissue"] = self.homogeneous_tissue
+            snap["axial_only"] = self.axial_only
+            snap["hinges"] = [
+                [h.first, h.pivot, h.second, float(h.rest_angle)]
+                for h in sorted(
+                    self.physics_solver.hinges,
+                    key=lambda h: (h.pivot, h.first, h.second),
+                )
+            ]
+        return snap

@@ -278,6 +278,9 @@ def _git_provenance(root: Path) -> dict[str, object]:
 def _source_hashes(root: Path) -> dict[str, str]:
     paths = (
         Path("simulation") / "shared_lifecycle.py",
+        Path("simulation") / "bending_organism.py",
+        Path("simulation") / "differentiated_organism.py",
+        Path("simulation") / "interpreter.py",
         Path("simulation") / "cppn.py",
         Path("simulation") / "physics" / "inertial.py",
         Path("experiments") / "shared_lifecycle" / "ecology.py",
@@ -437,7 +440,7 @@ def _execute_world(
     timeout_seconds: float,
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
-    profile_one_reproduce_enabled: bool = True,
+    profile_one_reproduce_enabled: bool | None = None,
     birth_profile_mutation_prob: float = 0.0,
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
@@ -446,6 +449,9 @@ def _execute_world(
     zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
+    tissue_bending: bool = False,
+    homogeneous_tissue: bool = False,
+    axial_only: bool = False,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_metabolism_type: int = 0,
@@ -453,6 +459,18 @@ def _execute_world(
     metabolism_mutation_prob: float = 0.0,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
+    if not isinstance(tissue_bending, bool):
+        raise ValueError("tissue_bending must be a boolean")
+    if profile_one_reproduce_enabled is None:
+        resolved_profile_one_reproduce = not tissue_bending
+    else:
+        if not isinstance(profile_one_reproduce_enabled, bool):
+            raise ValueError("profile_one_reproduce_enabled must be a boolean")
+        resolved_profile_one_reproduce = profile_one_reproduce_enabled
+    if tissue_bending and resolved_profile_one_reproduce:
+        raise ValueError(
+            "profile_one_reproduce_enabled must be False when tissue_bending=True"
+        )
     if physics_config is not None and not isinstance(
         physics_config, InertialPhysicsConfig
     ):
@@ -466,8 +484,11 @@ def _execute_world(
         physics_dt=physics_dt,
         physics_config=physics_config,
         drive_off=drive_off,
+        tissue_bending=tissue_bending,
+        homogeneous_tissue=homogeneous_tissue,
+        axial_only=axial_only,
         birth_profile=birth_profile,
-        profile_one_reproduce_enabled=profile_one_reproduce_enabled,
+        profile_one_reproduce_enabled=resolved_profile_one_reproduce,
         birth_profile_mutation_prob=birth_profile_mutation_prob,
         structural_mutation_config=structural_mutation_config,
         environment_sensing=environment_sensing,
@@ -488,6 +509,12 @@ def _execute_world(
         metabolism_mutation_prob=metabolism_mutation_prob,
     )
     series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
+    if tissue_bending:
+        series["profile2_cells"] = []
+        series["hinge_count"] = []
+        series["hinge_agents"] = []
+        series["mean_abs_applied_bend"] = []
+        series["bend_cost_paid"] = []
     if initial_snapshot is not None:
         initial_snapshot.update(world.last_completed_snapshot)
     founders = tuple(world.agents) if second_genome is not None else ()
@@ -690,6 +717,18 @@ def _execute_world(
             series["type1_cells"].append(
                 float(sum(1 for c in world.cells if c.metabolism_type == 1))
             )
+            if tissue_bending:
+                series["profile2_cells"].append(
+                    float(sum(1 for c in world.cells if c.profile == 2))
+                )
+                series["hinge_count"].append(float(world.last_physics_hinge_count))
+                series["hinge_agents"].append(float(world.last_physics_hinge_agents))
+                series["mean_abs_applied_bend"].append(
+                    float(world.last_physics_mean_abs_bend)
+                )
+                series["bend_cost_paid"].append(
+                    float(bal.get("bend_cost_paid", 0.0))
+                )
             if founders:
                 series["shared_scarce_tiles"].append(bal["shared_scarce_tiles"])
                 roots = {
@@ -733,7 +772,7 @@ def run_single_ecology(
     verify_replay: bool = False,
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
-    profile_one_reproduce_enabled: bool = True,
+    profile_one_reproduce_enabled: bool | None = None,
     birth_profile_mutation_prob: float = 0.0,
     structural_mutation_config: StructuralMutationConfig | None = None,
     environment_sensing: bool = False,
@@ -742,6 +781,9 @@ def run_single_ecology(
     zero_bond_signals: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
+    tissue_bending: bool = False,
+    homogeneous_tissue: bool = False,
+    axial_only: bool = False,
     second_genome: CPPNGenome | None = None,
     founder_positions: tuple[tuple[float, float], tuple[float, float]] | None = None,
     initial_metabolism_type: int = 0,
@@ -751,6 +793,18 @@ def run_single_ecology(
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
+    if not isinstance(tissue_bending, bool):
+        raise ValueError("tissue_bending must be a boolean")
+    if profile_one_reproduce_enabled is None:
+        resolved_profile_one_reproduce = not tissue_bending
+    else:
+        if not isinstance(profile_one_reproduce_enabled, bool):
+            raise ValueError("profile_one_reproduce_enabled must be a boolean")
+        resolved_profile_one_reproduce = profile_one_reproduce_enabled
+    if tissue_bending and resolved_profile_one_reproduce:
+        raise ValueError(
+            "profile_one_reproduce_enabled must be False when tissue_bending=True"
+        )
     out_path = Path(out_dir)
     if out_path.exists() and any(out_path.iterdir()):
         raise FileExistsError(
@@ -772,7 +826,7 @@ def run_single_ecology(
         "timeout_seconds": timeout_seconds,
         "bond_energy_transfer_rate": bond_energy_transfer_rate,
         "birth_profile": birth_profile,
-        "profile_one_reproduce_enabled": profile_one_reproduce_enabled,
+        "profile_one_reproduce_enabled": resolved_profile_one_reproduce,
         "birth_profile_mutation_prob": birth_profile_mutation_prob,
         "structural_mutation_config": structural_mutation_config,
         "environment_sensing": environment_sensing,
@@ -781,6 +835,9 @@ def run_single_ecology(
         "zero_bond_signals": zero_bond_signals,
         "physics_config": physics_config,
         "drive_off": drive_off,
+        "tissue_bending": tissue_bending,
+        "homogeneous_tissue": homogeneous_tissue,
+        "axial_only": axial_only,
         "second_genome": second_genome,
         "founder_positions": founder_positions,
         "initial_metabolism_type": initial_metabolism_type,
@@ -838,7 +895,7 @@ def run_single_ecology(
         ),
         "bond_energy_transfer_rate": float(bond_energy_transfer_rate),
         "birth_profile": birth_profile,
-        "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
+        "profile_one_reproduce_enabled": bool(resolved_profile_one_reproduce),
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
         "initial_metabolism_type": int(initial_metabolism_type),
         "second_metabolism_type": (
@@ -851,6 +908,9 @@ def run_single_ecology(
         "zero_bond_signals": bool(zero_bond_signals),
         "physics_config": asdict(world.physics_solver.config),
         "drive_off": bool(drive_off),
+        "tissue_bending": bool(tissue_bending),
+        "homogeneous_tissue": bool(homogeneous_tissue),
+        "axial_only": bool(axial_only),
         "initial_energy": float(initial_energy),
         "energy_max": float(energy_max),
         "max_cells": int(max_cells),
@@ -943,16 +1003,24 @@ def run_single_ecology(
     if second_genome is not None:
         cell_profile_by_id["cell-000001"] = 0
     profile1_agent_births = 0
+    non_stem_agent_births = 0
     for ev in world.events:
         if ev["event"] == "bud" and ev.get("status") == "born":
             cell_profile_by_id[ev["child_cell_id"]] = int(ev["child_profile"])
         elif ev["event"] == "agent_birth" and ev.get("status") == "born":
-            if cell_profile_by_id.get(ev["parent_cell_id"], 0) == 1:
+            parent_prof = cell_profile_by_id.get(ev["parent_cell_id"], 0)
+            if parent_prof == 1:
                 profile1_agent_births += 1
+            if parent_prof != 0:
+                non_stem_agent_births += 1
             cell_profile_by_id[ev["child_cell_id"]] = int(ev["child_profile"])
-    if not profile_one_reproduce_enabled and profile1_agent_births > 0:
+    if not resolved_profile_one_reproduce and profile1_agent_births > 0:
         raise RuntimeError(
             f"unexpected Profile 1 agent_birth ({profile1_agent_births}) while reproduce disabled"
+        )
+    if tissue_bending and non_stem_agent_births > 0:
+        raise RuntimeError(
+            f"unexpected non-stem agent_birth ({non_stem_agent_births}) in tissue_bending mode"
         )
     total_initial_energy = float(cum["initial_energy"])
     post_initial_births = sum(
@@ -1258,7 +1326,7 @@ def run_single_ecology(
     final_coexistence = bool(final_type0_agents >= 1 and final_type1_agents >= 1)
     byproduct_enabled = resource_config.byproduct is not None
 
-    return {
+    summary = {
         "condition": condition,
         "seed": int(seed),
         "founder_kind": founder_kind,
@@ -1297,7 +1365,7 @@ def run_single_ecology(
         ),
         "profile1_agent_births": int(profile1_agent_births),
         "birth_profile": birth_profile,
-        "profile_one_reproduce_enabled": bool(profile_one_reproduce_enabled),
+        "profile_one_reproduce_enabled": bool(resolved_profile_one_reproduce),
         "birth_profile_mutation_prob": float(birth_profile_mutation_prob),
         "birth_profile_mutations_total": int(len(lineage_flipped_ids)),
         "birth_profile_0_to_1": int(bp_0_to_1),
@@ -1424,6 +1492,45 @@ def run_single_ecology(
         "elapsed_seconds": float(elapsed),
         "out_dir": str(out_path),
     }
+    if tissue_bending:
+        hinge_vals = series["hinge_count"]
+        bend_vals = series["mean_abs_applied_bend"]
+        hinge_intervals = sum(1 for h in hinge_vals if h >= 1.0)
+        active_bends = [b for h, b in zip(hinge_vals, bend_vals) if h >= 1.0]
+        summary.update(
+            {
+                "tissue_bending": True,
+                "homogeneous_tissue": bool(homogeneous_tissue),
+                "axial_only": bool(axial_only),
+                "final_profile2_cells": int(
+                    sum(1 for c in world.cells if c.profile == 2)
+                ),
+                "max_profile2_cells": int(max(series["profile2_cells"], default=0.0)),
+                "final_hinges": int(len(world.physics_solver.hinges)),
+                "max_hinges": int(max(hinge_vals, default=0.0)),
+                "hinge_intervals": int(hinge_intervals),
+                "mean_abs_applied_bend": (
+                    float(sum(active_bends) / len(active_bends))
+                    if active_bends
+                    else 0.0
+                ),
+                "total_bend_cost_paid": float(cum.get("bend_cost_paid", 0.0)),
+                "non_stem_agent_births": int(non_stem_agent_births),
+                "multicellular3_intervals": int(
+                    sum(1 for m in series["max_cells_per_agent"] if m >= 3.0)
+                ),
+                "non_stem_cell_intervals": int(
+                    sum(
+                        1
+                        for p1, p2 in zip(
+                            series["profile1_cells"], series["profile2_cells"]
+                        )
+                        if (p1 + p2) >= 1.0
+                    )
+                ),
+            }
+        )
+    return summary
 
 
 def _plot_comparison(out_dir: Path, run_records: list[dict]) -> Path:
