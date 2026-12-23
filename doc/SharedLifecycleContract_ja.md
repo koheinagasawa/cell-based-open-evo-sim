@@ -1110,6 +1110,60 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\interpreter_ecology_step3c_v1\suite_summary.json`、`step3c_interpreter_comparison.png`（4 パネル比較図・視覚確認済み）、各条件の `paired_ablation.json`・`wiring_audits.json`、および全 30 run ディレクトリ（各 `final_genomes.json` 含む）。
   - `tests\test_interpreter_genome.py`（15 出力・27 座位・`schema_version=2`・`crossover_interpreter` 検証追加）および `tests\test_interpreter_ecology.py`（新規 5 件：Test A 変更前ゴールデン一致・Test B 既定 `InterpreterGenome` 軌道一致、バリデーションと複数始祖所有権、アクティブ変異＋独立再実行＋`final_genomes.json` 往復復元、スロット対応配線監査＋`tank_expressed`/`tank_unexpressed_only` 因果対照検定、2 seed スモーク＋由来ハッシュ＋プロット）。関連テスト 24 件通過、全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **872 passed**（回帰なし）。
 
+---
+
+## 案 3 Step 3-D（案 1）: 4 細胞 2 ヒンジ未配線始祖＋採餌枯渇移動圧生態系での 3 条件共進化比較
+
+**状態:** 承認済み・実行済み（Step 3-D 完了；Step 3 全体は継続中。`simulation\` および既存ハーネス無変更。事前参照ゲート全通過、全 55 run［参照 25＋進化 30］＋独立再実行＋スナップショット／イベント完全一致観測リプレイ＋175 `ok` ペア単離 RFT 対照検定完走、`acceptance.passed=True`, `elapsed=1074.5s`）  
+**問い:** Step 3-B/3-C で特定した「3 細胞 1 ヒンジ（ホタテガイ定理の 1 自由度上限）＋静止可能環境（`poor=0.20`）」のボトルネックに対し、コア物理・世界法則を変更せず **(a) 初期未配線の 4 細胞 2 ヒンジ直鎖始祖**（`bend` / `contraction` / `profile_logits` すべて 0 接続・0 バイアス、低速 2D 振動子＋回転生殖のみ）と **(b) 中央保護区＋外周採餌草原の枯渇移動圧マップ**（`16×16` 静的 `regen_map`）を導入したとき、(1) まず非変異の手組 4 細胞 RFT スイマーが同一環境で `axial_only` 対照および静止始祖を明確に上回る生態優位（事前ゲート）を持つか、(2) 3 つの同一条件対照（`four_cell_coevolution`［CPPN＋Interp, RFT］・`four_cell_fixed_interpreter`［CPPN のみ, RFT］・`four_cell_axial_only`［CPPN＋Interp, ヒンジ/RFT 無効］、各 `10 seed × 1000 区間`, `slot_mutation_prob=0.005`）で、RFT 屈曲遊泳が自律的に選択・獲得されるか。  
+**証拠レベル:** 事前生態ゲート付き 10 seed 自律進化 3 条件比較＋重複排除済み事後単離 RFT 対照・配線リセット因果検定（生態環境が RFT 遊泳を報いることの検証、および 1000 区間・無性点変異／構造変異下での 4 細胞形態維持・弱 RFT 推進創発・強遊泳未達の観測。Step 3-C との複数パラメータ同時変更を含むため因果比較は Step 3-D 内の 3 条件間に限定し、強遊泳の集団的創発や OEE の証拠とはしない）。
+
+### 実験契約（`simulation\`・既存ハーネス無変更、`experiments\shared_lifecycle\four_cell_grazing_evolution.py`）
+
+- **4 細胞 2 ヒンジ初期未配線始祖（`minimal_four_cell_bending_founder_genome`）:** `22 -> 15`・`14` 接続。単一種細胞から 2 区間で 4 細胞 2 ヒンジ直鎖 `(-2,0)-(-1,0)-(0,0)-(+1,0)`（全幹細胞 `profile=0`）へ発生し、低速 2D 状態振動子（`omega=0.25, gain=1.60`）と回転生殖（`reproduce_gate` bias `1.0`）のみを備える。`bend`（node 36）・`contraction`（node 29）・`child_profile_logits`（nodes 33..35）はすべて入力辺 0・バイアス 0、単離 RFT 変位 `0.0000`。
+- **事前参照スイマー（`make_reproducing_four_cell_swimmer_reference`）:** Step 3-A Part A の `bending_swimmer_forager_genome` に同一の回転生殖のみを追加した `ref_3tissue` と、さらに `profile_logits` 分化接続 `(38->34),(39->35)` とバイアスのみを除去した `ref_all_stem`（3 組織世界ルールのまま全幹細胞）を用いる。
+- **中央保護区＋外周採餌草原マップ（静的 `regen_map`）:** `16×16`（`cell_size=0.5`, `capacity=3.0`, `diffusion_rate=0.0`, `max_intake=3.0`, `initial_fill=1.0`）、中央 `6×6` 保護区 `regen=0.85`・外周草原 `regen=0.25`（静的マップのため継承 `switch_interval` は未使用）。`maintenance_cost=0.35`, `bend_cost_rate=0.02`, `bud_cost=1.0`, `reproduce_cost=2.0`, `reproduce_min_energy=4.0`, `SeparationConfig(1.0, 0.0)`, `max_age=120`, `max_cells=80`, `interpreter_slot_mutation_prob=0.005`。
+- **検証・観測契約:**
+  - 全参照 25 run＋進化 30 run について `verify_replay=True` で独立再実行一致を検証し、さらに `run_observation_replay` で `final_snapshot.json` と `events.json` の双方の完全一致を確認した上で保護区／草原／枠外滞在率およびエージェント単位 2 ヒンジ維持率（`axial_only` は物理ヒンジ生成を抑止するため、活性物理ヒンジ数と結合トポロジ 2 ヒンジ数 $\sum \deg(\deg-1)/2 \ge 2$ の双方を計測）を集計する。
+  - 最終生存 `(genome, interpreter)` のユニークペアを重複排除して `run_paired_interpreter_ablation`（標準 RFT 水槽 `axial_only=False`）へかけ、条件間因果比較には `evolved_arm.rft_disp` および `rft_disp - iso_disp` を、条件内 Interpreter 配線因果には `tank_expressed` ペアの `delta_rft_disp`（`evolved_arm - default_arm`）を用いる。
+
+### 実行結果（`outputs\four_cell_grazing_step3d_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.four_cell_grazing_evolution --out-dir outputs\four_cell_grazing_step3d_v1 --steps 1000 --timeout 180`（再実行時は別の空の出力先を指定）。
+- **技術的検証:** `acceptance.passed=True`, `analytical_drift_status=passed`（等方 2D 解析解最大残差 `2.82e-15`）、全 55 run が `status=completed`（失敗 0・タイムアウト 0）・独立再実行完全一致・観測リプレイ完全一致（`snapshot_parity_exact=True` & `events_parity_exact=True`）・`non_stem_agent_births == 0`・保存誤差 $\le 10^{-9}$。
+
+#### 事前参照ゲート（タンク検定＋5 seed × 1000 区間・無変異生態ベンチマーク）
+
+| 参照個体 | 単離 RFT 変位 | 単離 RFT−Iso | 平均出生数 | 平均 Cell 数 | 草原滞在率 | 2H トポロジ区間率 |
+|---|---:|---:|---:|---:|---:|---:|
+| `founder_stationary`（未配線始祖） | 0.0000 | 0.0000 | 332.0 | 29.0 | 0.724 | 0.859 |
+| `ref_all_stem_rft`（全幹スイマー・RFT） | **0.4042** | **0.4042** | **419.0** | **38.5** | **0.782** | 0.860 |
+| `ref_all_stem_axial`（全幹スイマー・軸のみ） | — | — | 320.0 | 27.8 | 0.707 | 0.805 |
+| `ref_3tissue_rft`（3 組織スイマー・RFT） | **0.6364** | **0.6364** | **253.0** | **34.7** | **0.782** | 0.992 |
+| `ref_3tissue_axial`（3 組織スイマー・軸のみ） | 0.0000 | 0.0000 | 224.0 | 25.1 | 0.708 | 0.669 |
+
+#### 自律進化 3 条件比較（10 seed `0..9` × 1000 区間, `slot_mutation_prob=0.005`）
+
+| 条件 | 生存 | 出生中央値（平均） | 平均 Cell 数 | 草原滞在率 | 2H トポロジ区間率 | 単離 `ok` ペア | 生 RFT 中央値 / 最大（`>0.3`） | 純 RFT（`iso<=1e-6`）`>0.005` / `>0.02` / 最大 | 加重 `RFT−Iso` 平均 | 発現 `ΔRFT` 中央値（改善/中立/悪化） |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|---|
+| `four_cell_coevolution` | **7/10** | **215.5**（214.6） | **17.03** | 0.663 | **0.451** | 66 | 0.0000 / 0.1887（0） | **17/59** / **11** / 0.0407 | **+0.0058** | 0.0000（7 / 30 / 3） |
+| `four_cell_fixed_interpreter` | 5/10 | **215.5**（216.9） | **17.04** | **0.673** | 0.388 | 68 | 0.0028 / 0.2029（0） | 3/33 / 0 / 0.0096 | -0.0013 | — |
+| `four_cell_axial_only` | 6/10 | 153.0（168.4） | 14.42 | 0.647 | 0.420 | 41 | 0.0000 / 0.1028（0） | 1/36 / 1 / 0.0461 | -0.0117 | 0.0000（4 / 10 / 5） |
+
+- **観察（事実）:**
+  - **事前生態ゲートの明確な通過:** 非変異参照では `ref_all_stem_rft` が `ref_all_stem_axial` を出生数 **+30.9%**（`419.0 vs 320.0`）・平均 Cell 数 **+38.3%**（`38.5 vs 27.8`）・草原滞在率（`0.782 vs 0.707`）で上回り、静止始祖（`332.0`）も上回った。`ref_3tissue_rft` も `ref_3tissue_axial` を出生数・平均 Cell 数・草原滞在率で上回り、本生態環境が実際に RFT 屈曲遊泳に明確な繁殖優位を与えることが検証された。
+  - **進化条件での生態差（対 `axial_only`）:** 1000 区間の自律進化でも、同 seed ペア差で `four_cell_coevolution`（平均出生 `+46.2`, 7/10 seed で優位）および `four_cell_fixed_interpreter`（平均出生 `+48.5`, 8/10 seed で優位、草原滞在率 9/10 seed で優位）が `four_cell_axial_only` を上回った。
+  - **強 RFT 遊泳は未達（0/175 ペア）かつ最大生変位は 3 細胞遅延出芽ドリフト:** 事後単離検定 175 `ok` ペア全体で参照スイマー級（`rft_disp > 0.30`）は **0 件**だった。各条件の最大生変位（`0.1887`, `0.2029`, `0.1028`）はいずれも `final_cells=3` かつ `iso_disp >= rft_disp`（`rft - iso <= 0`）の遅延出芽に伴う重心変位であり、RFT 遊泳ではない。
+  - **純整定後 RFT 推進（`iso_disp <= 1e-6`）の微弱な共進化シグナル:** 等方ドリフトゼロの純整定後ペアに絞ると、`four_cell_coevolution` では **17/59** ペアが `rft_disp > 0.005`（**11** ペアが `> 0.02`, 4 細胞生存ペア **24** 件, 異方比 `> 1.5` が **23** 件, 加重 `RFT−Iso = +0.0058`）となり、特に seed 9 の 4 細胞系統は `bend_post=0.8995`, `rft=0.036〜0.041`, `iso=0.0000`, `delta_rft=+0.012〜+0.016` と Interpreter 再配線が純 RFT 推進を因果的に押し上げていた。これに対し `four_cell_fixed_interpreter` は `3/33`（`>0.02` は 0 件, 4 細胞 9 件）、`four_cell_axial_only` は `1/36`（4 細胞 7 件, 加重 `RFT−Iso = -0.0117`）だった。
+  - **4 細胞 2 ヒンジ形態の急速な退行:** 無変異 `founder_stationary` では 2 ヒンジ維持率が **85.9%** だったのに対し、変異あり 3 条件では **38.8〜45.1%** へ半減し、1000 区間最終時点の生存ペアの大半は 1〜3 細胞体へ縮小した（`coevolution`: 1c×26, 2c×9, 3c×7, 4c×24；`fixed_interpreter`: 1c×15, 2c×12, 3c×32, 4c×9；`axial_only`: 1c×24, 2c×6, 3c×4, 4c×7）。
+- **解釈（観察との分離）と限界:**
+  - **本実験で切り分けられたこと:** 「環境が RFT 遊泳に報いていなかったから進化しなかった」という仮説は事前生態ゲート通過（`419 vs 320`）により棄却された。4 細胞 2 ヒンジ始祖と RFT 有利な採餌枯渇環境を揃えてもなお、1000 区間（中央値 `12.5〜14.0` 世代・平均 `14〜17` 細胞の小集団・無性点変異＋構造変異）では参照級の位相差進行波スイマー（`>0.30`）は成立しなかった。
+  - **残るボトルネックに関する仮説:** (1) 4 細胞 2 ヒンジ発生回路（`h_at_0`/`h_at_m1`）はランダム CPPN 変異に対して脆弱であり、かつ保護区内では 1〜3 細胞体の方が維持費・出芽費が軽く短期的に繁殖しやすいため、進行波が揃う前に 2 ヒンジ体節自体が過半数で失われる（形態維持ボトルネック）、(2) 2 ヒンジの空間位相差（`dev_x` 依存の `state[0]/state[1] → bend` 結合）は複数変異ステップを要する一方、本レジームの実効世代数（12〜14 世代）と集団サイズ（~17 細胞）では探索予算が不足している、(3) 進化 RFT 2 条件が `axial_only` を出生数で上回った要因には、純 RFT 推進（最大 `0.04`）だけでなく、受動ヒンジ弾性や局所屈曲姿勢による過密・`birth_overlap` 緩和が混在している可能性がある（本実験では分離していない）。
+  - **限界:** (1) 無性生殖（NEAT 交配・種分化なし）・`max_cells=80`・1000 区間・1 種類の変異率設定での検証であり、NEAT 交配還流・より大規模/長期の進化・あるいは 1〜3 細胞への縮小が不利になる物理・生態条件での強遊泳創発可否は未検証、(2) 中立ドリフト対照（無選択生態）は含まないため、`bend` 活性率（93〜99%）自体は記述指標に留まる。
+- **成果物と検証:**
+  - `outputs\four_cell_grazing_step3d_v1\summary.json`、`README.md`、`four_cell_grazing_comparison.png`（4 パネル比較図・視覚確認済み）、各条件の `ablation_records.json`、および全 55 run ディレクトリ。
+  - `tests\test_four_cell_grazing_evolution.py`（新規 8 件：4 細胞 2 ヒンジ始祖発生・振動・採餌生態下の子孫発生と遺伝再発生、保護区／草原マップと設定検証、明示 Interpreter 配線アブレーション、参照スイマータンクゲートと全幹派生検証、エージェント別 2 ヒンジ計数、全 10 失敗モードの純単体拒否、`timeout_seconds=1e-9` 統合拒否、3 条件短縮スモーク＋独立再実行・観測リプレイ完全一致・成果物検証）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **880 passed**（回帰なし）。
+
 
 
 
