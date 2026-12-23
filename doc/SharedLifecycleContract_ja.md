@@ -1002,6 +1002,59 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\bending_ecology_step3a_v1\suite_summary.json`、`part_a\part_a_summary.json`、`part_a\part_a_mechanism.png`、`part_a\part_a_foraging_swim.gif`、`part_b\part_b_summary.json`、`part_b\part_b_evolution.png`、`part_b\part_b_final_snapshots.png`、および全 21 run ディレクトリ。
   - `tests\test_bending_ecology.py`（新規 10 件：15 出力スロット/クリップ、互換/バリデーションガード、3 組織分化・幹細胞限定生殖、ヒンジ生成/プルーニング/再出芽、正曲げ方向検証、コマンド/コストゲートと複数 Agent 非干渉、90°/180° 回転体への安定出芽、`run_single_ecology` 厳密保存スモーク、Part A 4 細胞鎖発生＋等方解析解一致検証）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **861 passed**（回帰なし）。
 
+---
+
+## 案 3 Step 3-B（案 A）: 3 細胞ヒンジ付き始祖での共有生態系 3 条件自律進化ベースラインと事後 RFT 遊泳検定
+
+**状態:** 承認済み・実行済み（Step 3-B 完了；Step 3 全体は継続中。全 30 run + 30 独立再実行 + 1,195 ゲノム事後単離検定完走・完全一致、総実行時間 `597.03s`）  
+**問い:** コア `simulation\` を無変更のまま、Step 3-A Part B の 2 つの技術的ボトルネック（2 細胞始祖によるヒンジ不在と、`SeparationConfig(1.5, 0.2)`＋厳崖反転による早期絶滅）のみを解消した「3 細胞・1 ヒンジ・初期未配線（`bend` / `profile_logits` への入力辺ゼロ）始祖＋標準分離キック `SeparationConfig(1.5, 0.8)`＋生存可能半平面反転レジーム」において、`tissue_bending` / `axial_only` / `homogeneous_tissue` の 3 条件（`10 seed × 600 区間`）は有効な比較条件（多 seed 生存・ヒンジ常時稼働・非幹細胞分化稼働）を満たすか。また、その 600 区間自律進化下で `bend` 配線・非幹細胞分化・事後単離純線形 RFT 遊泳能力（等方解析解対照比）にどのような差が生じるか。  
+**証拠レベル:** 10 seed の自律生態系比較（生存・採餌・世代・配線出現・事後単離遊泳能力の記述的・因果対照付き観測）。初期 3 細胞鎖トポロジは人間が与えたベースライン始祖であり、多細胞体そのものの自然発生や OEE の証拠ではない。また、自発的連続 RFT 遊泳の創発はこの条件・予算では**未達（否定結果）**である。
+
+### 実験契約と設計判断（コア `simulation\`・`ecology.py` 無変更）
+
+- **ハーネスとテスト:** `experiments\shared_lifecycle\bending_ecology_evolution.py`（新規）および `tests\test_bending_ecology_evolution.py`（新規 5 件）。`simulation\` と `experiments\shared_lifecycle\ecology.py` は一切変更せず、既存の `run_single_ecology(..., save_final_genomes=True)` を再利用した。
+- **3 細胞・1 ヒンジ直鎖始祖（`minimal_hinged_bending_founder_genome`）:** 22 入力・15 出力・隠れ 0・接続 11 本。`bud_dx = 1 - 2 * mask[0]`, `bud_dy = 0` により単一種細胞から正確に 2 区間で一直線 3 細胞鎖 `(-1,0)-(0,0)-(+1,0)`（1 ヒンジ、中央幹細胞の次数 2）へ発生して出芽を停止し、出力 `bend`（node 36）および `profile_logits`（nodes 33..35）への初期入力辺とバイアスは厳密に `0.0`（初期 `bend=0`、全細胞 `profile=0` 幹細胞）。
+- **生態系・物理・変異設定:** Step 3-A と同じ純線形 RFT 物理（`dt=0.01, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0`）・均一維持費 `0.40`・`c_cost=b_cost=0.10`・`max_cells=64`・`MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`・`StructuralMutationConfig(0.10, 0.10, 6, 20, 1.0)` を維持し、分離キックを標準の `SeparationConfig(1.5, 0.8)` に戻した上で半平面反転資源環境を `9×9, cell_size=1.0, rich=0.9, poor=0.20, T_switch=80, max_age=80, capacity=2.5, diffusion_rate=0.10, initial_fill=0.8` とした。
+- **事後配線監査と事後単離 RFT vs 等方遊泳検定:** 各 run の `final_genomes.json` 全生存個体（計 1,196 個体、ユニーク 1,195 ゲノム）に対し、(1) `bend` バイアス非ゼロ率・動的入力→`bend` 接続率・`profile_logits` への入力辺率を自動集計し、(2) 無資源・生殖なし・分離キックなし（`SeparationConfig(1.5, 0.0)`）・`E0=Emax=28.0, m=0.025, c_cost=b_cost=0.01`・120 区間の単離水槽で各ゲノムを再発生させ、発生完了時刻 `t_settle`（連続 5 区間細胞数不変）以降の正味変位を「純線形 RFT」と「等方抗力対照（`bond_normal_drag=0.0`）」で比較した（発生が収束しない個体は `unsettled_development` として明示分離し、等方対照は `t_settle` 時点の初速からの 2D 等方慣性ドリフト解析解と照合）。
+
+### 実行結果（`outputs\bending_ecology_step3b_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -u -m experiments.shared_lifecycle.bending_ecology_evolution --out-dir outputs\bending_ecology_step3b_v1 --timeout-seconds 180.0`（再実行時は別の空の出力先を指定）。
+- **技術的検証と保存則閾値の注記:**
+  - 全 30 run が `status=completed`（失敗 0・タイムアウト 0）、全 30 run で独立再実行が完全一致（`replay_exact_match=True`）、全 30 run で `non_stem_agent_births == 0`、**全 3 条件 10/10（計 30/30）生存**を達成した。
+  - **保存則の正直な記録:** 生成済み `outputs\bending_ecology_step3b_v1\suite_summary.json` 上は、当初ハードコードしていた絶対閾値 `_CONSERVATION_TOL = 1e-11` を 600 区間・累計摂取 `10,000〜12,000` 規模の 18/30 run がごく僅かに超えたため `strict_conservation_ok=False` / `run_integrity_ok=False` / `comparison_valid=False` と記録されている。しかし全 30 run の実測最大誤差は資源 `2.52e-11`（`axial_only` seed 6）・Cell エネルギー `2.43e-11`（`homogeneous_tissue` seed 9）であり、相対誤差は `~2e-15`（IEEE-754 float64 累積丸め水準、`ecology.py` の保存不変条件 `1e-8` より約 400 倍厳密）に収まっている。元成果物 `suite_summary.json` は無改変で保全し、コード側の `_CONSERVATION_TOL` のみ将来の 600 区間ラン向けに `1e-9` へ調整した。
+
+#### 3 条件生態系比較（10 seed `0..9` × 600 区間, 純線形 RFT）
+
+| 条件 | 生存 | 平均累計摂取（中央値） | 平均最大世代（最大） | 平均ヒンジ区間（稼働 seed） | 平均非幹細胞区間（稼働 seed） | 平均 `|bend|` [rad] | 平均累計曲げ費 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `tissue_bending`（3 組織＋ヒンジ） | **10/10** | 10,095.9（9,945.4） | 15.3（19） | **538.0 / 600**（10/10） | **478.6 / 600**（10/10） | 0.0637 | 30.59 |
+| `axial_only`（3 組織・ヒンジ 0） | **10/10** | 10,797.4（11,034.0） | 16.3（21） | 0.0 / 600（0/10） | **474.7 / 600**（10/10） | 0.0000 | 0.00 |
+| `homogeneous_tissue`（均質＋ヒンジ） | **10/10** | **12,155.5**（12,617.6） | 16.2（22） | **579.2 / 600**（10/10） | 0.0 / 600（0/10） | 0.1165 | 64.41 |
+
+#### 事後配線監査および事後単離 RFT vs 等方遊泳検定（最終生存 1,196 個体 / ユニーク 1,195 ゲノム）
+
+| 条件 | 生存個体数 | `bend` bias ≠ 0 | 動的入力 → `bend` | 入力辺 → `profile_logits` | 単離検定 `ok`（未収束/絶滅/失敗） | `net_rft_disp` 平均 / 最大 | 生 `rft_disp` 最大 |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `tissue_bending` | 399 | 96.5% | 1.0%（4/399） | **26.6%** | 394（3 / 2 / 0） | `-0.0004` / **`+0.0303`** | 0.1191 |
+| `axial_only` | 382 | 96.3% | 4.7%（18/382） | 18.3% | 370（4 / 7 / 1） | `-0.0028` / `+0.0094` | 0.2215 |
+| `homogeneous_tissue` | 415 | 98.3% | **18.1%**（75/415） | 12.8% | 404（6 / 4 / 0） | `-0.0005` / **`+0.0351`** | 0.3400 |
+
+- **始祖単離ベースラインと解析解精度:** 始祖の単離検定は `net_rft_disp = 0.0`（3 組織/軸ばね `rft=iso=0.00998`, 均質 `0.01331`, 等方解析解誤差 $\le 9.06\times 10^{-16}$）。進化後全 1,168 件の `ok` 検定でも等方対照の 2D 慣性ドリフト解析解誤差はすべて $\le 3.87\times 10^{-15}$ だった。
+- **観察（事実）:**
+  - Step 3-A Part B のボトルネック（0/5 絶滅・0 ヒンジ）は完全に解消され、全 3 条件で 10/10 生存、`tissue_bending` で平均 `538.0/600` 区間のヒンジ稼働と `478.6/600` 区間の非幹細胞分化が同時成立した。
+  - しかし 600 区間（15〜22 世代）の自律進化では、`tissue_bending` が `axial_only` や `homogeneous_tissue` を累計摂取・世代数で上回る現象は生じず、平均累計摂取は `homogeneous_tissue (12,155.5) > axial_only (10,797.4) > tissue_bending (10,095.9)` だった。
+  - 事後配線監査では `bend` バイアス変異は 3 条件とも 96〜98% に広がった（中立ドリフト）一方、動的入力から `bend` への接続は `tissue_bending` で `1.0%`（4/399）に留まり、`homogeneous_tissue`（`18.1%`）や `axial_only`（`4.7%`）より低かった。
+  - 事後単離検定では生 `rft_disp` が最大 `0.3400`（`homogeneous`）・`0.2215`（`axial_only`）・`0.1191`（`tissue_bending`）に達した個体が見られたものの、等方抗力対照がほぼ同一の変位（解析解誤差 $\le 3.87\times 10^{-15}$）を再現し、RFT 正味推進 `net_rft_disp` は最大でも `+0.0303〜+0.0351`（Step 3-A Part A の 4 細胞 2 ヒンジ進行波スイマー `+1.2515` の約 1/35）に留まった。上位個体の体サイズも 3 細胞（1 ヒンジ）のままだった。
+- **解釈（観察との分離）と限界:**
+  - **ホタテガイ定理（Scallop Theorem）の壁（仮説・構造的説明）:** 純線形 RFT 下で 3 細胞・1 ヒンジ（自由度 1）の体が往復屈曲しても対称性が破れず連続推進できない（初期片側折れ曲がりの反動 `~0.03` が上限）。連続 RFT 遊泳を自律進化させるには、4 細胞・2 ヒンジ以上への体節伸長と位相差進行波（または非可逆 2 自由度結合）の獲得が必要であり、600 区間（15〜22 世代）の無性点変異＋構造変異ではそこに到達していない。
+  - **3 組織＋曲げコストの非対称（仮説）:** `tissue_bending` では非幹細胞への分化（`profile_logits` 接続 `26.6%`）が幹細胞比率を下げて生殖能力を減らす（`non_stem_agent_births == 0`）一方、`homogeneous_tissue` は全細胞が `profile=0` のまま生殖可能であり、さらに `tissue_bending` は遊泳リターンがないまま `bend_cost_paid = 30.59` を支払っていることが平均摂取差（`10,095.9 < 10,797.4 < 12,155.5`）と整合する。
+  - **等方対照の重要性:** 事後単離検定に `t_settle` 以降の等方対照＋解析解照合を入れたことで、生変位 `0.12〜0.34` を「遊泳創発」と誤認するリスク（実体は出芽反動の慣性ドリフト）を明確に排除できた。
+  - **限界:** (1) 固定 `Interpreter`・無性生殖（NEAT 交配・種分化なし）での 600 区間比較であり、`InterpreterGenome` や交配の生態系還流・4 細胞 2 ヒンジ始祖・より強い空間移動圧（急峻な貧栄養崖＋長距離パッチ）での進化可否は未検証、(2) 3 細胞直鎖始祖は設計済みベースラインであり、単細胞からの多細胞化進化そのものは別途課題として残る。
+- **成果物と検証:**
+  - `outputs\bending_ecology_step3b_v1\suite_summary.json`、`step3b_evolution_comparison.png`（4 パネル比較図・視覚確認済み）、および全 30 run ディレクトリ（各 `final_genomes.json` 含む）。
+  - `tests\test_bending_ecology_evolution.py`（新規 5 件：3 細胞直鎖始祖トポロジ・初期未配線、設定検証、配線監査、単離 RFT/等方解析解検定と `unsettled_development` 検出、2 seed スモーク＋保存則/独立再実行/成果物/`FileExistsError`）。関連テスト `tests\test_bending_ecology_evolution.py tests\test_bending_ecology.py` → 15 passed、全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **866 passed**（回帰なし）。
+
 
 
 
