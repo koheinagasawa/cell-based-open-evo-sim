@@ -30,6 +30,7 @@ from simulation.cppn import (
     NodeGene,
     StructuralMutationConfig,
 )
+from simulation.interpreter_genome import InterpreterGenome
 from simulation.physics.inertial import InertialPhysicsConfig, PhysicsFailure
 from simulation.shared_lifecycle import (
     SENSING_INPUT_IDS,
@@ -457,6 +458,8 @@ def _execute_world(
     initial_metabolism_type: int = 0,
     second_metabolism_type: int | None = None,
     metabolism_mutation_prob: float = 0.0,
+    interpreter_genome: InterpreterGenome | None = None,
+    interpreter_slot_mutation_prob: float = 0.0,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
     if not isinstance(tissue_bending, bool):
@@ -507,6 +510,8 @@ def _execute_world(
         initial_metabolism_type=initial_metabolism_type,
         second_metabolism_type=second_metabolism_type,
         metabolism_mutation_prob=metabolism_mutation_prob,
+        interpreter_genome=interpreter_genome,
+        interpreter_slot_mutation_prob=interpreter_slot_mutation_prob,
     )
     series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
     if tissue_bending:
@@ -789,6 +794,8 @@ def run_single_ecology(
     initial_metabolism_type: int = 0,
     second_metabolism_type: int | None = None,
     metabolism_mutation_prob: float = 0.0,
+    interpreter_genome: InterpreterGenome | None = None,
+    interpreter_slot_mutation_prob: float = 0.0,
     save_final_genomes: bool = False,
     purpose: str | None = None,
 ) -> dict:
@@ -843,6 +850,8 @@ def run_single_ecology(
         "initial_metabolism_type": initial_metabolism_type,
         "second_metabolism_type": second_metabolism_type,
         "metabolism_mutation_prob": metabolism_mutation_prob,
+        "interpreter_genome": interpreter_genome,
+        "interpreter_slot_mutation_prob": interpreter_slot_mutation_prob,
     }
     world, series, status, failure_reason, elapsed = _execute_world(**exec_kwargs)
 
@@ -855,8 +864,9 @@ def run_single_ecology(
     final_snap = world.snapshot()
     _write_json(out_path / "final_snapshot.json", final_snap)
     if save_final_genomes:
-        final_genomes_payload = [
-            {
+        final_genomes_payload = []
+        for agent in sorted(world.agents.values(), key=lambda a: a.agent_order):
+            row: dict[str, object] = {
                 "id": agent.id,
                 "agent_order": int(agent.agent_order),
                 "generation": int(agent.generation),
@@ -865,8 +875,12 @@ def run_single_ecology(
                 "genome_hash": world._agent_lineage[agent.id]["genome_hash"],
                 "genome": agent.genome.to_dict(),
             }
-            for agent in sorted(world.agents.values(), key=lambda a: a.agent_order)
-        ]
+            if agent.interpreter_genome is not None:
+                row["interpreter_genome"] = agent.interpreter_genome.to_dict()
+                row["interpreter_differing_loci"] = int(
+                    agent.interpreter_genome.differing_loci_from_default()
+                )
+            final_genomes_payload.append(row)
         _write_json(out_path / "final_genomes.json", final_genomes_payload)
     if world.failure is not None:
         _write_json(out_path / "failure.json", world.failure)
@@ -933,6 +947,13 @@ def run_single_ecology(
             )
         ),
     }
+    if world.root_agent.interpreter_genome is not None:
+        metadata["interpreter_genome"] = (
+            None if interpreter_genome is None else interpreter_genome.to_dict()
+        )
+        metadata["interpreter_slot_mutation_prob"] = float(
+            interpreter_slot_mutation_prob
+        )
     _write_json(out_path / "metadata.json", metadata)
 
     max_res_err, max_cell_err = _conservation_errors(world)
@@ -1527,6 +1548,48 @@ def run_single_ecology(
                         )
                         if (p1 + p2) >= 1.0
                     )
+                ),
+            }
+        )
+    if world.root_agent.interpreter_genome is not None:
+        event_interp_muts = sum(
+            int(e.get("interpreter_mutation_count", 0)) for e in agent_birth_events
+        )
+        lineage_interp_muts = sum(
+            int(e.get("interpreter_mutation_count", 0)) for e in lineage
+        )
+        if event_interp_muts != lineage_interp_muts:
+            raise RuntimeError(
+                f"interpreter mutation count mismatch between events ({event_interp_muts}) "
+                f"and lineage ({lineage_interp_muts})"
+            )
+        unique_interp_total = len({e["interpreter_hash"] for e in lineage})
+        unique_interp_final = len(
+            {e["interpreter_hash"] for e in lineage if e["id"] in alive_ids}
+        )
+        final_diff_loci = [
+            int(a.interpreter_genome.differing_loci_from_default())
+            for a in world.agents.values()
+            if a.interpreter_genome is not None
+        ]
+        summary.update(
+            {
+                "interpreter_slot_mutation_prob": float(
+                    interpreter_slot_mutation_prob
+                ),
+                "interpreter_mutations_total": int(lineage_interp_muts),
+                "unique_interpreter_hashes_total": int(unique_interp_total),
+                "unique_interpreter_hashes_final": int(unique_interp_final),
+                "final_mean_interpreter_differing_loci": (
+                    float(sum(final_diff_loci) / len(final_diff_loci))
+                    if final_diff_loci
+                    else 0.0
+                ),
+                "final_max_interpreter_differing_loci": max(
+                    final_diff_loci, default=0
+                ),
+                "final_mutated_interpreter_agents": sum(
+                    1 for d in final_diff_loci if d > 0
                 ),
             }
         )

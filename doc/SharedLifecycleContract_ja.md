@@ -1055,6 +1055,61 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - `outputs\bending_ecology_step3b_v1\suite_summary.json`、`step3b_evolution_comparison.png`（4 パネル比較図・視覚確認済み）、および全 30 run ディレクトリ（各 `final_genomes.json` 含む）。
   - `tests\test_bending_ecology_evolution.py`（新規 5 件：3 細胞直鎖始祖トポロジ・初期未配線、設定検証、配線監査、単離 RFT/等方解析解検定と `unsettled_development` 検出、2 seed スモーク＋保存則/独立再実行/成果物/`FileExistsError`）。関連テスト `tests\test_bending_ecology_evolution.py tests\test_bending_ecology.py` → 15 passed、全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **866 passed**（回帰なし）。
 
+---
+
+## 案 3 Step 3-C（案 1）: `SharedLifecycleWorld` への `InterpreterGenome` 統合と 3 条件共進化・因果配線リセット検定
+
+**状態:** 承認済み・実行済み（Step 3-C 完了；Step 3 全体は継続中。全 30 run + 30 独立再実行 + 745 ユニーク `(genome, interpreter)` ペアの対照配線リセット単離検定完走・完全一致、総実行時間 `612.20s`）  
+**問い:** Step 3-B で確立した 3 細胞・1 ヒンジ直鎖始祖＋半平面反転レジームの上で、直接表現の `InterpreterGenome`（15 出力・幹細胞限定 `reproduce`・27 変異座位）を `SharedLifecycleWorld(tissue_bending=True)` へ opt-in 統合して `Genome × Profile × Interpreter` 三位一体を自律生態系へ接続したとき、(1) 既存非指定・既定経路とビット単位互換かつ幹細胞限定生殖不変条件（`non_stem_agent_births == 0`）を保てるか、(2) `interp_coevolution`（CPPN＋Interpreter 共進化）・`fixed_interpreter`（CPPN のみ・Step 3-B 相当）・`interp_only`（CPPN 固定＋Interpreter のみ）の 3 条件（`10 seed × 600 区間`, `interpreter_slot_mutation_prob=0.02`）で生存・繁殖回転・スロット配線多様性・動的 `bend` 配線率にどのような差が生じるか、(3) 同一 CPPN に対して進化後 `InterpreterGenome` と既定 `InterpreterGenome` を共通整定窓 `t_settle_common` で比較する対照配線リセット単離検定において、スロット再配線が純線形 RFT 推進へ因果効果を持つか。  
+**証拠レベル:** 10 seed の自律生態系 3 条件比較および同一 CPPN に対する対照配線リセット因果検定（機構・スロット転用・変異負荷・個体別因果効果の観測。持続的な強 RFT 遊泳の集団的創発や OEE の証拠ではなく、600 区間・3 細胞 1 ヒンジ始祖の条件では集団中央値での遊泳優位は**未達（否定結果）**である）。
+
+### 追加した `InterpreterGenome` 15 出力・生態系統合契約（opt-in・既存完全互換）
+
+- **15 出力 `InterpreterGenome` の一般化（`simulation\interpreter_genome.py`）:**
+  - `_layout(include_reproduce: bool)` で 12 出力（Step 2-B, `include_reproduce=False`, 24 座位, `schema_version=1`）と 15 出力（Step 3-C, `include_reproduce=True`, 27 座位, `schema_version=2`）を一元管理。
+  - `include_reproduce=True` では `raw_size >= 15` を強制し、`P0`（幹細胞）のみ `reproduce` スロット（既定 `(8,9,10)`、計 11 座位）を持ち、`P1`/`P2`（筋肉・骨格）は `reproduce` スロットを持たない（各 8 座位、計 27 変異座位）ことで **構造的に `non_stem_agent_births == 0` を維持**。`canonical_hash()`（正規化 JSON の SHA-256）を追加し、`_key`・`mutate()`・`crossover_interpreter()`・`to_dict()`/`from_dict()` のすべてで `include_reproduce` と `P0.reproduce` を厳密に検証・保持する。
+- **`SharedLifecycleWorld` / `LifecycleAgent` 統合（`simulation\shared_lifecycle.py`）:**
+  - `SharedLifecycleWorld(..., interpreter_genome: InterpreterGenome | None = None, interpreter_slot_mutation_prob: float = 0.0)` を opt-in 追加。有効条件 `interp_active = (interpreter_genome is not None or interpreter_slot_mutation_prob > 0.0)` は `tissue_bending=True`・`include_reproduce=True`・`raw_size == 15`・`0.0 <= prob <= 1.0` を厳密検証する。
+  - 非有効時（既定）は全 Agent の `interpreter_genome` を `None` とし、snapshot・events・lineage・metadata・`final_genomes.json` に `interpreter_*` キーを一切出力せず、Step 3-B 以前とビット単位完全一致する（変更前ゴールデンダイジェスト 3 種と照合済み）。
+  - 有効時は全始祖（`second_genome` を含む）へ不変な `InterpreterGenome` を付与し、`reproduce` 時は CPPN 変異から独立した RNG ストリーム `SeedSequence([self.seed, 0x494E5452, child_agent_order])`（タグ `'INTR'`）で `parent_agent.interpreter_genome.mutate(rng, slot_mutation_prob=...)` を実行して子孫専用インスタンスを継承する。`bud` や親 Agent へは一切漏れない。
+  - `_build_tissue_bending_interpreter(interpreter_genome=None)` を単一経路化し、`None` 時と `InterpreterGenome.default(raw_size=15, include_reproduce=True)` 時の `SlotDef` と全軌道・イベント・系統が完全一致することを保証した。
+- **実験ランナーとハーネス（`experiments\shared_lifecycle\ecology.py`, `experiments\shared_lifecycle\interpreter_ecology_evolution.py`）:**
+  - `ecology.py` へ opt-in 引数を透過させ、`interpreter_genome is not None` 時のみ `final_genomes.json` へ `interpreter_genome`（`from_dict()` 復元可能）・`interpreter_differing_loci` を保存し、イベントと系統の `interpreter_mutation_count` を照合する。
+  - `interpreter_ecology_evolution.py` で 3 条件比較、スロット対応配線監査（`audit_interpreted_wiring`：全 3 Profile の `bend`・`profile_logits` について実際の割当添字から CPPN 出力ノードへ遡って動的入力到達性を判定）、および同一 CPPN に対する対照配線リセット単離検定（`run_paired_interpreter_ablation`：進化後 vs 既定の 4 水槽で共通整定窓 `t_settle_common = max(t_settle_evolved, t_settle_default)` を揃え、単離水槽で実際に発現し得るスロット変更 `tank_expressed` と、生殖専用・未発生組織のみの変更 `tank_unexpressed_only` を厳密分離）を実装した。
+
+### 実行結果（`outputs\interpreter_ecology_step3c_v1`）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.interpreter_ecology_evolution --out-dir outputs\interpreter_ecology_step3c_v1 --timeout-seconds 300`（再実行時は別の空の出力先を指定）。
+- **技術的検証:** 全 30 run（3 条件 × 10 seed）が `status=completed`（失敗 0・タイムアウト 0）、全 30 run で独立再実行が完全一致（`replay_exact_matches=10/10 × 3`）、全 30 run で `non_stem_agent_births_total == 0`、保存誤差は全 run で資源 $\le 1.87\times 10^{-11}$・Cell エネルギー $\le 1.49\times 10^{-11}$（許容 `1e-9`）、単離等方対照の 2D 解析解残差は全ペアで $\le 3.45\times 10^{-15}$。
+
+#### 3 条件生態系比較（10 seed `0..9` × 600 区間, `slot_mutation_prob=0.02`, 純線形 RFT）
+
+| 条件 | CPPN / Interp 変異 | 生存 | `agent_birth` 中央値 | 最大世代中央値 | 最終生存 Agent / Cell 中央値 | Interp 累計変異数 | 最終平均乖離座位中央値（最大/27） | 生態内 `|bend|` 中央値 |
+|---|---|---|---:|---:|---|---:|---:|---:|
+| `interp_coevolution` | ON / ON | **10/10** | 491.0 | 15.5 | 28.5 / 48.5 | 2,768 | **6.64**（13） | **0.1386** |
+| `fixed_interpreter` | ON / OFF | **10/10** | **601.0** | **16.0** | **42.0** / **50.0** | 0 | 0.00（0） | 0.0513 |
+| `interp_only` | OFF / ON | 8/10 | 471.0 | 10.5 | 12.5 / 20.0 | 2,397 | **4.22**（10） | 0.0013 |
+
+#### スロット対応配線監査および対照配線リセット単離検定（最終ユニーク `(genome, interpreter)` ペア）
+
+| 条件 | ユニークペア数 | 動的 `bend` 配線（`P0` / `P1`） | 単離 `ok`（`tank_expressed` / `unexpressed_only`） | 生 `rft_disp` 最大（`>0.3` 件数） | 異方比 `>1.5` 件数 | 発現ペア `Δrft_disp`（改善 / 中立 / 悪化） | `Δrft_disp` 中央値 / 平均 / 範囲 |
+|---|---:|---|---:|---|---:|---|---|
+| `interp_coevolution` | 272 | **146 (53.7%)**（73 / 59） | 245（220 / 25） | 0.2118（0） | 11 | 17 / 156 / 47 | `0.0000` / `-0.0032` / `[-0.0749, +0.0317]` |
+| `fixed_interpreter` | 399 | 4 (1.0%)（4 / 4） | 394（0 / 0） | 0.1191（0） | 15 | — | — |
+| `interp_only` | 74 | **25 (33.8%)**（10 / 15） | 60 / 14（全 74 `ok`） | 0.0377（0） | 3 | 6 / 32 / 22 | `0.0000` / `-0.0032` / `[-0.0100, +0.0278]` |
+
+- **観察（事実）:**
+  - **動的 `bend` 配線率の劇的上昇:** CPPN のみの `fixed_interpreter` では 399 ペア中わずか `4` 件（**1.0%**）しか動的入力が `bend` へ接続されなかったのに対し、既存出力チャネルの転用が可能な `interp_coevolution` では **146/272（53.7%）**、CPPN 完全固定の `interp_only` でも **25/74（33.8%）** が動的 `bend` 配線へ到達し、生態系内の `|bend|` 中央値も `0.0513 → 0.1386`（2.7 倍）へ上昇した。
+  - **個体レベルでの配線転用による RFT 異方推進の因果実証:** 対照配線リセット検定で、`interp_coevolution` の `P0.bend` 再配線系統では進化後 `rft=0.0121, iso=0.0006`（異方比 **21.33**, `bend=0.3108`）が既定配線へ戻すと `rft=0.0009, bend=0.0197`（`Δ=+0.0112`）へ崩壊し、また CPPN 完全固定の `interp_only` でも `P0.bend` 再配線のみで非屈曲始祖（`rft=iso=0.0100`, 異方比 `1.00`, `bend=0.0`）が `rft=0.0377, iso=0.0100`（異方比 **3.78**, `bend=1.0000`, `Δ=+0.0278`）へ転換される因果事例を確認した。
+  - **高変位外れ値の正体分離と集団レベルの否定結果:** 一方、`interp_coevolution` の上位変位 `0.19〜0.21` 群はいずれも `iso=0.215〜0.217`（異方比 `0.88〜0.98`, 多くが `tank_unexpressed_only` で `Δ=0.0`）の出芽反動慣性ドリフトであり、RFT 連続遊泳ではなかった。全 3 条件とも `evolved_rft > 0.3` は **0 件** であり、発現ペア全体では改善（17 件 / 6 件）より悪化（47 件 / 22 件）が多く、`Δrft_disp` は中央値 `0.0`・平均 `-0.0032`、生態系内の繁殖回転も `fixed_interpreter (601) > interp_coevolution (491) > interp_only (471)`（かつ `interp_only` は 2/10 絶滅）となった。
+- **解釈（観察との分離）と限界:**
+  - `InterpreterGenome` の生態系統合により、CPPN 構造変異だけでは 1.0% に留まっていた「既存動的チャネルの `bend` への機能転用」が一気に 33.8〜53.7% へ開き、CPPN 固定下でも単一スロット再配線から異方比 3.78〜21.33 の RFT 屈曲推進が因果的に生じることが示された。
+  - しかし 3 細胞・1 ヒンジ（ホタテガイ定理の 1 自由度上限）かつ 600 区間の緩やかな半平面環境（`poor=0.20` で静止生存可能）では、能動遊泳への方向性選択圧が弱く、`p=0.02` × 27 座位（特に `P0.bud` / `P0.reproduce` の破壊）の変異負荷が繁殖回転の低下（`601 → 491 → 471`）と `interp_only` の 2/10 絶滅として現れたと整合する。
+  - **限界:** (1) 3 細胞 1 ヒンジ始祖・無性生殖・`poor=0.20` の単一レジーム（`slot_mutation_prob=0.02` のみ）での比較であり、4 細胞 2 ヒンジ以上の体節・強空間選択圧（例：`poor=0.0` の移動必須環境）・NEAT 交配還流・より低いスロット変異率での共進化優位は未検証、(2) 事後単離検定は生殖を止めた無資源水槽での遊泳能力測度であり、生態系内での `P0.reproduce` 再配線による繁殖戦略変化の因果分離は対象外である。
+- **成果物と検証:**
+  - `outputs\interpreter_ecology_step3c_v1\suite_summary.json`、`step3c_interpreter_comparison.png`（4 パネル比較図・視覚確認済み）、各条件の `paired_ablation.json`・`wiring_audits.json`、および全 30 run ディレクトリ（各 `final_genomes.json` 含む）。
+  - `tests\test_interpreter_genome.py`（15 出力・27 座位・`schema_version=2`・`crossover_interpreter` 検証追加）および `tests\test_interpreter_ecology.py`（新規 5 件：Test A 変更前ゴールデン一致・Test B 既定 `InterpreterGenome` 軌道一致、バリデーションと複数始祖所有権、アクティブ変異＋独立再実行＋`final_genomes.json` 往復復元、スロット対応配線監査＋`tank_expressed`/`tank_unexpressed_only` 因果対照検定、2 seed スモーク＋由来ハッシュ＋プロット）。関連テスト 24 件通過、全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **872 passed**（回帰なし）。
+
 
 
 

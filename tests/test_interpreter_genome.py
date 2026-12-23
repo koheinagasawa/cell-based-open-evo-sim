@@ -187,3 +187,111 @@ def test_interpreter_genome_validation_and_boundary_errors():
     with pytest.raises(ValueError, match="InterpreterGenome"):
         BendingOrganismWorld(g_cppn, slot_genome=_FakeSlotGenome())  # type: ignore[arg-type]
 
+
+def test_interpreter_genome_15_output_include_reproduce_layout_mutation_crossover_and_schema():
+    # 1. Default 15-output layout (stem-only reproduce, 27 mutable loci):
+    g15 = InterpreterGenome.default(include_reproduce=True)
+    assert g15.raw_size == 15
+    assert g15.include_reproduce is True
+    assert g15.differing_loci_from_default() == 0
+    assert set(g15.profiles[0].keys()) == {
+        "bud",
+        "contraction",
+        "reproduce",
+        "child_profile_logits",
+        "bend",
+    }
+    assert g15.profiles[0]["reproduce"] == (8, 9, 10)
+    assert g15.profiles[0]["child_profile_logits"] == (11, 12, 13)
+    assert g15.profiles[0]["bend"] == 14
+    for pid in (1, 2):
+        assert "reproduce" not in g15.profiles[pid]
+        assert g15.profiles[pid]["child_profile_logits"] == (11, 12, 13)
+        assert g15.profiles[pid]["bend"] == 14
+    assert g15.to_slot_defs(0)["reproduce"] == slice(8, 11)
+    assert "reproduce" not in g15.to_slot_defs(1)
+    assert "reproduce" not in g15.to_slot_defs(2)
+
+    # 2. _key includes include_reproduce AND P0.reproduce:
+    g15_rep = g15.with_profile_slots(0, reproduce=(8, 9, 1))
+    assert g15_rep != g15
+    assert g15_rep.differing_loci_from_default() == 1
+    assert g15_rep.canonical_hash() != g15.canonical_hash()
+    assert len({g15, g15_rep}) == 2
+    # Same raw_size=15 but include_reproduce=False vs True must not compare equal:
+    g15_no_rep = InterpreterGenome.default(raw_size=15, include_reproduce=False)
+    assert g15 != g15_no_rep
+    assert g15.canonical_hash() != g15_no_rep.canonical_hash()
+
+    # 3. Validation edges: raw_size < 15 rejected when include_reproduce=True (also blocks BendingOrganismWorld(12)):
+    with pytest.raises(ValueError, match="raw_size"):
+        InterpreterGenome.default(raw_size=12, include_reproduce=True)
+    with pytest.raises(ValueError, match="unknown slot"):
+        g15.with_profile_slots(1, reproduce=(8, 9, 10))
+    with pytest.raises(ValueError, match="raw_size"):
+        BendingOrganismWorld(_static_raw_genome((0.0,) * 12), slot_genome=g15)
+
+    # 4. Schema v1 vs v2 strict serialization & rejection:
+    d12 = InterpreterGenome.default().to_dict()
+    assert d12["schema_version"] == 1
+    assert "include_reproduce" not in d12
+    d15 = g15_rep.to_dict()
+    assert d15["schema_version"] == 2
+    assert d15["include_reproduce"] is True
+    assert InterpreterGenome.from_dict(d15) == g15_rep
+    with pytest.raises(ValueError, match="keys"):
+        InterpreterGenome.from_dict({**d12, "include_reproduce": False})
+    d15_missing = {k: v for k, v in d15.items() if k != "include_reproduce"}
+    with pytest.raises(ValueError, match="keys"):
+        InterpreterGenome.from_dict(d15_missing)
+    with pytest.raises(ValueError, match="include_reproduce"):
+        InterpreterGenome.from_dict({**d15, "include_reproduce": "true"})
+
+    # 5. All 27 loci (P0: 11, P1: 8, P2: 8) reachable via mutate() and valid in BendingOrganismInterpreter(raw_size=15):
+    rng = np.random.default_rng(123)
+    cur = g15
+    seen_loci: set[tuple[int, str, int | None]] = set()
+    for _ in range(80):
+        cur, changes = cur.mutate(0.25, rng)
+        for ch in changes:
+            assert ch["before"] != ch["after"]
+            assert 0 <= int(ch["after"]) < 15
+            seen_loci.add((int(ch["profile"]), str(ch["slot"]), ch["index"]))
+        assert InterpreterGenome.from_dict(cur.to_dict()) == cur
+        for pid in (0, 1, 2):
+            interp = BendingOrganismInterpreter(cur.to_slot_defs(pid), raw_size=15)
+            out = interp.interpret(np.linspace(-0.8, 0.8, 15), profile=pid)
+            assert isinstance(out["contraction"], float) and isinstance(out["bend"], float)
+            if pid == 0:
+                assert "reproduce" in out
+            else:
+                assert "reproduce" not in out
+    assert len(seen_loci) == 27
+
+    # 6. crossover_interpreter rejects mismatched include_reproduce & recombines P0.reproduce:
+    with pytest.raises(ValueError, match="include_reproduce"):
+        crossover_interpreter(g15, g15_no_rep, np.random.default_rng(0))
+
+    p_a = g15.with_profile_slots(0, bud=(0, 1, 2), contraction=3, reproduce=(4, 5, 6), child_profile_logits=(7, 8, 9), bend=10)
+    p_b = g15.with_profile_slots(0, bud=(14, 13, 12), contraction=11, reproduce=(10, 9, 8), child_profile_logits=(6, 5, 4), bend=3)
+
+    class _AltRNG:
+        def __init__(self) -> None:
+            self.k = 0
+        def random(self) -> float:
+            val = 0.49 if self.k % 2 == 0 else 0.50
+            self.k += 1
+            return val
+
+    child, rec = crossover_interpreter(p_a, p_b, _AltRNG())  # type: ignore[arg-type]
+    assert child.include_reproduce is True
+    assert child.raw_size == 15
+    assert rec["differing_slots"] == 5
+    # P0 order: bud (0.49->A), contraction (0.50->B), reproduce (0.49->A), child_profile_logits (0.50->B), bend (0.49->A)
+    assert child.profiles[0]["bud"] == p_a.profiles[0]["bud"]
+    assert child.profiles[0]["contraction"] == p_b.profiles[0]["contraction"]
+    assert child.profiles[0]["reproduce"] == p_a.profiles[0]["reproduce"]
+    assert child.profiles[0]["child_profile_logits"] == p_b.profiles[0]["child_profile_logits"]
+    assert child.profiles[0]["bend"] == p_a.profiles[0]["bend"]
+
+

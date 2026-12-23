@@ -29,6 +29,7 @@ from simulation.cppn import (
     StructuralMutationConfig,
 )
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
+from simulation.interpreter_genome import InterpreterGenome
 from simulation.physics.inertial import (
     InertialPhysicsConfig,
     InertialPhysicsSolver,
@@ -1099,29 +1100,38 @@ def _build_lifecycle_interpreter(
     return resolved_birth_profile, ProfiledInterpreter(profiles, default_profile=0)
 
 
-def _build_tissue_bending_interpreter() -> ProfiledInterpreter:
+def _build_tissue_bending_interpreter(
+    interpreter_genome: InterpreterGenome | None = None,
+) -> ProfiledInterpreter:
     """Build the 15-output 3-tissue interpreter (stem-only reproduce)."""
-    stem_slots: dict[str, slice | int] = {
-        "state": slice(0, 4),
-        "bud": slice(4, 7),
-        "contraction": 7,
-        "reproduce": slice(8, 11),
-        "child_profile_logits": slice(11, 14),
-        "bend": 14,
-    }
-    soma_slots: dict[str, slice | int] = {
-        "state": slice(0, 4),
-        "bud": slice(4, 7),
-        "contraction": 7,
-        "child_profile_logits": slice(11, 14),
-        "bend": 14,
-    }
-    stem_interp = BendingOrganismInterpreter(slot_defs=stem_slots, raw_size=15)
-    soma_interp = BendingOrganismInterpreter(slot_defs=soma_slots, raw_size=15)
+    resolved = (
+        InterpreterGenome.default(raw_size=15, include_reproduce=True)
+        if interpreter_genome is None
+        else interpreter_genome
+    )
     return ProfiledInterpreter(
-        {0: stem_interp, 1: soma_interp, 2: soma_interp},
+        {
+            pid: BendingOrganismInterpreter(
+                slot_defs=resolved.to_slot_defs(pid),
+                raw_size=15,
+            )
+            for pid in (0, 1, 2)
+        },
         default_profile=0,
     )
+
+
+def _validate_lifecycle_interpreter_genome(
+    interpreter_genome: InterpreterGenome | None,
+) -> None:
+    if interpreter_genome is None:
+        return
+    if not isinstance(interpreter_genome, InterpreterGenome):
+        raise ValueError("interpreter_genome must be an InterpreterGenome or None")
+    if interpreter_genome.raw_size != 15 or not interpreter_genome.include_reproduce:
+        raise ValueError(
+            "interpreter_genome in tissue_bending mode requires raw_size=15 and include_reproduce=True"
+        )
 
 
 class LifecycleAgent(Agent):
@@ -1139,6 +1149,7 @@ class LifecycleAgent(Agent):
         profile_one_reproduce_enabled: bool = True,
         metabolism_type: int = 0,
         tissue_bending: bool = False,
+        interpreter_genome: InterpreterGenome | None = None,
     ) -> None:
         if not isinstance(tissue_bending, bool):
             raise ValueError("tissue_bending must be a boolean")
@@ -1178,6 +1189,7 @@ class LifecycleAgent(Agent):
         ):
             raise ValueError("metabolism_type must be 0 or 1")
         if tissue_bending:
+            _validate_lifecycle_interpreter_genome(interpreter_genome)
             if birth_profile is not None:
                 raise ValueError(
                     "birth_profile is not supported when tissue_bending=True"
@@ -1197,8 +1209,12 @@ class LifecycleAgent(Agent):
                     "profile_one_reproduce_enabled must be False when tissue_bending=True"
                 )
             resolved_birth_profile = 0
-            interpreter = _build_tissue_bending_interpreter()
+            interpreter = _build_tissue_bending_interpreter(interpreter_genome)
         else:
+            if interpreter_genome is not None:
+                raise ValueError(
+                    "interpreter_genome requires tissue_bending=True"
+                )
             resolved_birth_profile, interpreter = _build_lifecycle_interpreter(
                 birth_profile,
                 profile_one_contraction_slot,
@@ -1215,11 +1231,16 @@ class LifecycleAgent(Agent):
         self._profile_one_reproduce_enabled = profile_one_reproduce_enabled
         self._metabolism_type = int(metabolism_type)
         self._tissue_bending = tissue_bending
+        self._interpreter_genome = interpreter_genome
         super().__init__(genome, interpreter, id=f"agent-{self._agent_order:06d}")
 
     @property
     def tissue_bending(self) -> bool:
         return self._tissue_bending
+
+    @property
+    def interpreter_genome(self) -> InterpreterGenome | None:
+        return self._interpreter_genome
 
     @property
     def agent_order(self) -> int:
@@ -1256,6 +1277,7 @@ class LifecycleAgent(Agent):
         genome: CPPNGenome | None = None,
         flip_birth_profile: bool = False,
         flip_metabolism_type: bool = False,
+        interpreter_genome: InterpreterGenome | None = None,
     ) -> LifecycleAgent:
         """Create an independent offspring Agent inheriting genotype and rules."""
         if not isinstance(flip_birth_profile, bool):
@@ -1275,6 +1297,11 @@ class LifecycleAgent(Agent):
             if flip_metabolism_type
             else self._metabolism_type
         )
+        next_interpreter = (
+            self._interpreter_genome
+            if interpreter_genome is None
+            else interpreter_genome
+        )
         return LifecycleAgent(
             self.genome.copy() if genome is None else genome,
             agent_order=agent_order,
@@ -1285,6 +1312,7 @@ class LifecycleAgent(Agent):
             profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
             metabolism_type=next_metabolism,
             tissue_bending=self._tissue_bending,
+            interpreter_genome=next_interpreter,
         )
 
 
@@ -1438,6 +1466,8 @@ class SharedLifecycleWorld(World):
         initial_metabolism_type: int = 0,
         second_metabolism_type: int | None = None,
         metabolism_mutation_prob: float = 0.0,
+        interpreter_genome: InterpreterGenome | None = None,
+        interpreter_slot_mutation_prob: float = 0.0,
     ):
         if not isinstance(tissue_bending, bool):
             raise ValueError("tissue_bending must be a boolean")
@@ -1677,6 +1707,29 @@ class SharedLifecycleWorld(World):
                 "Type 1 metabolism and metabolism_mutation_prob > 0 require resource_config.byproduct"
             )
 
+        interp_mut_prob = _require_finite_real(
+            interpreter_slot_mutation_prob, "interpreter_slot_mutation_prob"
+        )
+        if interp_mut_prob > 1.0:
+            raise ValueError(
+                "interpreter_slot_mutation_prob must be within [0, 1]"
+            )
+        interp_active = interpreter_genome is not None or interp_mut_prob > 0.0
+        if interp_active and not tissue_bending:
+            raise ValueError(
+                "interpreter_genome and interpreter_slot_mutation_prob > 0 require tissue_bending=True"
+            )
+        _validate_lifecycle_interpreter_genome(interpreter_genome)
+        resolved_founder_interp: InterpreterGenome | None = (
+            (
+                InterpreterGenome.default(raw_size=15, include_reproduce=True)
+                if interpreter_genome is None
+                else interpreter_genome
+            )
+            if interp_active
+            else None
+        )
+
         self.max_cells = int(max_cells)
         self._energy_max = max_energy
         self.tissue_bending = tissue_bending
@@ -1684,6 +1737,7 @@ class SharedLifecycleWorld(World):
         self.axial_only = axial_only
         self.birth_profile_mutation_prob = bp_mut_prob
         self.metabolism_mutation_prob = meta_mut_prob
+        self.interpreter_slot_mutation_prob = interp_mut_prob
         self.bond_energy_transfer_rate = transfer_rate
         self.environment_sensing = environment_sensing
         self.zero_environment_inputs = zero_environment_inputs
@@ -1783,6 +1837,7 @@ class SharedLifecycleWorld(World):
                 profile_one_reproduce_enabled=resolved_profile_one_reproduce,
                 metabolism_type=founder_metabolisms[order],
                 tissue_bending=tissue_bending,
+                interpreter_genome=resolved_founder_interp,
             )
             self._register_agent_lineage(agent, birth_control_interval=0)
             position = (
@@ -1966,8 +2021,9 @@ class SharedLifecycleWorld(World):
         *,
         birth_control_interval: int,
         mutations: Sequence[dict] = (),
+        interpreter_mutations: Sequence[dict] = (),
     ) -> None:
-        self._agent_lineage[agent.id] = {
+        entry: dict = {
             "id": agent.id,
             "agent_order": agent.agent_order,
             "parent_agent_id": agent.parent_agent_id,
@@ -1986,6 +2042,14 @@ class SharedLifecycleWorld(World):
             "death_control_interval": None,
             "last_cell_id": None,
         }
+        if agent.interpreter_genome is not None:
+            entry["interpreter_hash"] = agent.interpreter_genome.canonical_hash()
+            entry["interpreter_differing_loci"] = (
+                agent.interpreter_genome.differing_loci_from_default()
+            )
+            entry["interpreter_mutation_count"] = len(interpreter_mutations)
+            entry["interpreter_mutations"] = [dict(m) for m in interpreter_mutations]
+        self._agent_lineage[agent.id] = entry
         if self._paired_founders:
             self._agent_lineage[agent.id]["founder_agent_id"] = (
                 agent.id
@@ -2023,21 +2087,34 @@ class SharedLifecycleWorld(World):
         ss = np.random.SeedSequence([self.seed, 0x4D455441, int(child_agent_order)])
         return np.random.Generator(np.random.PCG64(ss))
 
+    def _interpreter_mutation_rng(
+        self, child_agent_order: int
+    ) -> np.random.Generator:
+        # Stream tag 0x494E5452 ('INTR') decouples InterpreterGenome slot mutations
+        # from CPPN parameter, structural, birth_profile, and metabolism RNG streams.
+        ss = np.random.SeedSequence([self.seed, 0x494E5452, int(child_agent_order)])
+        return np.random.Generator(np.random.PCG64(ss))
+
     @property
     def extinct(self) -> bool:
         return len(self.cells) == 0
 
     @property
     def agent_lineage(self) -> list[dict]:
-        return [
-            {
+        rows: list[dict] = []
+        for entry in sorted(
+            self._agent_lineage.values(), key=lambda e: e["agent_order"]
+        ):
+            copied = {
                 **entry,
                 "mutations": [_copy_mutation_record(m) for m in entry["mutations"]],
             }
-            for entry in sorted(
-                self._agent_lineage.values(), key=lambda e: e["agent_order"]
-            )
-        ]
+            if "interpreter_mutations" in entry:
+                copied["interpreter_mutations"] = [
+                    dict(m) for m in entry["interpreter_mutations"]
+                ]
+            rows.append(copied)
+        return rows
 
     @property
     def cumulative_balance(self) -> dict:
@@ -2304,11 +2381,22 @@ class SharedLifecycleWorld(World):
             meta_rng = self._metabolism_mutation_rng(self._next_agent_order)
             if float(meta_rng.random()) < self.metabolism_mutation_prob:
                 metabolism_mutated = True
+        child_interp: InterpreterGenome | None = None
+        interp_changes: list[dict[str, object]] = []
+        if parent_agent.interpreter_genome is not None:
+            if self.interpreter_slot_mutation_prob > 0.0:
+                child_interp, interp_changes = parent_agent.interpreter_genome.mutate(
+                    self.interpreter_slot_mutation_prob,
+                    self._interpreter_mutation_rng(self._next_agent_order),
+                )
+            else:
+                child_interp = parent_agent.interpreter_genome
         child_agent = parent_agent.inherit_offspring(
             self._next_agent_order,
             genome=mutated_genome,
             flip_birth_profile=birth_profile_mutated,
             flip_metabolism_type=metabolism_mutated,
+            interpreter_genome=child_interp,
         )
         child_genome_hash = _genome_hash(child_agent.genome)
         child = self._new_cell(
@@ -2336,10 +2424,21 @@ class SharedLifecycleWorld(World):
             child_agent,
             birth_control_interval=self.time,
             mutations=mutation_records,
+            interpreter_mutations=interp_changes,
         )
         self.add_cell(child)
         self._next_birth_order += 1
         self._next_agent_order += 1
+        extra_interp_fields: dict[str, object] = {}
+        if child_agent.interpreter_genome is not None:
+            extra_interp_fields = {
+                "interpreter_hash": child_agent.interpreter_genome.canonical_hash(),
+                "interpreter_differing_loci": (
+                    child_agent.interpreter_genome.differing_loci_from_default()
+                ),
+                "interpreter_mutation_count": len(interp_changes),
+                "interpreter_mutations": [dict(m) for m in interp_changes],
+            }
         self._spawn_event(
             "reproduce",
             "born",
@@ -2369,6 +2468,7 @@ class SharedLifecycleWorld(World):
             spent_cost=reservation.reserved_cost,
             parent_energy=energy,
             child_energy=energy,
+            **extra_interp_fields,
         )
         return float(reservation.reserved_cost)
 
@@ -3188,4 +3288,8 @@ class SharedLifecycleWorld(World):
                     key=lambda h: (h.pivot, h.first, h.second),
                 )
             ]
+        if self.root_agent.interpreter_genome is not None:
+            snap["interpreter_slot_mutation_prob"] = (
+                self.interpreter_slot_mutation_prob
+            )
         return snap
