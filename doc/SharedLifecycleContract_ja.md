@@ -56,7 +56,7 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 
 - **予約と確定の順序:** `bud` と `reproduce` はいずれも制御区間内の Action 適用フェーズで予約し、物理ステップ後の区間末に予約順（Cell の `birth_order` 昇順、同一 Cell 内は `bud` → `reproduce` の固定順）で重なり判定（許容重なり 5%、`overlap > 0.05 + 1e-9` で `birth_overlap` 拒否）を経て確定する。
 - **暫定コストと区間末再確認（P5-02 までの暫定）:** 既存 `bud` と同じ「無償付与なし・コスト 1 を控除し残りを親と子で等分（`parent.energy < 1` は `energy_limit` 拒否）」を両 Action に適用する。同一 Cell が同区間で `bud` と `reproduce` を両方予約した場合、先の確定で親エネルギーが 1 未満になれば後続は区間末で `energy_limit` 拒否（`spent_cost = 0`）とする。
-- **安全上限:** 総 Cell 数上限は既定 64（`cell_limit`）、制御区間上限は 1,000。実時間 `deadline` は運用上の安全保護のみとし、結果判定に使わない。
+- **安全上限:** 総 Cell 数上限は既定 64（`cell_limit`）、制御区間上限は既定 1,000（opt-in の `max_control_intervals` で正整数を指定して拡張可能；観察予算は実行メタデータであり `snapshot()` には含めず、既定値 1,000 と異なる場合のみ実験ランナーの `metadata.json` に記録する）。実時間 `deadline` は運用上の安全保護のみとし、結果判定に使わない。
 - **イベント識別:**
   - 個体内成長: `event: "bud"`（`status`: `"reserved" | "born" | "rejected" | "unexecuted"`、`agent_id`, `parent_cell_id`, `child_cell_id`, `offset`, `spent_cost` 等）
   - 子孫 Agent 生成: `event: "agent_birth"`（`status`: `"reserved" | "born" | "rejected" | "unexecuted"`、`parent_agent_id`, `child_agent_id`, `generation`, `parent_cell_id`, `child_cell_id`, `offset`, `spent_cost` 等）
@@ -1163,6 +1163,79 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
 - **成果物と検証:**
   - `outputs\four_cell_grazing_step3d_v1\summary.json`、`README.md`、`four_cell_grazing_comparison.png`（4 パネル比較図・視覚確認済み）、各条件の `ablation_records.json`、および全 55 run ディレクトリ。
   - `tests\test_four_cell_grazing_evolution.py`（新規 8 件：4 細胞 2 ヒンジ始祖発生・振動・採餌生態下の子孫発生と遺伝再発生、保護区／草原マップと設定検証、明示 Interpreter 配線アブレーション、参照スイマータンクゲートと全幹派生検証、エージェント別 2 ヒンジ計数、全 10 失敗モードの純単体拒否、`timeout_seconds=1e-9` 統合拒否、3 条件短縮スモーク＋独立再実行・観測リプレイ完全一致・成果物検証）。全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **880 passed**（回帰なし）。
+
+---
+
+## 戦略 D 生態系トラック スライス 1: マルチニッチ長期共進化（2 栄養段階クロスフィーディング・動的土壌・3 組織分化・InterpreterGenome）
+
+**状態:** 承認済み・実行済み（案 1 により `outputs\multiniche_longrun_slice1_v1` の `17/18` 検証通過・`acceptance.passed=False`［決定論的 `overlap_limit` 1 件］を隠さずそのまま確定記録；二層ハイブリッド戦略［戦略 D］生態系トラック第 1 スライス完了）  
+**問い:** 既存の多ニッチ環境機構（`ByproductConfig` 2 栄養段階クロスフィーディング＋`SoilFertilityConfig` 動的土壌モザイク）と、3 組織発生分化・粗視化関節曲げ・純線形 RFT（`tissue_bending=True`）および `InterpreterGenome`（15 出力・27 変異座位）を、1,000 区間上限を opt-in 解放した `2,500` 区間・`max_cells=128` の長期自律生態で同時稼働させたとき、(1) 2 栄養段階（Type 0 / Type 1）の長期共存と rarefaction 統制下の遺伝／Interpreter 多様性が維持されるか、(2) Type 0 / Type 1 間で 27 座位 Interpreter 分化や単離再発生形態（Tank B）の乖離・環境センシング到達・RFT 推進が生じるか。  
+**証拠レベル:** 3 条件 × 6 seed × 2,500 区間（18 本＋全件独立リプレイ、うち 17/18 完走検証・1 本は決定論的 `overlap_limit` で除外）＋重複排除済み二重単離再発生アッセイ（Tank A / Tank B、1,113 ユニーク腕束）。**因果主張の範囲限定:** 本実験は 3 条件設計（エネルギー等価な第 4 対照なし）であり、`multiniche_coevolution` と `single_resource_coevolution` の比較は **「共有動的土壌アリーナ上での 2 栄養段階クロスフィーディング（Pool B 経由の代謝エネルギー再利用、および `excretion=0.0` 対照における `metabolism_mutation_prob=0.02` 由来の中立／有害な代謝フリップ負荷を含む）」** の複合効果として解釈する。強 RFT 遊泳の創発や OEE の証拠とはしない。
+
+### 基盤・ランナーの opt-in 拡張契約（後方互換・ゴールデン完全一致）
+
+- **コア観察上限の opt-in 拡張（`simulation\shared_lifecycle.py`）:** `SharedLifecycleWorld.__init__` にキーワード専用 `max_control_intervals: int = 1000`（`_require_positive_int` で検証）を追加し、`step()` の `if self.time >= self.max_control_intervals:` で上限を判定する。観察予算は実行メタデータであり **`snapshot()` には含めない**（`1000` と `2500` の World は共通時刻 `t <= 1000` で完全に同一の `snapshot()` を返し、Step 3-C ゴールデン SHA-256 ダイジェストとビット単位一致する）。
+- **生態系ランナーの長期対応・軽量イベント保存・リプレイ計測（`experiments\shared_lifecycle\ecology.py`）:**
+  - `_execute_world` および `run_single_ecology` に opt-in `max_control_intervals: int = 1000`（`control_steps <= max_control_intervals` を検証、`exec_kwargs` 経由で独立リプレイにも同一上限を渡す）を追加し、既定 `1000` と異なる場合のみ `metadata["max_control_intervals"]` へ記録する。
+  - `verify_replay` 実行時の所要時間を `summary["replay_elapsed_seconds"]`（未実行時は `None`）として返却する。
+  - `run_single_ecology` 専用に opt-in `compact_events: bool = False` を追加した。`False`（既定）時は従来どおり全件 `events.json` を書き出し `metadata.json` キーを一切変えない。`True` 時もメモリ上の `world.events` 全件でクロスチェックおよび `replay_world.events == world.events` を検証した上で、ディスクへは `bud` / `agent_birth` の `reserved` / `rejected` を除いた確定ライフサイクル事象を **`events_lifecycle.json`**（不完全な `events.json` は出力しない）へ、全 `(event, status, reason)` 集計と `total_events` を **`events_summary.json`** へ書き出し、`metadata["compact_events"] = True` を記録する。
+- **単離タンク拡張と決定論的並列アッセイ（`experiments\shared_lifecycle\interpreter_ecology_evolution.py`, `experiments\shared_lifecycle\multiniche_longrun_evolution.py`）:**
+  - `_run_single_isolated_tank_interp` に後方互換な opt-in 引数（`resource_config`, `initial_energy`, `energy_max`, `cost_config`, `death_config`, `separation_config`, `bond_energy_transfer_rate`, `deadline`）と返却キー（`peak_cells`, `final_profile_counts`, `cell_deaths`, `hit_cell_cap`, `hit_bud_energy_limit`［`event == "bud"` かつ `reason == "energy_limit"` のみ計上、`reproduce` 拒否は除外］, `max_abs_coord`）を追加した。
+  - 事後解析は `--assay-workers`（既定 `1` で直列）を受け取り、`> 1` 時は既存の `experiments\body_observation\parallel_trials.py`（Windows Job Object 収容の常駐ワーカープール）を再利用して独立なユニーク `(genome_hash, interpreter_hash)` の Tank A/B 腕束のみを並列計算する。決定論テストで `workers=1` と `workers=2` の `acceptance`・`conditions`・`developmental_assays.json` 完全一致を確認した。
+
+### スライス 1 実験契約（`experiments\shared_lifecycle\multiniche_longrun_evolution.py`）
+
+- **始祖・物理・構造変異天井:** Step 3-B/3-C 共通の 3 細胞 1 ヒンジ未配線始祖 `minimal_hinged_bending_founder_genome()`（`22 -> 15`）。純線形 RFT（`dt=0.01, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, spring_stiffness=10.0, repulsion_stiffness=100.0, max_strain=0.20, max_overlap=0.35, max_bond_ratio=2.2, max_speed=15.0, max_cells=128`）。変異は `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`、`StructuralMutationConfig(0.10, 0.10, max_hidden=6, max_connections=36, add_weight_range=1.0)`、`metabolism_mutation_prob=0.02`。
+- **共有多ニッチ環境:** `9×9`（`cell_size=1.2, capacity=4.5, regen_per_interval=0.60, max_intake_per_cell=1.5, initial_fill=1.0, diffusion_rate=0.05`）、`SoilFertilityConfig(initial=1.0, baseline=1.0, min=0.30, max=2.0, corpse_fertility_gain=0.40, harvest_depletion_rate=0.02, relaxation_rate=0.01)`、`ByproductConfig(capacity=3.5, initial_fill=0.0, excretion_fraction=0.80 or 0.0, diffusion_rate=0.10, decay_rate=0.003)`。コスト・ライフサイクルは `EnergyCostConfig(maint=0.40, c=0.10, b=0.10, bud=1.0, rep=2.0, rep_min=4.0)`、`E0=4.5, Emax=8.0, bond_energy_transfer_rate=0.2`、`DeathConfig(kill_at_zero_energy=True, max_age=80, corpse_return_fraction=0.0)`、`SeparationConfig(1.5, 0.8)`。
+- **3 条件 × 6 seed (`0..5`) × 2,500 区間（`timeout_seconds=300.0`、全条件で明示 `InterpreterGenome.default(raw_size=15, include_reproduce=True)`・`save_final_genomes=True`・`compact_events=True`・`verify_replay=True`）:**
+  1. `multiniche_coevolution`: `excretion_fraction=0.80`, `interpreter_slot_mutation_prob=0.005`
+  2. `single_resource_coevolution`: `excretion_fraction=0.0`, `interpreter_slot_mutation_prob=0.005`
+  3. `multiniche_fixed_interpreter`: `excretion_fraction=0.80`, `interpreter_slot_mutation_prob=0.0`
+- **二重単離再発生アッセイ（120 区間, `assay_max_cells=32`, `metabolism_type=0`, `reproduce_min_energy=1e9`, `SeparationConfig(1.5, 0.0)`, `genome_hash` キャッシュ, `interp==default` 恒等ショートカット）:**
+  - **Tank A（無給餌固定予算 RFT＋等方対照＋配線リセット）:** `capacity=0`, `E0=Emax=28.0`, `maint=0.025, c=b=0.01`, `max_age=None`。RFT と等方（2D 解析解残差 $\le 10^{-9}$、0 評価ペア時は `not_evaluated` でスイート不合格）＋既定配線リセットを実行。
+  - **Tank B（均一生態給餌・主形態指標）:** 32 細胞鎖が格子端に接触しない均一 **`95×95` 格子**（`cell_size=1.2`、`±57.0` ワールド単位；`capacity=regen=4.5, initial_fill=1.0, max_intake=1.5, diffusion=0.0`、土壌・副産物なし）、生態系同一の `E0=4.5, Emax=8.0, maint=0.40, c=b=0.10, bud=1.0, bond_energy_transfer_rate=0.2` と餓死則。**老化寿命の選定理由:** 生殖停止（`reproduce_min_energy=1e9`）かつ `assay_steps=120` 下で `max_age=80` を課すと始祖（`t=80..82`）を含む全有限体個体が `t=120` 前に老化絶滅するため、Tank B は正式に `assay_tank_b_max_age=None`（`kill_at_zero_energy=True`）とし、生態系 18 本の `max_age=80` は厳守した。
+- **監査・厳格ゲート:** `BENDING_TISSUE_PRESETS` 由来の物理動作可能 `(profile, slot)` 規則（`can_bud` / `can_contract` / `max_bend_angle > 0` / `pid == 0`）上で直接および `state[0..3]` 固定点展開による状態媒介の環境入力 `{18,19,20}`・内部エネルギー `{21}` 到達率を分離集計。27 座位要素単位 Hamming 距離（within-T0 / within-T1 / between-T0-T1）および厳密超幾何 rarefaction（`k=10`）を per-seed 中央値［IQR］で報告。18 本すべてが `completed`・`2500` 区間・`replay_exact_match=True`・`non_stem_agent_births == 0`・保存誤差 $\le 10^{-9}$・`single_resource` の Pool B ゼロ不変量・全条件等方残差ゲートを満たさない限り `acceptance.passed=False` とし、失敗ランは集計・アッセイから除外する。
+
+### Stage-0 パイロットゲートと本番実行結果（`outputs\multiniche_longrun_slice1_v1`）
+
+- **Stage-0 パイロットゲート検証:** 初回単スレッド実行（`outputs\multiniche_longrun_slice1_pilot_s0`, `multiniche_coevolution` seed 0）では本試行 `123.37 s`・独立リプレイ `135.96 s`（`replay_exact_match=True`）・保存誤差 `1.97e-10 / 3.39e-10`（$\le 5\times 10^{-10}$）・生存 `63` cells（T0=`30`, T1=`8`）・ディスク `28.40 MiB` はすべて通過した一方、38 ペア（うち 10 ペアが Tank B で 32 細胞到達）の単スレッド解析が `110.24 s`（18 本外挿 `33.07 min > 20.0 min`）かつ旧 `65×65` 格子で `max_abs_coord=42.90` を記録し停止した。案 B（`--assay-workers 6` 決定論並列化）＋Tank B `95×95` 拡大を導入した再検証（`outputs\multiniche_longrun_slice1_pilot_s0_recheck_w6`）で **`analysis_elapsed=24.90 s`（18 本外挿 `7.47 min <= 20.0 min`）・`tank_b_max_abs_coord=50.61 < 55.8`（端非接触）・`pilot_gate.passed=True`** を確認した上で本番へ進んだ。
+- **本番実行コマンド:** `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.multiniche_longrun_evolution --out-dir outputs\multiniche_longrun_slice1_v1 --evolution-steps 2500 --timeout-seconds 300.0 --assay-workers 6`（本試行 `1,112.2 s`＋独立リプレイ `1,146.2 s`＋6 ワーカー並列アッセイ `276.7 s`［1,113 束］＝計約 `42.2 分`、ディスク `384.7 MiB`）。
+- **技術的検証と 1 件の決定論的失敗（`acceptance.passed=False`, `17/18` 検証通過）:**
+  - 全 **18/18** ランで `replay_exact_match=True`・タイムアウト `0`・`non_stem_agent_births == 0`・保存誤差最大 `resource=2.15e-10` / `cell=3.39e-10`（全件 $\le 10^{-9}$）。`single_resource_coevolution` 全 6/6 本で `cumulative_intake_b == 0.0`・`type1_parent_births == 0`・`metabolism_1_to_0 == 0`。
+  - 全 3 条件で Tank A 等方 2D 解析解残差ゲート通過（最大 `4.01e-15`, 計 429 `ok` ペア）。全 17 検証ランで Tank B `95×95` 端非接触（最大 `max_abs_coord=50.61 < 55.8`）、`max_cells=128` 飽和率 `0.0%`（peak `83..91`）、`max_connections=36` 到達率 `0.0%`。
+  - **失敗ラン詳細（除外済み）:** `multiniche_fixed_interpreter` seed 2 が区間 **`570`**（`t=57.04`）で `PhysicsFailure: overlap_limit (after): cell-000465, cell-000466` により決定論的停止（独立リプレイ完全一致、保存誤差 $\le 1.70\times 10^{-11}$）。`agent-000254` 内の結合ペア `cell-000465`（Profile 0 幹、`vel=[+1.22, -0.56]`）と `cell-000466`（Profile 2 硬骨格 `stiffness=30, bend_stiffness=20`、`vel=[-1.09, +0.56]`）が相対速度 `~2.57` で正面衝突して `max_overlap=0.35` を超過した物理安定性上限のヒットである（併せて Tank A でも `multiniche_coevolution/seed_4` の default 腕 1/295 ペアのみ `overlap_limit`）。本失敗は隠蔽・差し替えせず `acceptance.passed=False` としてそのまま記録し、`multiniche_fixed_interpreter` の比較統計は検証通過 `n=5`（生存 `n=4`；seed 1 は区間 `309` で絶滅）で集計した（`single_resource_coevolution` seed 4 は区間 `579` で絶滅のため生存 `n=5`）。
+
+#### 条件別結果（検証通過ランの per-seed 中央値［IQR］、`outputs\multiniche_longrun_slice1_v1`）
+
+| 指標 | `multiniche_coevolution` (verified 6/6) | `single_resource_coevolution` (verified 6/6) | `multiniche_fixed_interpreter` (verified 5/6) |
+|---|---|---|---|
+| 生存 / 最終 2 栄養共存 | **6/6 / 6/6** | 5/6 / 0/6 | 4/5 / 4/5 |
+| 共存区間数（/2500） | **2,209.0** [307.2] | 137.0 [60.0] | 1,975.0 [491.0] |
+| 最終 T0 / T1 Agent 数 | 34.0 [15.0] / **12.5** [8.0] | 28.5 [4.8] / 0.0 [0.0] | 36.0 [14.0] / **13.0** [8.0] |
+| 出生数 / 最大世代 | **2,877.0** [768.5] / 56.5 | 1,554.5 [1,031.8] / 43.0 | 2,932.0 [928.0] / 62.0 |
+| `structural_attempts_blocked` / `max_hidden=6` 率 | 53.0 [17.8] / 66.9% | 4.5 [12.0] / 3.1% | 55.0 [65.0] / 64.4% |
+| Rarefied Genomes / Interps (`k=10`) | 10.00 / **6.67** [1.15] (n=6) | 10.00 / 4.45 [0.99] (n=5) | 10.00 / 1.00 [0.00] (n=4) |
+| 27 座位 Hamming（`between` / `w0` / `w1`） | **2.90** [0.59] / 2.58 / 1.68 (n=6) | N/A / 1.72 / N/A (n=5) | 0.00 / 0.00 / 0.00 (n=4) |
+| Tank B `dev_cells`（全体 / T0 / T1） | **11.47** [8.43] / **10.50** / **3.99** (n=6) | 9.12 [7.90] / 9.12 / N/A (n=5) | 7.92 [13.50] / 7.06 / 7.65 (n=4) |
+| Tank B `dev_hinges` / `non_stem` 細胞数 | **9.76** [7.90] / 0.18 [0.12] | 8.31 [7.97] / 0.17 [0.51] | 6.53 [13.14] / **0.58** [1.10] |
+| Operable Env センシング `{18..20}`（direct / med.） | 0.062 / 0.062（max `0.500`） | 0.000 / 0.000（max `1.000`） | 0.208 / **0.342**（max `1.000`） |
+| Operable Energy `{21}`（med.） / 動的 `bend` 率 | 0.000（max `1.000`） / **0.301** | 0.103（max `1.000`） / 0.000 | 0.000（max `1.000`） / 0.008 |
+| Tank A 生 `rft_disp` 中央値 / 最大（純 `rft-iso` 最大） | 0.0153 / 0.2428（**+0.0440**） | 0.0088 / 0.0329 | 0.0061 / 0.2088 |
+
+- **観察（事実）:**
+  - **2 栄養段階の長期共存と回転数:** `multiniche_coevolution` は 6/6 全 seed で最終時点まで 2 栄養段階共存を維持し（中央値 `2,209/2,500` 区間、Type 1 親由来出生 `476.5`, Pool B 累計摂取 `12,398.4`）、`single_resource_coevolution`（0/6 最終共存、出生 `1,554.5`）を大きく上回った。`multiniche_fixed_interpreter` も検証通過 5 本中 4 本で共存を維持した（中央値 `1,975` 区間、出生 `2,932`）。
+  - **Rarefaction 統制下の Interpreter 多様性と 27 座位ニッチ差:** `k=10` rarefaction でも `multiniche_coevolution` は `6.67` [IQR 1.15] のユニーク Interpreter を維持し、`single_resource_coevolution`（`4.45` [0.99]）を上回った。`multiniche_coevolution` 6 seed の 27 座位 Hamming 距離は中央値 `between=2.90` > `within_t0=2.58` > `within_t1=1.68` であり、個別には **3/6 seed**（seed 0: `2.84 vs 2.52/1.25`、seed 1: `4.49 vs 3.27/1.56`、seed 4: `2.69 vs 2.30/2.53`）で `between > max(w0, w1)` となった一方、残り 3 seed（seed 2, 3, 5）では `between <= max(w0, w1)` だった。
+  - **Tank B における多細胞再発生と T0/T1 規模差、および非幹組織分化の低さ:** 生態系内では `mean_cells_per_agent` が `1.6〜2` 程度である一方、給餌単離 Tank B（`max_age=None`）では全 3 条件で大型多細胞鎖が発生した（`dev_cells` 中央値 `11.47 / 9.12 / 7.92`、32 細胞 cap 到達率 `28.1% / 15.4% / 21.1%`）。`multiniche_coevolution` では 5/6 seed で Type 0 の方が Type 1 より大型（中央値 `10.50 vs 3.99` 細胞、seed 2 のみ `8.71 vs 17.94` で逆転）だったのに対し、`multiniche_fixed_interpreter` では T0/T1 差がほぼなかった（`7.06 vs 7.65`）。一方、Tank B での非幹細胞数（Profile 1/2）は全条件で依然低く（中央値 `0.18 / 0.17 / 0.58` 細胞、非幹細胞を含む個体割合 `6.5% / 17.2% / 16.6%`）、発生体の大半は幹細胞（Profile 0）鎖に留まった。
+  - **Operable センシング到達と動的 `bend`:** `multiniche_fixed_interpreter` では外部環境入力 `{18..20}` の到達率が `direct=0.208` → `state_mediated=0.342` へ増加し、状態媒介経路が実際に獲得された。`multiniche_coevolution` では外部環境到達が中央値 `0.062`（seed 2 で `0.500`）・内部エネルギー `{21}` は seed 0 のみ `1.000` だった一方、動的 `bend` 配線率は `0.301`（`fixed=0.008`, `single_resource=0.000`）と最も高かった。
+  - **Tank A における強 RFT 遊泳は 0 件:** 429 `ok` ペア全体で強遊泳（`rft_disp > 0.30`）は **0 件**だった。生変位上位（`0.2428`, `0.2088`, `0.1904`）はいずれも `iso_disp >= rft_disp` の 3 細胞出芽反動ドリフトであり、正味 RFT 推進（`rft - iso`）は `multiniche_coevolution` seed 1 の `+0.0440`（`rft=0.0443, iso=0.00037, aniso=121×`, 3 細胞 1 ヒンジ）が最大（`net > 0.01` 計 12 ペア）だった。
+- **解釈（観察との分離）と限界:**
+  - **因果帰属の厳密な範囲:** `multiniche_coevolution` が `single_resource_coevolution` より高い出生数・生存率・rarefied Interpreter 多様性を示した結果は、Pool B による代謝エネルギー再利用（系全体の利用可能エネルギー増＋集団サイズ増）と `single_resource` 側で `metabolism_mutation_prob=0.02` により生まれた Type 1 が餓死する変異負荷の双方が混在する **「2 栄養段階クロスフィーディング効果（エネルギー再利用・変異負荷込み）」** であり、エネルギー等価条件での純粋なニッチ数単独効果とは区別する。
+  - **ニッチ間分化の解釈:** `between > max(w0, w1)` が 3/6 seed、Tank B での T0 > T1 体サイズ差が 5/6 seed で観察されたことは、2 栄養段階共存下での系統構造化・系譜分岐を示唆するが、無性系譜の創始者効果／遺伝的浮動（Type 1 が少ない創始クローンから増幅される構造）とニッチ特異的適応選択の寄与は本実験の 3 条件だけでは分離していない。
+  - **形態・行動面の限界:** (1) `max_connections=36` は全件 0% 到達で余裕があった一方、`max_hidden=6` は multiniche 条件で中央値 `64〜67%` が上限に達して `structural_attempts_blocked`（中央値 `53〜55`）が発生している。(2) 非幹組織分化（Profile 1/2）の維持率が低く、強 RFT 遊泳も 0 件であるため、本アリーナでは移動推進や体細胞器官分化に対する選択圧が弱い。(3) `multiniche_fixed_interpreter` seed 2 の `overlap_limit`（1/18 本）が示すとおり、Profile 2 硬骨格（`stiffness=30, bend_stiffness=20`）を含む 2,500 区間長期実行では `dt=0.01` でまれに決定論的物理上限へ到達する（次段で長期実行や接触相互作用を拡張する際は `dt=0.005` 化または剛性・衝突安定域の再確認が必要）。
+- **成果物と検証:**
+  - 本番 `outputs\multiniche_longrun_slice1_v1\`: `suite_manifest.json`、`suite_summary.json`、`developmental_assays.json`、`multiniche_longrun_comparison.png`（4 パネル比較図・視覚確認済み）、`README.md`、全 18 ラン（`runs/<condition>/seed_<k>/`：`run_record.json`, `events_lifecycle.json`, `events_summary.json`, `metrics.csv/npz`, `lineage.json`, `final_snapshot.json`, `final_genomes.json`, `metadata.json`, `developmental_assay.json`；seed 2 のみ `failure.json` 含む）。
+  - パイロット保全: `outputs\multiniche_longrun_slice1_pilot_s0\` および並列・`95×95` 再検証 `outputs\multiniche_longrun_slice1_pilot_s0_recheck_w6\`。
+  - テスト: `tests\test_shared_lifecycle.py`（opt-in `max_control_intervals`・`snapshot()` 非変更、`run_single_ecology` 長期通過・`compact_events` 完全一致・`replay_elapsed_seconds`）、`tests\test_interpreter_ecology.py`（`_run_single_isolated_tank_interp` 拡張・`hit_bud_energy_limit`・`deadline`、Step 3-C ゴールデン SHA-256 完全一致）、`tests\test_multiniche_longrun.py`（設定検証、operable スロット・直接／state 媒介センシング分離、27 座位 Hamming・厳密超幾何 rarefaction、Tank A/B 単体・`95×95` 端非接触・配線リセット・0 評価ペア不合格ゲート、3 条件スモーク・`--analyze-only`・改ざん拒否、`assay_workers=1` vs `2` 完全一致）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **889 passed, 1 skipped**（回帰なし）。
 
 
 

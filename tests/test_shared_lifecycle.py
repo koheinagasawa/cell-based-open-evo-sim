@@ -4927,6 +4927,318 @@ def test_shared_lifecycle_crossfeeding_conservation_short_energy_no_perpetual_mo
         grid_no_bp.sense_local((0.0, 0.0), metabolism_type=1)
 
 
+def test_max_control_intervals_validation_default_opt_in_and_snapshot_parity():
+    # Invalid max_control_intervals values must be rejected explicitly.
+    for bad in (0, -1, True, False, 1.5, "1000"):
+        with pytest.raises(ValueError, match="max_control_intervals"):
+            SharedLifecycleWorld(
+                make_lifecycle_genome(),
+                max_control_intervals=bad,  # type: ignore[arg-type]
+            )
+
+    # Live worlds with default (1000) vs opt-in (2500) produce identical snapshots
+    # at any common t <= 1000 and omit max_control_intervals from snapshot().
+    g_live = make_lifecycle_genome(bud_gate=1.0, bud_direction=(1.0, 0.0))
+    res_live = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=2.0,
+        regen_per_interval=0.5, max_intake_per_cell=1.5, initial_fill=1.0,
+    )
+    w_def_live = SharedLifecycleWorld(
+        g_live.copy(),
+        seed=3,
+        initial_energy=4.0,
+        energy_max=6.0,
+        resource_config=res_live,
+        cost_config=EnergyCostConfig(maintenance_cost=0.2, bud_cost=1.0),
+    )
+    w_ext_live = SharedLifecycleWorld(
+        g_live.copy(),
+        seed=3,
+        initial_energy=4.0,
+        energy_max=6.0,
+        resource_config=res_live,
+        cost_config=EnergyCostConfig(maintenance_cost=0.2, bud_cost=1.0),
+        max_control_intervals=2500,
+    )
+    assert w_def_live.max_control_intervals == 1000
+    assert w_ext_live.max_control_intervals == 2500
+    for _ in range(5):
+        w_def_live.step()
+        w_ext_live.step()
+    snap_def_live = w_def_live.snapshot()
+    snap_ext_live = w_ext_live.snapshot()
+    assert "max_control_intervals" not in snap_def_live
+    assert "max_control_intervals" not in snap_ext_live
+    assert snap_def_live == snap_ext_live
+
+    # Fast-extinct worlds verify the exact 1000 boundary, parity at t=1000,
+    # and opt-in extension past 1000 up to 1005.
+    res_empty = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=0.0,
+        regen_per_interval=0.0, max_intake_per_cell=0.0, initial_fill=0.0,
+    )
+    w_1000 = SharedLifecycleWorld(
+        make_lifecycle_genome(),
+        seed=0,
+        initial_energy=0.1,
+        energy_max=1.0,
+        resource_config=res_empty,
+        cost_config=EnergyCostConfig(maintenance_cost=0.5),
+        death_config=DeathConfig(kill_at_zero_energy=True),
+    )
+    w_1005 = SharedLifecycleWorld(
+        make_lifecycle_genome(),
+        seed=0,
+        initial_energy=0.1,
+        energy_max=1.0,
+        resource_config=res_empty,
+        cost_config=EnergyCostConfig(maintenance_cost=0.5),
+        death_config=DeathConfig(kill_at_zero_energy=True),
+        max_control_intervals=1005,
+    )
+    for _ in range(1000):
+        w_1000.step()
+        w_1005.step()
+    assert w_1000.time == 1000
+    assert w_1005.time == 1000
+    assert w_1000.snapshot() == w_1005.snapshot()
+    with pytest.raises(
+        RuntimeError,
+        match=r"^the 1000-control-interval observation limit was reached$",
+    ):
+        w_1000.step()
+
+    for _ in range(5):
+        w_1005.step()
+    assert w_1005.time == 1005
+    with pytest.raises(
+        RuntimeError,
+        match=r"^the 1005-control-interval observation limit was reached$",
+    ):
+        w_1005.step()
+
+
+def test_run_single_ecology_long_run_passthrough_validation_and_replay_timing(tmp_path):
+    import json
+
+    from experiments.shared_lifecycle.ecology import run_single_ecology
+
+    res_empty = ResourceGridConfig(
+        width=3, height=3, cell_size=1.0, capacity=0.0,
+        regen_per_interval=0.0, max_intake_per_cell=0.0, initial_fill=0.0,
+    )
+    common = dict(
+        condition="long_run_test",
+        seed=0,
+        genome=make_lifecycle_genome(),
+        founder_kind="test",
+        resource_config=res_empty,
+        cost_config=EnergyCostConfig(maintenance_cost=0.5),
+        death_config=DeathConfig(kill_at_zero_energy=True),
+        separation_config=SeparationConfig(1.5, 0.8),
+        mutation_config=None,
+        initial_energy=0.1,
+        energy_max=1.0,
+        max_cells=8,
+        timeout_seconds=60.0,
+    )
+
+    # control_steps > default max_control_intervals (1000) raises ValueError cleanly.
+    bad_dir = tmp_path / "exceeds_default"
+    with pytest.raises(ValueError, match="max_control_intervals"):
+        run_single_ecology(
+            **common,
+            control_steps=1001,
+            out_dir=bad_dir,
+            verify_replay=False,
+        )
+    assert not bad_dir.exists()
+
+    # Invalid types/bounds for control_steps, max_control_intervals, compact_events.
+    for bad_int in (0, -5, True, 1.5):
+        with pytest.raises(ValueError, match="control_steps"):
+            run_single_ecology(
+                **common,
+                control_steps=bad_int,  # type: ignore[arg-type]
+                out_dir=tmp_path / f"bad_steps_{bad_int}",
+            )
+        with pytest.raises(ValueError, match="max_control_intervals"):
+            run_single_ecology(
+                **common,
+                control_steps=1,
+                max_control_intervals=bad_int,  # type: ignore[arg-type]
+                out_dir=tmp_path / f"bad_max_{bad_int}",
+            )
+    with pytest.raises(ValueError, match="compact_events"):
+        run_single_ecology(
+            **common,
+            control_steps=1,
+            compact_events="yes",  # type: ignore[arg-type]
+            out_dir=tmp_path / "bad_compact",
+        )
+
+    # Opt-in 1001-interval run passes both main rollout and independent replay.
+    long_dir = tmp_path / "run_1001"
+    rec_long = run_single_ecology(
+        **common,
+        control_steps=1001,
+        max_control_intervals=1001,
+        out_dir=long_dir,
+        verify_replay=True,
+    )
+    assert rec_long["status"] == "completed"
+    assert rec_long["completed_intervals"] == 1001
+    assert rec_long["replay_exact_match"] is True
+    assert isinstance(rec_long["replay_elapsed_seconds"], float)
+    assert rec_long["replay_elapsed_seconds"] >= 0.0
+    meta_long = json.loads((long_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_long["max_control_intervals"] == 1001
+    assert "compact_events" not in meta_long
+    assert (long_dir / "events.json").is_file()
+    assert not (long_dir / "events_lifecycle.json").exists()
+    assert not (long_dir / "events_summary.json").exists()
+
+    # Default run keeps metadata keys unchanged, omits compact artifacts, and sets
+    # replay_elapsed_seconds=None when verify_replay=False.
+    def_dir = tmp_path / "run_default"
+    rec_def = run_single_ecology(
+        **common,
+        control_steps=5,
+        out_dir=def_dir,
+        verify_replay=False,
+    )
+    assert rec_def["replay_exact_match"] is None
+    assert rec_def["replay_elapsed_seconds"] is None
+    meta_def = json.loads((def_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "max_control_intervals" not in meta_def
+    assert "compact_events" not in meta_def
+    assert (def_dir / "events.json").is_file()
+    assert not (def_dir / "events_lifecycle.json").exists()
+    assert not (def_dir / "events_summary.json").exists()
+
+
+def test_run_single_ecology_compact_events_parity_and_filtering(tmp_path):
+    import json
+    from collections import Counter
+
+    from experiments.shared_lifecycle.ecology import run_single_ecology
+
+    # Genome that constantly attempts both bud and reproduce so events include
+    # reserved, rejected (energy_limit / birth_overlap / cell_limit), and born.
+    g_active = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(1.0, 0.0),
+    )
+    res_cfg = ResourceGridConfig(
+        width=5, height=5, cell_size=1.0, capacity=3.0,
+        regen_per_interval=0.6, max_intake_per_cell=1.5, initial_fill=1.0,
+    )
+    kwargs = dict(
+        condition="compact_parity",
+        seed=4,
+        genome=g_active,
+        founder_kind="test_active",
+        resource_config=res_cfg,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.3, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=3.0
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=25),
+        separation_config=SeparationConfig(1.5, 0.8),
+        mutation_config=MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1),
+        initial_energy=5.0,
+        energy_max=6.0,
+        max_cells=6,
+        control_steps=20,
+        timeout_seconds=60.0,
+        verify_replay=True,
+        save_final_genomes=True,
+    )
+
+    full_dir = tmp_path / "full"
+    compact_dir = tmp_path / "compact"
+    rec_full = run_single_ecology(**kwargs, out_dir=full_dir, compact_events=False)
+    rec_compact = run_single_ecology(**kwargs, out_dir=compact_dir, compact_events=True)
+
+    assert rec_full["replay_exact_match"] is True
+    assert rec_compact["replay_exact_match"] is True
+    assert rec_compact["replay_elapsed_seconds"] is not None
+    assert rec_compact["replay_elapsed_seconds"] >= 0.0
+
+    # Verify full events actually exercised reserved, rejected, and born statuses.
+    full_events = json.loads((full_dir / "events.json").read_text(encoding="utf-8"))
+    statuses_present = {
+        ev.get("status")
+        for ev in full_events
+        if ev.get("event") in ("bud", "agent_birth")
+    }
+    assert {"reserved", "rejected", "born"}.issubset(statuses_present)
+
+    # Compact mode writes events_lifecycle.json and events_summary.json, NOT events.json.
+    assert not (compact_dir / "events.json").exists()
+    assert (compact_dir / "events_lifecycle.json").is_file()
+    assert (compact_dir / "events_summary.json").is_file()
+
+    expected_lifecycle = [
+        ev
+        for ev in full_events
+        if not (
+            ev.get("event") in ("bud", "agent_birth")
+            and ev.get("status") in ("reserved", "rejected")
+        )
+    ]
+    actual_lifecycle = json.loads(
+        (compact_dir / "events_lifecycle.json").read_text(encoding="utf-8")
+    )
+    assert actual_lifecycle == expected_lifecycle
+
+    ev_summary = json.loads(
+        (compact_dir / "events_summary.json").read_text(encoding="utf-8")
+    )
+    assert ev_summary["compact_events"] is True
+    assert ev_summary["events_file"] == "events_lifecycle.json"
+    assert ev_summary["total_events"] == len(full_events)
+    expected_counts = Counter(
+        (
+            str(ev.get("event", "")),
+            None if ev.get("status") is None else str(ev.get("status")),
+            None if ev.get("reason") is None else str(ev.get("reason")),
+        )
+        for ev in full_events
+    )
+    actual_counts = {
+        (row["event"], row["status"], row["reason"]): row["count"]
+        for row in ev_summary["counts"]
+    }
+    assert actual_counts == dict(expected_counts)
+    assert sum(actual_counts.values()) == len(full_events)
+
+    meta_full = json.loads((full_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta_compact = json.loads((compact_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "compact_events" not in meta_full
+    assert meta_compact["compact_events"] is True
+    assert "max_control_intervals" not in meta_compact
+
+    # Summaries (modulo timing/path) and persisted artifacts match identically.
+    volatile = {"elapsed_seconds", "replay_elapsed_seconds", "out_dir"}
+    assert {k: v for k, v in rec_full.items() if k not in volatile} == {
+        k: v for k, v in rec_compact.items() if k not in volatile
+    }
+    assert (full_dir / "metrics.csv").read_text(encoding="utf-8") == (
+        compact_dir / "metrics.csv"
+    ).read_text(encoding="utf-8")
+    assert json.loads((full_dir / "lineage.json").read_text(encoding="utf-8")) == json.loads(
+        (compact_dir / "lineage.json").read_text(encoding="utf-8")
+    )
+    assert json.loads(
+        (full_dir / "final_snapshot.json").read_text(encoding="utf-8")
+    ) == json.loads((compact_dir / "final_snapshot.json").read_text(encoding="utf-8"))
+    assert json.loads(
+        (full_dir / "final_genomes.json").read_text(encoding="utf-8")
+    ) == json.loads((compact_dir / "final_genomes.json").read_text(encoding="utf-8"))
+
+
 
 
 

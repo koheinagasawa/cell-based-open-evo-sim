@@ -54,6 +54,7 @@ from simulation.shared_lifecycle import (
     DeathConfig,
     EnergyCostConfig,
     ResourceGridConfig,
+    SeparationConfig,
     SharedLifecycleWorld,
 )
 
@@ -280,48 +281,85 @@ def _run_single_isolated_tank_interp(
     bond_normal_drag: float,
     homogeneous_tissue: bool,
     axial_only: bool,
+    resource_config: ResourceGridConfig | None = None,
+    initial_energy: float | None = None,
+    energy_max: float | None = None,
+    cost_config: EnergyCostConfig | None = None,
+    death_config: DeathConfig | None = None,
+    separation_config: SeparationConfig | None = None,
+    bond_energy_transfer_rate: float | None = None,
+    deadline: float | None = None,
 ) -> dict:
     phys = cfg.make_rft_physics_config(
         bond_normal_drag=bond_normal_drag,
         max_cells=cfg.assay_max_cells,
     )
-    res_zero = ResourceGridConfig(
-        width=9,
-        height=9,
-        cell_size=1.0,
-        capacity=0.0,
-        regen_per_interval=0.0,
-        max_intake_per_cell=0.0,
-        initial_fill=0.0,
+    resolved_res = (
+        ResourceGridConfig(
+            width=9,
+            height=9,
+            cell_size=1.0,
+            capacity=0.0,
+            regen_per_interval=0.0,
+            max_intake_per_cell=0.0,
+            initial_fill=0.0,
+        )
+        if resource_config is None
+        else resource_config
     )
-    cost = EnergyCostConfig(
-        maintenance_cost=cfg.assay_maintenance_cost,
-        contraction_cost_rate=cfg.assay_contraction_cost_rate,
-        bud_cost=cfg.assay_bud_cost,
-        reproduce_cost=2.0,
-        reproduce_min_energy=cfg.assay_reproduce_min_energy,
-        bend_cost_rate=cfg.assay_bend_cost_rate,
+    resolved_init_energy = (
+        float(cfg.assay_initial_energy)
+        if initial_energy is None
+        else float(initial_energy)
     )
-    death = DeathConfig(
-        kill_at_zero_energy=True,
-        max_age=None,
-        corpse_return_fraction=0.0,
+    resolved_energy_max = (
+        resolved_init_energy if energy_max is None else float(energy_max)
+    )
+    resolved_cost = (
+        EnergyCostConfig(
+            maintenance_cost=cfg.assay_maintenance_cost,
+            contraction_cost_rate=cfg.assay_contraction_cost_rate,
+            bud_cost=cfg.assay_bud_cost,
+            reproduce_cost=2.0,
+            reproduce_min_energy=cfg.assay_reproduce_min_energy,
+            bend_cost_rate=cfg.assay_bend_cost_rate,
+        )
+        if cost_config is None
+        else cost_config
+    )
+    resolved_death = (
+        DeathConfig(
+            kill_at_zero_energy=True,
+            max_age=None,
+            corpse_return_fraction=0.0,
+        )
+        if death_config is None
+        else death_config
+    )
+    resolved_sep = (
+        cfg.separation_config if separation_config is None else separation_config
+    )
+    resolved_transfer_rate = (
+        float(getattr(cfg, "evo_bond_energy_transfer_rate", 0.0))
+        if bond_energy_transfer_rate is None
+        else float(bond_energy_transfer_rate)
     )
     world = SharedLifecycleWorld(
         genome.copy(),
         seed=0,
         physics_dt=phys.dt,
         physics_config=phys,
-        resource_config=res_zero,
-        cost_config=cost,
-        death_config=death,
-        separation_config=cfg.separation_config,
+        resource_config=resolved_res,
+        cost_config=resolved_cost,
+        death_config=resolved_death,
+        separation_config=resolved_sep,
         mutation_config=None,
         structural_mutation_config=None,
-        initial_energy=cfg.assay_initial_energy,
-        energy_max=cfg.assay_initial_energy,
+        initial_energy=resolved_init_energy,
+        energy_max=resolved_energy_max,
         max_cells=cfg.assay_max_cells,
-        bond_energy_transfer_rate=cfg.evo_bond_energy_transfer_rate,
+        max_control_intervals=max(1000, int(cfg.assay_steps)),
+        bond_energy_transfer_rate=resolved_transfer_rate,
         environment_sensing=True,
         tissue_bending=True,
         homogeneous_tissue=homogeneous_tissue,
@@ -331,6 +369,26 @@ def _run_single_isolated_tank_interp(
     )
     cx0, cy0, vx0, vy0 = _com_and_vel(world)
     observed_profiles: set[int] = {int(c.profile) for c in world.cells}
+    peak_cells = len(world.cells)
+    max_abs_coord = max(
+        (
+            max(abs(float(c.position[0])), abs(float(c.position[1])))
+            for c in world.cells
+        ),
+        default=0.0,
+    )
+    cell_deaths = 0
+    hit_cell_cap = len(world.cells) >= int(cfg.assay_max_cells)
+    hit_bud_energy_limit = False
+
+    def _profile_counts() -> dict[int, int]:
+        counts = {0: 0, 1: 0, 2: 0}
+        for c in world.cells:
+            pid = int(c.profile)
+            if pid in counts:
+                counts[pid] += 1
+        return counts
+
     states: list[dict] = [
         {
             "step": 0,
@@ -348,29 +406,46 @@ def _run_single_isolated_tank_interp(
     prev_event_count = len(world.events)
     try:
         for step in range(1, cfg.assay_steps + 1):
-            world.step()
+            world.step(deadline=deadline)
             new_events = world.events[prev_event_count:]
             prev_event_count = len(world.events)
             topo_changed = len(world.cells) != states[-1]["cells"]
             for ev in new_events:
                 et = ev.get("event")
-                if et == "agent_birth" and ev.get("status") == "born":
+                ev_status = ev.get("status")
+                if et == "agent_birth" and ev_status == "born":
                     reproduce_events += 1
                     topo_changed = True
-                elif (
-                    (et == "bud" and ev.get("status") == "born")
-                    or et in ("cell_death", "agent_death")
-                ):
+                elif et == "bud" and ev_status == "born":
+                    topo_changed = True
+                elif et == "bud" and ev_status == "rejected":
+                    ev_reason = ev.get("reason")
+                    if ev_reason == "energy_limit":
+                        hit_bud_energy_limit = True
+                    elif ev_reason == "cell_limit":
+                        hit_cell_cap = True
+                elif et == "cell_death":
+                    cell_deaths += 1
+                    topo_changed = True
+                elif et == "agent_death":
                     topo_changed = True
             if topo_changed:
                 last_topo_step = step
+            n_cells = len(world.cells)
+            if n_cells > peak_cells:
+                peak_cells = n_cells
+            if n_cells >= int(cfg.assay_max_cells):
+                hit_cell_cap = True
             for c in world.cells:
                 observed_profiles.add(int(c.profile))
+                coord = max(abs(float(c.position[0])), abs(float(c.position[1])))
+                if coord > max_abs_coord:
+                    max_abs_coord = coord
             cx, cy, vx, vy = _com_and_vel(world)
             states.append(
                 {
                     "step": step,
-                    "cells": len(world.cells),
+                    "cells": n_cells,
                     "com_x": cx,
                     "com_y": cy,
                     "v_com_x": vx,
@@ -388,7 +463,29 @@ def _run_single_isolated_tank_interp(
                     "reproduce_events": reproduce_events,
                     "observed_profiles": sorted(observed_profiles),
                     "final_cells": 0,
+                    "peak_cells": int(peak_cells),
+                    "final_profile_counts": {0: 0, 1: 0, 2: 0},
+                    "cell_deaths": int(cell_deaths),
+                    "hit_cell_cap": bool(hit_cell_cap),
+                    "hit_bud_energy_limit": bool(hit_bud_energy_limit),
+                    "max_abs_coord": float(max_abs_coord),
                 }
+    except TimeoutError:
+        return {
+            "status": "failed",
+            "failure_reason": "timeout",
+            "states": states,
+            "last_topo_step": last_topo_step,
+            "reproduce_events": reproduce_events,
+            "observed_profiles": sorted(observed_profiles),
+            "final_cells": len(world.cells),
+            "peak_cells": int(peak_cells),
+            "final_profile_counts": _profile_counts(),
+            "cell_deaths": int(cell_deaths),
+            "hit_cell_cap": bool(hit_cell_cap),
+            "hit_bud_energy_limit": bool(hit_bud_energy_limit),
+            "max_abs_coord": float(max_abs_coord),
+        }
     except (PhysicsFailure, ValueError, FloatingPointError) as exc:
         reason = (
             world.failure["reason"] if world.failure is not None else type(exc).__name__
@@ -401,6 +498,12 @@ def _run_single_isolated_tank_interp(
             "reproduce_events": reproduce_events,
             "observed_profiles": sorted(observed_profiles),
             "final_cells": len(world.cells),
+            "peak_cells": int(peak_cells),
+            "final_profile_counts": _profile_counts(),
+            "cell_deaths": int(cell_deaths),
+            "hit_cell_cap": bool(hit_cell_cap),
+            "hit_bud_energy_limit": bool(hit_bud_energy_limit),
+            "max_abs_coord": float(max_abs_coord),
         }
 
     return {
@@ -411,6 +514,12 @@ def _run_single_isolated_tank_interp(
         "reproduce_events": reproduce_events,
         "observed_profiles": sorted(observed_profiles),
         "final_cells": len(world.cells),
+        "peak_cells": int(peak_cells),
+        "final_profile_counts": _profile_counts(),
+        "cell_deaths": int(cell_deaths),
+        "hit_cell_cap": bool(hit_cell_cap),
+        "hit_bud_energy_limit": bool(hit_bud_energy_limit),
+        "max_abs_coord": float(max_abs_coord),
     }
 
 

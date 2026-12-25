@@ -380,3 +380,148 @@ def test_step3c_suite_two_seed_smoke_provenance_and_plot(tmp_path: Path):
             assert cdata["interpreter_mutations_total"] == 0
         else:
             assert cdata["interpreter_mutations_total"] > 0
+
+
+def test_isolated_tank_opt_in_extensions_return_keys_deadline_and_bud_limit():
+    import time
+
+    from experiments.shared_lifecycle.interpreter_ecology_evolution import (
+        _evaluate_arm_on_window,
+        _run_single_isolated_tank_interp,
+    )
+    from simulation.shared_lifecycle import (
+        DeathConfig,
+        EnergyCostConfig,
+        ResourceGridConfig,
+        SeparationConfig,
+    )
+
+    founder = minimal_hinged_bending_founder_genome()
+    g_def = InterpreterGenome.default(raw_size=15, include_reproduce=True)
+    cfg = InterpreterEvolutionConfig(
+        evolution_steps=10,
+        seeds=(0,),
+        assay_steps=25,
+        assay_min_post_dev_steps=10,
+        assay_max_cells=16,
+    )
+
+    # 1. Reproducing founder with reproduce_min_energy=1e9 triggers agent_birth energy_limit
+    #    rejections every step, which MUST NOT set hit_bud_energy_limit=True.
+    tank_default = _run_single_isolated_tank_interp(
+        founder,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        separation_config=SeparationConfig(1.5, 0.0),
+        bond_energy_transfer_rate=0.0,
+    )
+    assert tank_default["status"] == "completed"
+    assert tank_default["peak_cells"] == 3
+    assert tank_default["final_cells"] == 3
+    assert tank_default["final_profile_counts"] == {0: 3, 1: 0, 2: 0}
+    assert tank_default["cell_deaths"] == 0
+    assert tank_default["hit_cell_cap"] is False
+    assert tank_default["hit_bud_energy_limit"] is False
+
+    # 2. Tight energy budget with bud_cost=10.0 causes bud energy_limit rejection -> True.
+    tank_bud_lim = _run_single_isolated_tank_interp(
+        founder,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        initial_energy=2.0,
+        energy_max=2.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.01,
+            contraction_cost_rate=0.0,
+            bend_cost_rate=0.0,
+            bud_cost=10.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=1e9,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=None),
+        bond_energy_transfer_rate=0.0,
+    )
+    assert tank_bud_lim["status"] == "completed"
+    assert tank_bud_lim["hit_bud_energy_limit"] is True
+    assert tank_bud_lim["peak_cells"] == 1
+
+    # 3. Custom fed resource_config + max_age tracks cell_deaths and custom energy_max.
+    fed_res = ResourceGridConfig(
+        width=9,
+        height=9,
+        cell_size=1.2,
+        capacity=4.5,
+        regen_per_interval=4.5,
+        max_intake_per_cell=1.5,
+        initial_fill=1.0,
+        diffusion_rate=0.0,
+    )
+    tank_fed = _run_single_isolated_tank_interp(
+        founder,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        resource_config=fed_res,
+        initial_energy=4.5,
+        energy_max=8.0,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.40,
+            contraction_cost_rate=0.10,
+            bend_cost_rate=0.10,
+            bud_cost=1.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=1e9,
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=10),
+        separation_config=SeparationConfig(1.5, 0.0),
+        bond_energy_transfer_rate=0.2,
+    )
+    assert tank_fed["cell_deaths"] >= 1
+    assert set(tank_fed["final_profile_counts"].keys()) == {0, 1, 2}
+
+    # 4. Expired deadline returns explicit timeout failure with all keys present.
+    tank_to = _run_single_isolated_tank_interp(
+        founder,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        deadline=time.monotonic() - 1.0,
+    )
+    assert tank_to["status"] == "failed"
+    assert tank_to["failure_reason"] == "timeout"
+    assert "peak_cells" in tank_to
+    assert "final_profile_counts" in tank_to
+    assert "hit_bud_energy_limit" in tank_to
+
+    # 5. Low reproduce_min_energy preserves unexpected_reproduce detection.
+    tank_rep = _run_single_isolated_tank_interp(
+        founder,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.025,
+            contraction_cost_rate=0.01,
+            bend_cost_rate=0.01,
+            bud_cost=1.0,
+            reproduce_cost=2.0,
+            reproduce_min_energy=4.0,
+        ),
+    )
+    assert tank_rep["reproduce_events"] > 0
+    eval_rep = _evaluate_arm_on_window(
+        {"rft": tank_rep, "iso": tank_rep}, t_settle_common=0, cfg=cfg
+    )
+    assert eval_rep["status"] == "unexpected_reproduce"

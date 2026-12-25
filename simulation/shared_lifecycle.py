@@ -1447,6 +1447,7 @@ class SharedLifecycleWorld(World):
         initial_energy: float = 63.0,
         energy_max: float | None = None,
         max_cells: int = 64,
+        max_control_intervals: int = 1000,
         resource_config: ResourceGridConfig | None = None,
         cost_config: EnergyCostConfig | None = None,
         death_config: DeathConfig | None = None,
@@ -1731,6 +1732,9 @@ class SharedLifecycleWorld(World):
         )
 
         self.max_cells = int(max_cells)
+        self.max_control_intervals = _require_positive_int(
+            max_control_intervals, "max_control_intervals"
+        )
         self._energy_max = max_energy
         self.tissue_bending = tissue_bending
         self.homogeneous_tissue = homogeneous_tissue
@@ -2971,9 +2975,9 @@ class SharedLifecycleWorld(World):
             raise ValueError("deadline must be a finite monotonic-clock time")
         if self.failed:
             raise RuntimeError("cannot continue a failed shared-lifecycle rollout")
-        if self.time >= 1000:
+        if self.time >= self.max_control_intervals:
             raise RuntimeError(
-                "the 1000-control-interval observation limit was reached"
+                f"the {self.max_control_intervals}-control-interval observation limit was reached"
             )
         self._external_forces = validate_external_forces(
             external_forces, (cell.id for cell in self.cells)

@@ -425,6 +425,30 @@ def _conservation_errors(world: SharedLifecycleWorld) -> tuple[float, float]:
     return max(max_res_err, cum_env_err), max(max_cell_err, cum_cell_err)
 
 
+def _validate_control_budget(
+    control_steps: int, max_control_intervals: int
+) -> tuple[int, int]:
+    if (
+        not isinstance(control_steps, Integral)
+        or isinstance(control_steps, bool)
+        or int(control_steps) < 1
+    ):
+        raise ValueError("control_steps must be a positive integer")
+    if (
+        not isinstance(max_control_intervals, Integral)
+        or isinstance(max_control_intervals, bool)
+        or int(max_control_intervals) < 1
+    ):
+        raise ValueError("max_control_intervals must be a positive integer")
+    steps_int = int(control_steps)
+    limit_int = int(max_control_intervals)
+    if steps_int > limit_int:
+        raise ValueError(
+            f"control_steps ({steps_int}) must be <= max_control_intervals ({limit_int})"
+        )
+    return steps_int, limit_int
+
+
 def _execute_world(
     *,
     genome: CPPNGenome,
@@ -439,6 +463,7 @@ def _execute_world(
     max_cells: int,
     control_steps: int,
     timeout_seconds: float,
+    max_control_intervals: int = 1000,
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
     profile_one_reproduce_enabled: bool | None = None,
@@ -462,6 +487,9 @@ def _execute_world(
     interpreter_slot_mutation_prob: float = 0.0,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
+    steps_int, limit_int = _validate_control_budget(
+        control_steps, max_control_intervals
+    )
     if not isinstance(tissue_bending, bool):
         raise ValueError("tissue_bending must be a boolean")
     if profile_one_reproduce_enabled is None:
@@ -501,6 +529,7 @@ def _execute_world(
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
+        max_control_intervals=limit_int,
         resource_config=resource_config,
         cost_config=cost_config,
         death_config=death_config,
@@ -544,7 +573,7 @@ def _execute_world(
     cum_structural_mutations = 0
 
     try:
-        for _ in range(control_steps):
+        for _ in range(steps_int):
             world.step(deadline=deadline)
             for ev in world.events[event_cursor:]:
                 ev_type = ev["event"]
@@ -774,6 +803,8 @@ def run_single_ecology(
     control_steps: int,
     timeout_seconds: float,
     out_dir: Path,
+    max_control_intervals: int = 1000,
+    compact_events: bool = False,
     verify_replay: bool = False,
     bond_energy_transfer_rate: float = 0.0,
     birth_profile: int | None = None,
@@ -800,6 +831,11 @@ def run_single_ecology(
     purpose: str | None = None,
 ) -> dict:
     """Execute one finite-ecology run, save artifacts, and verify conservation & replay."""
+    steps_int, limit_int = _validate_control_budget(
+        control_steps, max_control_intervals
+    )
+    if not isinstance(compact_events, bool):
+        raise ValueError("compact_events must be a boolean")
     if not isinstance(tissue_bending, bool):
         raise ValueError("tissue_bending must be a boolean")
     if profile_one_reproduce_enabled is None:
@@ -829,7 +865,8 @@ def run_single_ecology(
         "initial_energy": initial_energy,
         "energy_max": energy_max,
         "max_cells": max_cells,
-        "control_steps": control_steps,
+        "control_steps": steps_int,
+        "max_control_intervals": limit_int,
         "timeout_seconds": timeout_seconds,
         "bond_energy_transfer_rate": bond_energy_transfer_rate,
         "birth_profile": birth_profile,
@@ -859,7 +896,51 @@ def run_single_ecology(
     lineage = world.agent_lineage
     arrays = {col: np.asarray(vals, dtype=float) for col, vals in series.items()}
     write_metrics_csv_npz(out_path, arrays, header=tuple(series.keys()))
-    _write_json(out_path / "events.json", world.events)
+    if compact_events:
+        lifecycle_events = [
+            ev
+            for ev in world.events
+            if not (
+                ev.get("event") in ("bud", "agent_birth")
+                and ev.get("status") in ("reserved", "rejected")
+            )
+        ]
+        _write_json(out_path / "events_lifecycle.json", lifecycle_events)
+        event_counts = Counter(
+            (
+                str(ev.get("event", "")),
+                None if ev.get("status") is None else str(ev.get("status")),
+                None if ev.get("reason") is None else str(ev.get("reason")),
+            )
+            for ev in world.events
+        )
+        events_summary = {
+            "compact_events": True,
+            "events_file": "events_lifecycle.json",
+            "total_events": len(world.events),
+            "lifecycle_events": len(lifecycle_events),
+            "counts": [
+                {
+                    "event": ev_name,
+                    "status": status_val,
+                    "reason": reason_val,
+                    "count": int(cnt),
+                }
+                for (ev_name, status_val, reason_val), cnt in sorted(
+                    event_counts.items(),
+                    key=lambda item: (
+                        item[0][0],
+                        item[0][1] is not None,
+                        item[0][1] or "",
+                        item[0][2] is not None,
+                        item[0][2] or "",
+                    ),
+                )
+            ],
+        }
+        _write_json(out_path / "events_summary.json", events_summary)
+    else:
+        _write_json(out_path / "events.json", world.events)
     _write_json(out_path / "lineage.json", lineage)
     final_snap = world.snapshot()
     _write_json(out_path / "final_snapshot.json", final_snap)
@@ -954,6 +1035,10 @@ def run_single_ecology(
         metadata["interpreter_slot_mutation_prob"] = float(
             interpreter_slot_mutation_prob
         )
+    if limit_int != 1000:
+        metadata["max_control_intervals"] = limit_int
+    if compact_events:
+        metadata["compact_events"] = True
     _write_json(out_path / "metadata.json", metadata)
 
     max_res_err, max_cell_err = _conservation_errors(world)
@@ -970,8 +1055,12 @@ def run_single_ecology(
     # Wall-clock timeout is a non-deterministic operational interruption; do not
     # misclassify it as a determinism mismatch by replaying against it.
     replay_exact_match: bool | None = None
+    replay_elapsed: float | None = None
     if verify_replay and failure_reason != "timeout":
-        replay_world, _, replay_status, replay_reason, _ = _execute_world(**exec_kwargs)
+        replay_world, _, replay_status, replay_reason, replay_elapsed_raw = (
+            _execute_world(**exec_kwargs)
+        )
+        replay_elapsed = float(replay_elapsed_raw)
         if replay_reason == "timeout":
             replay_exact_match = None
         else:
@@ -1510,6 +1599,7 @@ def run_single_ecology(
         "max_resource_conservation_error": float(max_res_err),
         "max_cell_energy_conservation_error": float(max_cell_err),
         "replay_exact_match": replay_exact_match,
+        "replay_elapsed_seconds": replay_elapsed,
         "elapsed_seconds": float(elapsed),
         "out_dir": str(out_path),
     }
