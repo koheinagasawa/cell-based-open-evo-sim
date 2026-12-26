@@ -1237,6 +1237,82 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - パイロット保全: `outputs\multiniche_longrun_slice1_pilot_s0\` および並列・`95×95` 再検証 `outputs\multiniche_longrun_slice1_pilot_s0_recheck_w6\`。
   - テスト: `tests\test_shared_lifecycle.py`（opt-in `max_control_intervals`・`snapshot()` 非変更、`run_single_ecology` 長期通過・`compact_events` 完全一致・`replay_elapsed_seconds`）、`tests\test_interpreter_ecology.py`（`_run_single_isolated_tank_interp` 拡張・`hit_bud_energy_limit`・`deadline`、Step 3-C ゴールデン SHA-256 完全一致）、`tests\test_multiniche_longrun.py`（設定検証、operable スロット・直接／state 媒介センシング分離、27 座位 Hamming・厳密超幾何 rarefaction、Tank A/B 単体・`95×95` 端非接触・配線リセット・0 評価ペア不合格ゲート、3 条件スモーク・`--analyze-only`・改ざん拒否、`assay_workers=1` vs `2` 完全一致）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **889 passed, 1 skipped**（回帰なし）。
 
+---
+
+## 戦略 D 生態系トラック スライス 2: 能力連動維持コスト（`CapabilityCostConfig`）と自律生殖細胞・体細胞分化
+
+**状態:** 承認済み・完了（`outputs\capability_cost_slice2_v1`, `24/24` 全本検証通過・`acceptance.passed=True`；二層ハイブリッド戦略［戦略 D］生態系トラック第 2 スライス完了）  
+**問い:** Profile ID のハードコードではなく細胞が保持する能力（生殖・出芽・駆動能）から維持コストを算出する `CapabilityCostConfig`（純粋な能力連動維持のみ、`λ=0`）を共有生態系へ opt-in 導入したとき、(1) 均一維持コスト対照（始祖 `P0` 同額 `0.585`）および均質組織対照（`homogeneous_tissue=True`）と比べて、自律進化下で非幹細胞（`P1` 筋肉・`P2` 骨格）を含む生殖細胞–体細胞分化と結合介在エネルギー輸送が成立・維持されるか、(2) `InterpreterGenome` 共進化が分化ボディプランの形成・安定化に因果的寄与を持つか。  
+**証拠レベル:** 4 条件 × 6 seed × 2,000 区間（全 24 本完走＋全 24 本独立リプレイ完全一致＋毎区間／累計維持費会計検証）＋重複排除済み二重単離再発生アッセイ（Tank A 1,466 腕＋Tank B 1,466 腕＝計 2,932 腕、物理失敗 0 件）。**設計の誠実性・因果主張の境界:** (a) 能力重み `(0.12, 0.35, 0.05, 0.10)` および駆動項 `max_strain + max_bend_angle` は**設計者が選定した一様物理重み**であり、「恣意性ゼロ」とは主張しない（Profile ID 依存の排除と重みの較正選択は区別する）。(b) `uniform_coevolution` は始祖 `P0` と同額の `0.585` に合わせたため、非幹細胞（`P1=0.250, P2=0.170 <= 0.585`）が分化した後は実払いの細胞当たり維持費が `0.585` 未満へ低下し、**価格構造（能力別価格差）と実払総コスト水準の効果は部分的に交絡**する（全条件で実払維持費を明示報告する）。(c) 強 RFT 遊泳や OEE の証拠とはしない。
+
+### コア契約（`simulation\shared_lifecycle.py`・opt-in・後方互換）
+
+- **変更範囲:** コア変更は `simulation\shared_lifecycle.py` のみ（`ResourceGrid`, `experiments\shared_lifecycle\ecology.py`, `experiments\shared_lifecycle\interpreter_ecology_evolution.py` は無変更）。`SharedLifecycleWorld.snapshot()` は一切変更せず、既定 `EnergyCostConfig(capability_cost=None)` は Step 3-C ゴールデン SHA-256 ダイジェスト（`tests\test_interpreter_ecology.py`）および既存の `profile_maintenance_costs` 検証契約（`tests\test_bending_ecology.py`）とビット単位一致を維持する。
+- **`CapabilityCostConfig`（frozen dataclass）:** `base_maintenance=0.12`, `reproduce_maintenance=0.35`, `bud_maintenance=0.05`, `actuation_maintenance_rate=0.10`（全項目を非負有限実数で厳格検証）。`maintenance_for(preset: BendingTissuePreset, *, can_reproduce: bool, axial_only: bool = False) -> float` は、`preset.can_contract` 時に `actuation = max_strain + (0.0 if axial_only else max_bend_angle)`（非収縮時は `0.0`）を用い、次式で 1 区間当たり維持コストを算出する。
+  - 既定重み `(0.12, 0.35, 0.05, 0.10)` での厳密値: `P0 (stem) = 0.585`（`axial_only: 0.535`）、`P1 (muscle) = 0.250`（`0.155`）、`P2 (skeleton) = 0.170`（`0.170`）、`Homogeneous = 0.605`（`0.540`）。
+- **`EnergyCostConfig` 排他検証と `SharedLifecycleWorld.maintenance_cost_for_cell()`:**
+  - `EnergyCostConfig.capability_cost: CapabilityCostConfig | None = None` を追加。`capability_cost` 設定時は `profile_maintenance_costs is not None` および `maintenance_cost != 0.0` を明示 `ValueError` で拒否し、`EnergyCostConfig.maintenance_cost_for(profile)` 直接呼び出しも `ValueError` とする。
+  - `SharedLifecycleWorld.__init__` は `tissue_bending=False` かつ `cost_config.capability_cost is not None` を `ValueError` で拒否する。
+  - `SharedLifecycleWorld.maintenance_cost_for_cell(cell)` が `can_reproduce = "reproduce" in cell.interpreter.profiles[cell.profile].slot_defs` と `self.preset_for(cell)`・`self.axial_only` から維持費を算出し、`_reserve_spawn` および `_apply_metabolism` の**全 2 箇所**を置換した。
+
+### スライス 2 実験契約（`experiments\shared_lifecycle\capability_cost_evolution.py`）
+
+- **始祖・環境・物理・変異:** 始祖は `minimal_hinged_bending_founder_genome()`（`22 -> 15`）。単一資源 `9×9` アリーナ（`cell_size=1.2, capacity=5.0, regen_per_interval=0.40, max_intake_per_cell=1.5, initial_fill=1.0, diffusion_rate=0.05`；土壌肥沃度なし・副産物なし）。純線形 RFT 物理（`dt=0.005, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, spring_stiffness=10.0, repulsion_stiffness=200.0, max_strain=0.20, max_overlap=0.45, max_bond_ratio=2.2, max_speed=15.0, max_cells=128`；`repulsion_stiffness`/`max_overlap` は下記 Stage-0 パイロット事前較正により確定）。コスト・ライフサイクルは `contraction_cost_rate=0.10, bend_cost_rate=0.10, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0, E0=5.5, Emax=8.5, bond_energy_transfer_rate=0.25`, `DeathConfig(True, max_age=80, corpse_return_fraction=0.0)`, `SeparationConfig(1.5, 0.8)`。変異は `MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1)`, `StructuralMutationConfig(0.10, 0.10, max_hidden=12, max_connections=36, add_weight_range=1.0)`。
+- **4 条件 × 6 seed (`0..5`) × 2,000 区間（`timeout_seconds=300.0`、`tissue_bending=True, environment_sensing=True, bond_signaling=False, axial_only=False, profile_one_reproduce_enabled=False, save_final_genomes=True, compact_events=True, verify_replay=True` を全条件明示指定）:**
+  1. `capability_coevolution`: `CapabilityCostConfig(0.12, 0.35, 0.05, 0.10)`, `homogeneous_tissue=False`, `interpreter_slot_mutation_prob=0.005`
+  2. `uniform_coevolution`: 均一 `maintenance_cost=0.585`, `homogeneous_tissue=False`, `interpreter_slot_mutation_prob=0.005`
+  3. `capability_homogeneous`: `CapabilityCostConfig(...)`, `homogeneous_tissue=True`（全細胞 `0.605`）, `interpreter_slot_mutation_prob=0.005`
+  4. `capability_fixed_interpreter`: `CapabilityCostConfig(...)`, `homogeneous_tissue=False`, `interpreter_slot_mutation_prob=0.0`
+- **二重単離再発生アッセイ・5 区分ボディプラン・維持費会計検証:**
+  - **独立単一ソース腕ビルダーと分離キャッシュ鍵（`--assay-workers 6`, Windows Job Object 収容、親プロセス再計算ゼロを単体テスト検証）:** Tank A（無給餌 `E0=Emax=28.0`, RFT＋等方＋既定配線リセット、`assay_steps=120, assay_min_post_dev_steps=50, assay_max_cells=32`）は鍵 `(genome_hash, interpreter_hash, homogeneous_tissue, axial_only)`、Tank B（**条件別生態一致コスト** `replace(condition_cost, reproduce_min_energy=1e9)`、均一 `95×95` 給餌格子［端上限 `< 55.8`］、`E0=5.5, Emax=8.5, bond_energy_transfer_rate=0.25, max_age=None`）は鍵 `(genome_hash, interpreter_hash, homogeneous_tissue, axial_only, cost_config_hash)` で管理。
+  - **排他網羅 5 区分 `classify_body_plan`:** `all_stem`（`P0>0, P1=0, P2=0`）、`stem_plus_muscle`（`P0>0, P1>0, P2=0`）、`stem_plus_skeleton`（`P0>0, P1=0, P2>0`）、`three_tissue`（`P0>0, P1>0, P2>0`）、`stemless`（`P0=0, P1+P2>0`）。In-situ 最終生存全 Agent（`final_snapshot.json`）および Tank B 生存腕に適用し、非生存 Tank B 腕は `unclassified_by_status` へ計上して総数一致を検証する。
+  - **毎区間・累計維持費会計検証（`verify_maintenance_accounting`）:** `metrics.csv` の前区間 Profile 細胞数（`t=0` は `{0:1, 1:0, 2:0}`）から算出した理論請求額 `due_t` が毎区間 `-1e-9 <= due_t - maintenance_paid_t <= c_max * cell_deaths_t + 1e-9` を満たし、かつ累計 $\sum_t \text{due}_t$ が `final_snapshot["cumulative_balance"]["maintenance_due"]` と `<= 1e-9` で一致することを全ランに課す。
+  - **アッセイ失敗ポリシー（承認済み）:** `unexpected_reproduce > 0`・`assay_timeout_failures > 0`・非絶滅条件の `evaluated_pairs == 0`・Tank A 等方解析残差 `> 1e-9`・Tank B 端接触（`max_abs_coord >= 55.8`）はいずれも `acceptance.passed` を厳格不合格とする。単離タンク腕内の稀な非タイムアウト `PhysicsFailure` は理由別に明示集計し `ok` 統計から除外した上で透明報告する（全 seed 絶滅条件は `analytical_drift_status = "no_survivors"` として明示記録）。
+
+### Stage-0 3 条件パイロット事前較正と本番 24 本実行結果（`outputs\capability_cost_slice2_v1`）
+
+- **Stage-0 事前較正の経緯（保全済み）:**
+  1. **初回パイロット（`outputs\capability_cost_slice2_pilot_s0`, `repulsion_stiffness=100.0, max_overlap=0.35`, 3 条件 seed 0）:** `capability_coevolution`（`54.63s / replay 48.67s`, `46` cells [`27/7/12`], 実払維持費 `0.473`, Tank B 分化 `44.8%`）と `capability_homogeneous`（`38.04s / replay 42.82s`, `45` cells 全 P0）は全ゲートを通過した一方、`uniform_coevolution` seed 0 が区間 `1400/2000` で決定論的 `PhysicsFailure: overlap_limit`（独立リプレイ一致）により停止し、`pilot_gate.passed=False` で中断した。原因調査の結果、数値刻み誤差でも P2 硬骨格衝突でもなく、外部非接触（最寄り外部細胞 `1.43 > 1.0`）の同 Agent 内結合ペア `cell-001659`（P0 幹）–`cell-001677`（P1 筋）が、区間 `1399` での高速後方出芽（`v=[+2.253, +0.459]`）＋新ヒンジ曲げ／能動収縮により相対速度 `~2.7` で衝突し、軟球最大停止エネルギー $\frac{1}{2}\cdot 100\cdot 0.35^2 = 6.125$ を連続力学的に超過（`overlap=0.351863 > 0.35`）したためと特定した。
+  2. **承認済み事前較正（案 1）と再パイロット（`outputs\capability_cost_slice2_pilot_s0_rep200`, `repulsion_stiffness=200.0, max_overlap=0.45`）:** 停止エネルギー上限を $\frac{1}{2}\cdot 200\cdot 0.45^2 = 20.25$（$\sqrt{200}\cdot 0.005 \approx 0.071 \ll 1$）へ引き上げた再パイロットで **3/3 全完走・物理失敗 0・`pilot_gate.passed=True`・`acceptance.passed=True`**（本試行 `28.1–44.7s`・リプレイ `30.4–50.6s`・6 ワーカー解析 `43.83s`・単一腕最大 `1.11s`・24 本外挿総時間 `36.96 min <= 120 min`）を確認し、本番 24 本へ進んだ。
+- **本番実行コマンドと技術的検証:**
+  - `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.capability_cost_evolution --out-dir outputs\capability_cost_slice2_v1 --evolution-steps 2000 --timeout-seconds 300.0 --assay-workers 6`（本試行計 `784.2s`＋独立リプレイ計 `885.6s`＋6 ワーカー並列アッセイ `268.0s`［1,466 Tank A + 1,466 Tank B 腕、単一腕最大 `7.71s`］＝総実行時間 `32.61 分`、ディスク `374.6 MiB`）。
+  - **全 24/24 ラン検証通過（`acceptance.passed=True`）:** `completed`・`2000/2000` 区間・`replay_exact_match=True`・`non_stem_agent_births == 0`・維持費会計検証全件通過・保存誤差最大 `resource=2.08e-10 / cell=1.78e-10`（全件 $\le 10^{-9}$）。全 24 本および全 2,932 アッセイ腕で **`PhysicsFailure = 0`・`timeout = 0`・`unexpected_reproduce = 0`**。全 4 条件で Tank A 等方 2D 解析解残差ゲート通過（計 `795` `ok` ペア、最大残差 `4.88e-15`）、Tank B 端非接触（最大 `32.60 < 55.8`）。`max_cells=128`・`max_hidden=12`・`max_connections=36` 到達率は全条件中央値 `0.0%`（`structural_attempts_blocked` は 23/24 本で `0`、最大 `2`）。
+
+#### 条件別結果（per-seed 中央値［IQR］、`outputs\capability_cost_slice2_v1`, verified 24/24）
+
+| 指標 | `capability_coevolution` (生存 5/6) | `uniform_coevolution` (生存 4/6) | `capability_homogeneous` (生存 6/6) | `capability_fixed_interpreter` (生存 5/6) |
+|---|---|---|---|---|
+| 生存数 / 早期絶滅 seed (区間) | 5/6 (s1: t=452) | 4/6 (s2: t=338, s3: t=623) | **6/6** (なし) | 5/6 (s0: t=348) |
+| 実払維持費 / cell-interval (n=6) | **0.484** [0.035] | 0.581 [0.001] | 0.600 [0.000] | 0.513 [0.037] |
+| 出生数 / `buds` (n=6) | 2,044.5 [217.5] / **705.0** [534.5] | 1,834.0 [1,546.5] / 392.5 [424.3] | 1,980.0 [339.5] / 499.5 [94.3] | **2,089.5** [506.5] / 455.0 [207.5] |
+| 非幹細胞稼働区間数 (/2000, n=6) | **1,950.5** [151.8] | 1,390.0 [692.3] | 0.0 [0.0] | 1,595.0 [576.3] |
+| 最終非幹細胞割合（生存 seed） | **0.190** [0.130] (5/5 > 0) | 0.072 [0.056] (3/4 > 0) | 0.000 [0.000] | 0.127 [0.451] (3/5 > 0, max 0.509) |
+| 累計結合エネルギー輸送 (n=6) | **3,839.3** [2,691.2] | 904.7 [1,190.4] | 1,300.8 [179.9] | 2,454.7 [1,232.7] |
+| In-situ 分化 Agent 率（生存 seed） | **0.171** [0.131] | 0.039 [0.048] | 0.000 [0.000] | 0.080 [0.182] |
+| In-situ 5 区分合計 (`stem`/`+P1`/`+P2`/`3t`/`less`) | `182 / 12 / 5 / 1 / 8` (208) | `155 / 2 / 1 / 0 / 4` (162) | `262 / 0 / 0 / 0 / 0` (262) | `177 / 9 / 1 / 0 / 15` (202) |
+| Tank B 分化 Agent 率（生存 seed） | **0.195** [0.072] | 0.046 [0.032] | 0.000 [0.000] | 0.080 [0.212] |
+| Tank B 5 区分重み合計 (`stem`/`+P1`/`+P2`/`3t`/`less`) | `176 / 20 / 12 / 0 / 0` (208) | `153 / 6 / 2 / 1 / 0` (162) | `262 / 0 / 0 / 0 / 0` (262) | `175 / 19 / 8 / 0 / 0` (202) |
+| Tank B `dev_cells` (`P0 / P1 / P2`) | 1.34 [0.65] (1.04 / **0.13** / 0.04) | 1.23 [0.43] (1.05 / 0.05 / 0.03) | 1.15 [0.80] (1.15 / 0 / 0) | **1.94** [0.35] (1.00 / 0.04 / **0.14**) |
+| Tank B `Δdev_cells` / `Δnon_stem`（配線リセット） | -0.10 [0.37] / 0.00 [0.11] (max +1.43) | 0.00 [0.07] / 0.00 [0.03] | 0.00 [0.00] / 0.00 [0.00] | 0.00 / 0.00 |
+| Rarefied Genomes / Interps (`k=10`) | 10.00 / 5.43 [0.52] | 10.00 / **6.26** [0.90] | 10.00 / 5.58 [0.60] | 10.00 / 1.00 [0.00] |
+| 27 座位 Hamming (`within` / `between_plans`) | 2.76 [1.46] / 2.62 [1.98] | 2.01 [0.38] / 1.88 [0.64] | 2.95 [0.16] / N/A | 0.00 / 0.00 |
+| Operable Env `{18..20}`（med.） / 動的 `bend` 率 | **0.341** / **0.927** | 0.250 / 0.592 | 0.000 / 0.107 | 0.029 / 0.000 |
+| Tank A 生 `rft_disp` 中央値 / 最大（純 `rft-iso` 最大） | 0.0017 / 0.0403 (+0.0189) | 0.0000 / 0.0151 | 0.0000 / 0.1699 | 0.0004 / 0.0704 (**+0.0704**) |
+
+- **観察（事実）:**
+  - **能力連動コストによる自律生殖細胞–体細胞分化の増大と一貫性:** `capability_coevolution` は生存 5/5 全 seed で最終時点まで非幹細胞を維持し（稼働区間中央値 `1,950.5/2,000`、最終非幹割合中央値 `19.0%`、In-situ 分化率 `17.1%`、Tank B 分化率 `19.5%`［IQR `7.2%`］）、均一対照 `uniform_coevolution`（In-situ `3.9%`、Tank B `4.6%`［IQR `3.2%`］）の **`4.2` 倍**、`capability_homogeneous`（`0.0%`）との対比を明確に示した。実払維持費中央値は `capability_coevolution` `0.484`・`capability_fixed_interpreter` `0.513` へ低下したのに対し、`uniform_coevolution` は `0.581`、`capability_homogeneous` は `0.600` に留まった。
+  - **体細胞→生殖細胞の結合エネルギー輸送の急増:** 累計結合エネルギー輸送は `capability_coevolution` が中央値 **`3,839.3`**（`uniform_coevolution` `904.7` の `4.2` 倍、`capability_homogeneous` `1,300.8` の `3.0` 倍、`capability_fixed_interpreter` `2,454.7`）に達し、低維持費の非幹細胞（`P2` 骨格・`P1` 筋肉）が周囲資源を吸収して `P0` 幹細胞へ輸送する分業体制（Tank B で最大 `{P0:1, P2:31}` の 32 細胞骨格採餌コロニーが `capability_coevolution/seed_2`・`capability_fixed_interpreter/seed_4,5` 等で複数発生）が確認された。
+  - **`InterpreterGenome` 共進化の役割と個体レベル因果:** `capability_fixed_interpreter` も 3/5 生存 seed で強い非幹分化に到達した（seed 3: 最終 `P1=21`・Tank B 分化率 `45.7%`、seed 5: 最終 `P2=27`・Tank B `dev_cells=4.91`）一方、残り 2 seed（s1, s2）は `0.0%` へ退行して seed 間分散が極めて大きかった（Tank B 分化率 IQR `21.2%` vs `capability_coevolution` の `7.2%`）。Tank B 対照配線リセットでは計 **17 ペア**で `Δnon_stem_cells != 0` の直接因果が観測され、特に `capability_coevolution/seed_2` の 2 ペアでは進化配線（`P0.child_profile_logits`, `P2.bud` 再配線）が `{P0:1, P2:31}` を生成するのに対し既定配線へ戻すと `{P0:1, P2:2}` へ崩壊する **`Δnon_stem_cells = +29`**、また `seed_3` の 3 ペアでは全幹 `{P0:5..6}` から `{P0:1, P2:2}` への転換（`Δnon_stem=+2, Δdev_cells=-2..-3`）を確認した。一方、生存 Agent の約 `80%` は依然 `all_stem` であるため集団全体の中央値 `Δnon_stem` は `0.00` であり、`hamming_between_body_plans`（`2.62`）と `hamming_within_same_body_plan`（`2.75`）の乖離は生じなかった。
+  - **推進と生存マージン:** Tank A `795` `ok` ペア中で強 RFT 遊泳（`>0.30`）は **0 件**（純 `rft - iso` 最大 `+0.0704`、`capability_fixed_interpreter/seed_1` の 4 細胞 2 ヒンジ全幹個体）。また 4/24 本で区間 `338–623` に早期絶滅が発生した（`capability_homogeneous` のみ 6/6 生存）。
+- **解釈（観察との分離）と限界:**
+  - **能力連動コストの有効性と交絡の明示:** 本結果は、Profile ID ハードコードなしに能力由来維持コストを課すだけで、スライス 1 では低迷していた非幹細胞分化と体細胞→生殖細胞エネルギー輸送が自律進化で再現性高く立ち上がることを示す。ただし、`uniform_coevolution` が始祖 `P0` 水準（`0.585`）に固定されているため、非幹分化によって実払維持費が `0.484–0.513` へ下がった効果（総コスト軽減）と純粋な相対価格差（能力別単価）の効果は本 4 条件では部分的に交絡している。
+  - **重みの設計依存と将来方向:** `(0.12, 0.35, 0.05, 0.10)` および `max_strain + max_bend_angle` は設計者選定の一様物理重みであり、重み感度や有限細胞容量の連続配分シンプレックス表現（将来 TODO）は未検証である。また、現行の均一単一資源アリーナでは約 `80%` の個体が依然 `all_stem`（1 細胞または小型鎖）に留まり、`three_tissue`（P0+P1+P2 共存）は In-situ 1 件・Tank B 1 件と極めて稀である。より明確な 3 組織分業や複数生活史の共存を促すには、次段（スライス 3）で Field・物理反発力媒介の間接相互作用を導入する必要がある。
+- **成果物と検証:**
+  - 本番 `outputs\capability_cost_slice2_v1\`: `suite_manifest.json`、`suite_summary.json`、`developmental_assays.json`、`capability_cost_comparison.png`（4 パネル比較図・視覚確認済み）、`README.md`、全 24 ラン（`runs/<condition>/seed_<k>/`：`run_record.json`, `events_lifecycle.json`, `events_summary.json`, `metrics.csv/npz`, `lineage.json`, `final_snapshot.json`, `final_genomes.json`, `metadata.json`, `developmental_assay.json`）。
+  - パイロット保全: 初回停止記録 `outputs\capability_cost_slice2_pilot_s0\` および事前較正後通過記録 `outputs\capability_cost_slice2_pilot_s0_rep200\`。
+  - テスト: `tests\test_shared_lifecycle.py`（`CapabilityCostConfig` 入力検証・4 プリセット×`axial_only` 8 値厳密検証、`EnergyCostConfig` 排他検証・`tissue_bending=False` 拒否、`[P0, P1, P2]`／均質／`axial_only` の細胞別エネルギー減少厳密検証、`_reserve_spawn` 境界検証）、`tests\test_capability_cost_evolution.py`（既定設定・`to_dict/from_dict`、5 区分 `classify_body_plan` と絶滅 Tank B 腕集計、Tank B 生殖ゼロ・均質対照・コストハッシュ分離、`verify_maintenance_accounting` 実ロールアウト通過および改ざん 3 種拒否、アッセイ失敗ポリシー 6 境界、4 条件×2 seed×40 区間スモーク・`--analyze-only`・`assay_workers=1` vs `2` 完全一致＋親プロセス再計算ゼロ検証・タイムアウト失敗・3 条件パイロットゲート検証）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **900 passed, 1 skipped**（回帰なし）。
+
+
 
 
 

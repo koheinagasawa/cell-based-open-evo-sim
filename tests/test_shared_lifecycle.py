@@ -5239,6 +5239,287 @@ def test_run_single_ecology_compact_events_parity_and_filtering(tmp_path):
     ) == json.loads((compact_dir / "final_genomes.json").read_text(encoding="utf-8"))
 
 
+def _make_18_to_15_bending_genome(
+    *,
+    bud_gate: float = 0.0,
+    bud_direction: tuple[float, float] = (1.0, 0.0),
+    contraction: float = 0.0,
+    reproduce_gate: float = 0.0,
+    reproduce_direction: tuple[float, float] = (0.0, 1.0),
+    logits: tuple[float, float, float] = (1.0, 0.0, 0.0),
+    bend: float = 0.0,
+) -> CPPNGenome:
+    biases = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        bud_gate,
+        bud_direction[0],
+        bud_direction[1],
+        contraction,
+        reproduce_gate,
+        reproduce_direction[0],
+        reproduce_direction[1],
+        logits[0],
+        logits[1],
+        logits[2],
+        bend,
+    ]
+    nodes = tuple(NodeGene(18 + i, "identity", b) for i, b in enumerate(biases))
+    return CPPNGenome(18, 15, nodes, (), tuple(range(18, 33)))
+
+
+def test_capability_cost_config_validation_and_preset_values():
+    from simulation.bending_organism import (
+        BENDING_HOMOGENEOUS_PRESET,
+        BENDING_TISSUE_PRESETS,
+    )
+    from simulation.shared_lifecycle import CapabilityCostConfig
+
+    cap = CapabilityCostConfig()
+    assert cap.base_maintenance == pytest.approx(0.12)
+    assert cap.reproduce_maintenance == pytest.approx(0.35)
+    assert cap.bud_maintenance == pytest.approx(0.05)
+    assert cap.actuation_maintenance_rate == pytest.approx(0.10)
+
+    # Exact 4-preset x axial_only=(False, True) values.
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[0], can_reproduce=True, axial_only=False
+    ) == pytest.approx(0.585, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[0], can_reproduce=True, axial_only=True
+    ) == pytest.approx(0.535, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[1], can_reproduce=False, axial_only=False
+    ) == pytest.approx(0.250, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[1], can_reproduce=False, axial_only=True
+    ) == pytest.approx(0.155, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[2], can_reproduce=False, axial_only=False
+    ) == pytest.approx(0.170, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_TISSUE_PRESETS[2], can_reproduce=False, axial_only=True
+    ) == pytest.approx(0.170, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_HOMOGENEOUS_PRESET, can_reproduce=True, axial_only=False
+    ) == pytest.approx(0.605, abs=1e-12)
+    assert cap.maintenance_for(
+        BENDING_HOMOGENEOUS_PRESET, can_reproduce=True, axial_only=True
+    ) == pytest.approx(0.540, abs=1e-12)
+
+    # Invalid constructor values.
+    for field in (
+        "base_maintenance",
+        "reproduce_maintenance",
+        "bud_maintenance",
+        "actuation_maintenance_rate",
+    ):
+        for bad in (-0.01, float("nan"), float("inf"), True, False, "0.1"):
+            with pytest.raises(ValueError, match=field):
+                CapabilityCostConfig(**{field: bad})
+
+    # Invalid maintenance_for inputs.
+    with pytest.raises(ValueError, match="BendingTissuePreset"):
+        cap.maintenance_for("not_a_preset", can_reproduce=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="can_reproduce"):
+        cap.maintenance_for(
+            BENDING_TISSUE_PRESETS[0], can_reproduce=1  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="axial_only"):
+        cap.maintenance_for(
+            BENDING_TISSUE_PRESETS[0],
+            can_reproduce=True,
+            axial_only=0,  # type: ignore[arg-type]
+        )
+
+
+def test_energy_cost_config_capability_cost_exclusions_and_world_guard():
+    from simulation.shared_lifecycle import CapabilityCostConfig
+
+    cap = CapabilityCostConfig()
+
+    with pytest.raises(ValueError, match="capability_cost"):
+        EnergyCostConfig(capability_cost="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="profile_maintenance_costs"):
+        EnergyCostConfig(
+            maintenance_cost=0.0,
+            profile_maintenance_costs={0: 0.4},
+            capability_cost=cap,
+        )
+    with pytest.raises(
+        ValueError, match="maintenance_cost must be 0.0 when capability_cost is set"
+    ):
+        EnergyCostConfig(maintenance_cost=0.1, capability_cost=cap)
+
+    cfg = EnergyCostConfig(maintenance_cost=0.0, capability_cost=cap)
+    with pytest.raises(
+        ValueError,
+        match="use SharedLifecycleWorld.maintenance_cost_for_cell\\(\\) when capability_cost is set",
+    ):
+        cfg.maintenance_cost_for(0)
+
+    g11 = make_lifecycle_genome()
+    with pytest.raises(
+        ValueError, match="cost_config.capability_cost requires tissue_bending=True"
+    ):
+        SharedLifecycleWorld(g11, tissue_bending=False, cost_config=cfg)
+
+
+def test_capability_cost_per_cell_energy_drop_and_axial_homogeneous_modes():
+    from simulation.shared_lifecycle import CapabilityCostConfig
+
+    cap = CapabilityCostConfig()
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.0,
+        capability_cost=cap,
+        contraction_cost_rate=0.0,
+        bend_cost_rate=0.0,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+
+    def _run_mixed_agent(*, axial_only: bool) -> dict[int, float]:
+        g_muscle = _make_18_to_15_bending_genome(
+            bud_gate=1.0, bud_direction=(1.0, 0.0), logits=(0.0, 1.0, 0.0)
+        )
+        world = SharedLifecycleWorld(
+            g_muscle,
+            seed=3,
+            initial_energy=20.0,
+            energy_max=20.0,
+            tissue_bending=True,
+            axial_only=axial_only,
+            resource_config=None,
+            cost_config=cost_cfg,
+            bond_energy_transfer_rate=0.0,
+        )
+        # Step 1: seed (P0) buds P1 (muscle).
+        world.step()
+        assert [c.profile for c in world.cells] == [0, 1]
+
+        # Step 2: seed (P0) buds P2 (skeleton); P1 cannot bud.
+        g_skel = _make_18_to_15_bending_genome(
+            bud_gate=1.0, bud_direction=(-1.0, 0.0), logits=(0.0, 0.0, 1.0)
+        )
+        world.root_agent.genome = g_skel
+        for cell in world.cells:
+            cell.genome = g_skel
+        world.step()
+        assert [c.profile for c in world.cells] == [0, 1, 2]
+
+        # Step 3: quiet genome -> measure exact per-cell maintenance drop.
+        quiet = _make_18_to_15_bending_genome()
+        world.root_agent.genome = quiet
+        for cell in world.cells:
+            cell.genome = quiet
+        before = {cell.profile: float(cell.energy) for cell in world.cells}
+        world.step()
+        drops = {cell.profile: before[cell.profile] - float(cell.energy) for cell in world.cells}
+        assert world.balance_history[-1]["maintenance_due"] == pytest.approx(
+            sum(drops.values()), abs=1e-12
+        )
+        assert world.balance_history[-1]["maintenance_paid"] == pytest.approx(
+            sum(drops.values()), abs=1e-12
+        )
+        assert_balance_conservation(world)
+        return drops
+
+    drops_3d = _run_mixed_agent(axial_only=False)
+    assert drops_3d[0] == pytest.approx(0.585, abs=1e-12)
+    assert drops_3d[1] == pytest.approx(0.250, abs=1e-12)
+    assert drops_3d[2] == pytest.approx(0.170, abs=1e-12)
+
+    drops_axial = _run_mixed_agent(axial_only=True)
+    assert drops_axial[0] == pytest.approx(0.535, abs=1e-12)
+    assert drops_axial[1] == pytest.approx(0.155, abs=1e-12)
+    assert drops_axial[2] == pytest.approx(0.170, abs=1e-12)
+
+    # Homogeneous tissue mode (axial_only=False -> 0.605; axial_only=True -> 0.540).
+    for axial_flag, expected_drop in ((False, 0.605), (True, 0.540)):
+        g_bud = _make_18_to_15_bending_genome(
+            bud_gate=1.0, bud_direction=(1.0, 0.0), logits=(0.0, 1.0, 0.0)
+        )
+        world = SharedLifecycleWorld(
+            g_bud,
+            seed=5,
+            initial_energy=20.0,
+            energy_max=20.0,
+            tissue_bending=True,
+            homogeneous_tissue=True,
+            axial_only=axial_flag,
+            resource_config=None,
+            cost_config=cost_cfg,
+            bond_energy_transfer_rate=0.0,
+        )
+        world.step()
+        assert [c.profile for c in world.cells] == [0, 0]
+        quiet = _make_18_to_15_bending_genome()
+        world.root_agent.genome = quiet
+        for cell in world.cells:
+            cell.genome = quiet
+        before = [float(cell.energy) for cell in world.cells]
+        world.step()
+        for prev_e, cell in zip(before, world.cells):
+            assert prev_e - float(cell.energy) == pytest.approx(expected_drop, abs=1e-12)
+        assert_balance_conservation(world)
+
+
+def test_capability_cost_reserve_spawn_boundary_uses_cell_maintenance():
+    from simulation.shared_lifecycle import CapabilityCostConfig
+
+    cap = CapabilityCostConfig()
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.0,
+        capability_cost=cap,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    g_repro = _make_18_to_15_bending_genome(
+        reproduce_gate=1.0, reproduce_direction=(0.0, 1.0)
+    )
+
+    # Just below threshold: 4.0 + 0.5 * 0.585 = 4.2925 -> after 0.585 maint, 3.7075 < 4.0.
+    w_reject = SharedLifecycleWorld(
+        g_repro.copy(),
+        seed=0,
+        initial_energy=4.0 + 0.5 * 0.585,
+        energy_max=10.0,
+        tissue_bending=True,
+        resource_config=None,
+        cost_config=cost_cfg,
+        bond_energy_transfer_rate=0.0,
+    )
+    w_reject.step()
+    rejected = events_by(w_reject, "agent_birth", "rejected")
+    reserved = events_by(w_reject, "agent_birth", "reserved")
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "energy_limit"
+    assert len(reserved) == 0
+    assert len(w_reject.agents) == 1
+    assert_balance_conservation(w_reject)
+
+    # Just above threshold: 4.0 + 0.585 + 0.001 -> after 0.585 maint, 4.001 >= 4.0 -> born.
+    w_allow = SharedLifecycleWorld(
+        g_repro.copy(),
+        seed=0,
+        initial_energy=4.0 + 0.585 + 0.001,
+        energy_max=10.0,
+        tissue_bending=True,
+        resource_config=None,
+        cost_config=cost_cfg,
+        bond_energy_transfer_rate=0.0,
+    )
+    w_allow.step()
+    assert len(events_by(w_allow, "agent_birth", "reserved")) == 1
+    assert len(events_by(w_allow, "agent_birth", "born")) == 1
+    assert len(w_allow.agents) == 2
+    assert_balance_conservation(w_allow)
+
+
+
 
 
 

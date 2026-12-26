@@ -891,6 +891,52 @@ class ResourceGrid:
 
 
 @dataclass(frozen=True)
+class CapabilityCostConfig:
+    """Capability-derived per-cell maintenance cost (no hard-coded profile IDs)."""
+
+    base_maintenance: float = 0.12
+    reproduce_maintenance: float = 0.35
+    bud_maintenance: float = 0.05
+    actuation_maintenance_rate: float = 0.10
+
+    def __post_init__(self) -> None:
+        for name in (
+            "base_maintenance",
+            "reproduce_maintenance",
+            "bud_maintenance",
+            "actuation_maintenance_rate",
+        ):
+            object.__setattr__(
+                self, name, _require_finite_real(getattr(self, name), name)
+            )
+
+    def maintenance_for(
+        self,
+        preset: BendingTissuePreset,
+        *,
+        can_reproduce: bool,
+        axial_only: bool = False,
+    ) -> float:
+        if not isinstance(preset, BendingTissuePreset):
+            raise ValueError("preset must be a BendingTissuePreset")
+        if not isinstance(can_reproduce, bool):
+            raise ValueError("can_reproduce must be a boolean")
+        if not isinstance(axial_only, bool):
+            raise ValueError("axial_only must be a boolean")
+        if preset.can_contract:
+            bend_term = 0.0 if axial_only else float(preset.max_bend_angle)
+            actuation = float(preset.max_strain) + bend_term
+        else:
+            actuation = 0.0
+        return float(
+            self.base_maintenance
+            + (self.reproduce_maintenance if can_reproduce else 0.0)
+            + (self.bud_maintenance if preset.can_bud else 0.0)
+            + self.actuation_maintenance_rate * actuation
+        )
+
+
+@dataclass(frozen=True)
 class EnergyCostConfig:
     """Explicit energy costs for maintenance, contraction, bending, budding, and reproduction."""
 
@@ -903,6 +949,7 @@ class EnergyCostConfig:
     profile_maintenance_costs: (
         Mapping[int, float] | Sequence[tuple[int, float]] | None
     ) = None
+    capability_cost: CapabilityCostConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -978,8 +1025,25 @@ class EnergyCostConfig:
                 "profile_maintenance_costs",
                 tuple(sorted(normalized.items())),
             )
+        if self.capability_cost is not None:
+            if not isinstance(self.capability_cost, CapabilityCostConfig):
+                raise ValueError(
+                    "capability_cost must be a CapabilityCostConfig or None"
+                )
+            if self.profile_maintenance_costs is not None:
+                raise ValueError(
+                    "capability_cost and profile_maintenance_costs cannot both be set"
+                )
+            if self.maintenance_cost != 0.0:
+                raise ValueError(
+                    "maintenance_cost must be 0.0 when capability_cost is set"
+                )
 
     def maintenance_cost_for(self, profile: int) -> float:
+        if self.capability_cost is not None:
+            raise ValueError(
+                "use SharedLifecycleWorld.maintenance_cost_for_cell() when capability_cost is set"
+            )
         if self.profile_maintenance_costs is not None:
             for key, cost in self.profile_maintenance_costs:
                 if key == profile:
@@ -1496,6 +1560,13 @@ class SharedLifecycleWorld(World):
                 raise ValueError(
                     "cost_config.bend_cost_rate > 0 requires tissue_bending=True"
                 )
+            if (
+                isinstance(cost_config, EnergyCostConfig)
+                and cost_config.capability_cost is not None
+            ):
+                raise ValueError(
+                    "cost_config.capability_cost requires tissue_bending=True"
+                )
         else:
             if resolved_profile_one_reproduce:
                 raise ValueError(
@@ -1889,6 +1960,20 @@ class SharedLifecycleWorld(World):
             return BENDING_HOMOGENEOUS_PRESET
         return BENDING_TISSUE_PRESETS[int(cell.profile)]
 
+    def maintenance_cost_for_cell(self, cell: _LifecycleCell) -> float:
+        """Return per-interval maintenance cost due for a cell."""
+        cap_cfg = self.cost_config.capability_cost
+        if cap_cfg is not None:
+            can_reproduce = (
+                "reproduce" in cell.interpreter.profiles[cell.profile].slot_defs
+            )
+            return cap_cfg.maintenance_for(
+                self.preset_for(cell),
+                can_reproduce=can_reproduce,
+                axial_only=self.axial_only,
+            )
+        return self.cost_config.maintenance_cost_for(cell.profile)
+
     @property
     def last_physics_hinge_count(self) -> int:
         return self._last_physics_hinge_count
@@ -2180,8 +2265,8 @@ class SharedLifecycleWorld(World):
             )
         else:
             max_after_transfer = max_after_intake
-        max_possible_energy = max_after_transfer - self.cost_config.maintenance_cost_for(
-            parent.profile
+        max_possible_energy = max_after_transfer - self.maintenance_cost_for_cell(
+            parent
         )
         reason = None
         if kind == "bud" and self.tissue_bending and not self.preset_for(parent).can_bud:
@@ -2526,7 +2611,7 @@ class SharedLifecycleWorld(World):
         action_rate = self.cost_config.contraction_cost_rate
         bend_rate = self.cost_config.bend_cost_rate
         for cell in self.cells:
-            maint_due = self.cost_config.maintenance_cost_for(cell.profile)
+            maint_due = self.maintenance_cost_for_cell(cell)
             energy = float(cell.energy)
             maint_paid = min(energy, maint_due)
             maint_shortfall = maint_due - maint_paid
