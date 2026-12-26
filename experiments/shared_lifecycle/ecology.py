@@ -33,6 +33,7 @@ from simulation.cppn import (
 from simulation.interpreter_genome import InterpreterGenome
 from simulation.physics.inertial import InertialPhysicsConfig, PhysicsFailure
 from simulation.shared_lifecycle import (
+    BYPRODUCT_SENSING_INPUT_IDS,
     SENSING_INPUT_IDS,
     SIGNAL_INPUT_IDS,
     DeathConfig,
@@ -473,6 +474,8 @@ def _execute_world(
     zero_environment_inputs: bool = False,
     bond_signaling: bool = False,
     zero_bond_signals: bool = False,
+    byproduct_sensing: bool = False,
+    zero_byproduct_inputs: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
     tissue_bending: bool = False,
@@ -526,6 +529,8 @@ def _execute_world(
         zero_environment_inputs=zero_environment_inputs,
         bond_signaling=bond_signaling,
         zero_bond_signals=zero_bond_signals,
+        byproduct_sensing=byproduct_sensing,
+        zero_byproduct_inputs=zero_byproduct_inputs,
         initial_energy=initial_energy,
         energy_max=energy_max,
         max_cells=max_cells,
@@ -815,6 +820,8 @@ def run_single_ecology(
     zero_environment_inputs: bool = False,
     bond_signaling: bool = False,
     zero_bond_signals: bool = False,
+    byproduct_sensing: bool = False,
+    zero_byproduct_inputs: bool = False,
     physics_config: InertialPhysicsConfig | None = None,
     drive_off: bool = False,
     tissue_bending: bool = False,
@@ -877,6 +884,8 @@ def run_single_ecology(
         "zero_environment_inputs": zero_environment_inputs,
         "bond_signaling": bond_signaling,
         "zero_bond_signals": zero_bond_signals,
+        "byproduct_sensing": byproduct_sensing,
+        "zero_byproduct_inputs": zero_byproduct_inputs,
         "physics_config": physics_config,
         "drive_off": drive_off,
         "tissue_bending": tissue_bending,
@@ -1039,6 +1048,9 @@ def run_single_ecology(
         metadata["max_control_intervals"] = limit_int
     if compact_events:
         metadata["compact_events"] = True
+    if byproduct_sensing:
+        metadata["byproduct_sensing"] = True
+        metadata["zero_byproduct_inputs"] = bool(zero_byproduct_inputs)
     _write_json(out_path / "metadata.json", metadata)
 
     max_res_err, max_cell_err = _conservation_errors(world)
@@ -1680,6 +1692,39 @@ def run_single_ecology(
                 ),
                 "final_mutated_interpreter_agents": sum(
                     1 for d in final_diff_loci if d > 0
+                ),
+            }
+        )
+    if byproduct_sensing:
+        byproduct_edge_counts = [
+            sum(
+                1
+                for e in a.genome.connections
+                if e.source in BYPRODUCT_SENSING_INPUT_IDS
+            )
+            for a in world.agents.values()
+        ]
+        summary.update(
+            {
+                "byproduct_sensing": True,
+                "zero_byproduct_inputs": bool(zero_byproduct_inputs),
+                "final_byproduct_edge_agents": sum(
+                    1 for c in byproduct_edge_counts if c > 0
+                ),
+                "final_mean_byproduct_edges": (
+                    float(sum(byproduct_edge_counts) / len(byproduct_edge_counts))
+                    if byproduct_edge_counts
+                    else 0.0
+                ),
+                "total_byproduct_edge_births": sum(
+                    1
+                    for ev in agent_birth_events
+                    if isinstance(ev.get("structural_mutation"), dict)
+                    and ev["structural_mutation"].get("applied")
+                    and ev["structural_mutation"].get("operation") == "add"
+                    and isinstance(ev["structural_mutation"].get("change"), dict)
+                    and ev["structural_mutation"]["change"].get("source")
+                    in BYPRODUCT_SENSING_INPUT_IDS
                 ),
             }
         )

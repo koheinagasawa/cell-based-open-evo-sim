@@ -76,6 +76,8 @@ from simulation.cppn import (
 from simulation.interpreter_genome import InterpreterGenome
 from simulation.physics.inertial import InertialPhysicsConfig
 from simulation.shared_lifecycle import (
+    BYPRODUCT_INPUT_SIZE,
+    BYPRODUCT_SENSING_INPUT_IDS,
     ByproductConfig,
     DeathConfig,
     EnergyCostConfig,
@@ -92,6 +94,7 @@ _DEFAULT_INTERP_HASH = _DEFAULT_INTERP_15.canonical_hash()
 _ALL_INPUT_IDS: frozenset[int] = frozenset(range(0, 22))
 _ENV_SENSING_INPUT_IDS: frozenset[int] = frozenset({18, 19, 20})
 _ENERGY_INPUT_IDS: frozenset[int] = frozenset({21})
+_BYPRODUCT_SENSING_INPUT_IDS: frozenset[int] = frozenset(BYPRODUCT_SENSING_INPUT_IDS)
 _TUPLE_SLOTS: frozenset[str] = frozenset({"bud", "reproduce", "child_profile_logits"})
 _ASSAY_STATUSES: tuple[str, ...] = (
     "ok",
@@ -508,6 +511,9 @@ def audit_operable_sensing_and_wiring(
     internal normalized energy {21}, and supports restricting to Tank-B observed_profiles.
     """
     base = audit_interpreted_wiring(genome_dict, interpreter_genome_dict)
+    input_size = int(genome_dict["input_size"])
+    all_input_ids = frozenset(range(0, input_size))
+    has_byproduct_inputs = input_size == BYPRODUCT_INPUT_SIZE
     output_ids = [int(x) for x in genome_dict["output_ids"]]
     connections = genome_dict.get("connections", [])
     incoming: dict[int, list[int]] = {}
@@ -519,7 +525,7 @@ def audit_operable_sensing_and_wiring(
 
     def _direct_inputs(nid: int) -> set[int]:
         if nid not in direct_cache:
-            direct_cache[nid] = _ancestors_of(nid, incoming) & _ALL_INPUT_IDS
+            direct_cache[nid] = _ancestors_of(nid, incoming) & all_input_ids
         return direct_cache[nid]
 
     # Fixed-point expansion through recurrent state[0..3]:
@@ -553,6 +559,8 @@ def audit_operable_sensing_and_wiring(
     env_mediated_slots: list[str] = []
     energy_direct_slots: list[str] = []
     energy_mediated_slots: list[str] = []
+    byproduct_direct_slots: list[str] = []
+    byproduct_mediated_slots: list[str] = []
     operable_bend_active = False
     operable_bend_dynamic = False
     operable_logits_active = False
@@ -581,6 +589,11 @@ def audit_operable_sensing_and_wiring(
                 energy_direct_slots.append(label)
             if med_union & _ENERGY_INPUT_IDS:
                 energy_mediated_slots.append(label)
+            if has_byproduct_inputs:
+                if dir_union & _BYPRODUCT_SENSING_INPUT_IDS:
+                    byproduct_direct_slots.append(label)
+                if med_union & _BYPRODUCT_SENSING_INPUT_IDS:
+                    byproduct_mediated_slots.append(label)
             if s_name == "bend":
                 operable_bend_active = operable_bend_active or bool(s_info["active"])
                 operable_bend_dynamic = operable_bend_dynamic or bool(
@@ -591,7 +604,7 @@ def audit_operable_sensing_and_wiring(
                     s_info["active"]
                 )
 
-    return {
+    result = {
         "observed_profiles": sorted(allowed_profiles),
         "differing_loci_from_default": int(base["differing_loci_from_default"]),
         "remapped_slots": list(base["remapped_slots"]),
@@ -609,6 +622,17 @@ def audit_operable_sensing_and_wiring(
         "operable_bend_dynamic": operable_bend_dynamic,
         "operable_logits_active": operable_logits_active,
     }
+    if has_byproduct_inputs:
+        result.update(
+            {
+                "direct_byproduct_sensing_reach": bool(byproduct_direct_slots),
+                "state_mediated_byproduct_sensing_reach": bool(byproduct_mediated_slots),
+                "active_byproduct_sensing_reach": bool(byproduct_mediated_slots),
+                "byproduct_direct_slots": byproduct_direct_slots,
+                "byproduct_mediated_slots": byproduct_mediated_slots,
+            }
+        )
+    return result
 
 
 def interpreter_loci_vector(interp: InterpreterGenome) -> tuple[int, ...]:

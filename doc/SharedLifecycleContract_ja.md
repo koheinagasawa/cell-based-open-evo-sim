@@ -1312,6 +1312,92 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - パイロット保全: 初回停止記録 `outputs\capability_cost_slice2_pilot_s0\` および事前較正後通過記録 `outputs\capability_cost_slice2_pilot_s0_rep200\`。
   - テスト: `tests\test_shared_lifecycle.py`（`CapabilityCostConfig` 入力検証・4 プリセット×`axial_only` 8 値厳密検証、`EnergyCostConfig` 排他検証・`tissue_bending=False` 拒否、`[P0, P1, P2]`／均質／`axial_only` の細胞別エネルギー減少厳密検証、`_reserve_spawn` 境界検証）、`tests\test_capability_cost_evolution.py`（既定設定・`to_dict/from_dict`、5 区分 `classify_body_plan` と絶滅 Tank B 腕集計、Tank B 生殖ゼロ・均質対照・コストハッシュ分離、`verify_maintenance_accounting` 実ロールアウト通過および改ざん 3 種拒否、アッセイ失敗ポリシー 6 境界、4 条件×2 seed×40 区間スモーク・`--analyze-only`・`assay_workers=1` vs `2` 完全一致＋親プロセス再計算ゼロ検証・タイムアウト失敗・3 条件パイロットゲート検証）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **900 passed, 1 skipped**（回帰なし）。
 
+## 戦略 D 生態系トラック スライス 3（案 3B-i）: 受動代謝排泄プルーム化学場嗅覚（`byproduct_sensing=True`, 25 入力）
+
+**状態:** 承認済み・完了（`outputs\chemical_plume_slice3_v1`, Part A 通過＋Part B `18/18` 全本検証通過・`acceptance.passed=True`；二層ハイブリッド戦略［戦略 D］生態系トラック第 3 スライス完了）  
+**問い:** [`ProjectGrandDesign.md`](ProjectGrandDesign.md#相互作用知覚profile-コストのボトムアップ原則承認済み) のボトムアップ原則（対象 ID や捕食プリミティブを与えない局所物理場のみ）に従い、既存 `ByproductConfig` の受動代謝排泄物（Resource B、採取毒性ペナルティなし、Type 0 のみで `intake_b == 0.0`）を 25 入力目の化学場嗅覚（`inputs[22:25]` = 局所濃度・`grad_x`・`grad_y`）として opt-in 開放したとき、(1) Part A の手作り機構個体でプルーム回避による混雑緩和・採餌増が機能するか、(2) Part B の 2,000 区間自律進化下で化学場嗅覚配線が獲得・機能し、`InterpreterGenome` 共進化とどう相互作用するか。  
+**証拠レベルと因果主張の境界:** Part A（手作り個体 3 腕 × 500 区間）は**機構証明**であり進化獲得の証拠ではない。Part B（3 条件 × 6 seed × 2,000 区間 = 18 本＋全本独立リプレイ完全一致）は**自律進化比較**である。Stage-2 因果遮断の 3 摂動（`baseline` / `lower_stock` / `higher_energy`）は**決定論的な初期条件頑健性摂動であり、独立乱数 seed の反復ではない**。本実験は 2 物質クロスフィーディング（Type 1 代謝なし）や OEE の証拠とはしない。
+
+### コア・ランナー・監査契約（opt-in・後方互換・ゴールデン完全一致）
+
+- **25 入力専用レイアウト（29 入力併用なし・`simulation\shared_lifecycle.py`）:**
+  - `BYPRODUCT_SENSING_INPUT_IDS = (22, 23, 24)`、`BYPRODUCT_INPUT_SIZE = 25`、`SUPPORTED_INPUT_SIZES = (18, 22, 25, 26)`。`_expected_input_size(environment_sensing, bond_signaling, byproduct_sensing=False)` は `bond_signaling and byproduct_sensing` を `ValueError` で明示拒否し、`LifecycleAgent.__init__` は既存エラー文字列部分一致 `"18, 22, or 26 inputs and {expected_outputs} outputs"` を維持する。
+  - `SharedLifecycleWorld.__init__` に opt-in `byproduct_sensing: bool = False`・`zero_byproduct_inputs: bool = False` を追加。厳格 `bool` 検証、`zero_byproduct_inputs=True` 単体拒否、`byproduct_sensing=True` 時の `environment_sensing=True`・`not bond_signaling`・`resource_config.byproduct is not None` を必須とし、Type 1 代謝（`initial_metabolism_type == 1`, `second_metabolism_type == 1`, `metabolism_mutation_prob > 0.0`）との併用を `ValueError` で拒否する。
+  - **直交遮断契約:** `zero_environment_inputs=True` は `{18..21}` のみ、`zero_byproduct_inputs=True` は `{22..24}` のみをゼロ化する。
+- **`ResourceGrid.sense_local(..., boundary="zero" | "reflect")` の境界区分（重要）:**
+  - **Resource A（`{18..20}`, `metabolism_type=0`）は既定 `boundary="zero"` を維持:** グリッド外では `harvest() == 0` であるため、グリッド外隣接タイルを `0.0` とみなす従来挙動をビット単位で不変に保つ（端タイルで内向き資源勾配が生じる）。
+  - **Byproduct B 嗅覚（`{22..24}`, `metabolism_type=1`）は `boundary="reflect"` を使用:** `SharedLifecycleWorld.inputs_for()` は `byproduct_sensing=True` 時に `sense_local(cell.position, metabolism_type=1, boundary="reflect")` を呼ぶ。グリッド外隣接タイルに局所タイルの正規化濃度 `local` を再利用するため、`_diffuse_pool()` の反射 Neumann 無流束境界と整合し、均一化学場では端タイル・隅タイルでも人工的な境界勾配 `(0.0, 0.0)` が生じない。
+- **後方互換・ランナー・配線監査の一般化:**
+  - `byproduct_sensing=False` 時、`SharedLifecycleWorld.snapshot()` および `experiments\shared_lifecycle\ecology.py` の `metadata.json` / `summary` は新規キーを一切追加せず、Step 3-C ゴールデン SHA-256 ダイジェスト（`tests\test_interpreter_ecology.py`）と完全一致を維持する。`byproduct_sensing=True` 時のみ `byproduct_sensing`, `zero_byproduct_inputs`, `final_byproduct_edge_agents`, `final_mean_byproduct_edges`, `total_byproduct_edge_births` を記録する。
+  - `experiments\shared_lifecycle\interpreter_ecology_evolution.py`: `audit_interpreted_wiring` を `input_size = int(genome_dict["input_size"])` から `all_input_ids = range(0, input_size)`・`dynamic_input_ids = range(2, input_size)` を導出するよう一般化し、`_run_single_isolated_tank_interp` へ `byproduct_sensing` / `zero_byproduct_inputs` を透過接続した。
+  - `experiments\shared_lifecycle\multiniche_longrun_evolution.py`: `audit_operable_sensing_and_wiring` を `input_size` 導出へ一般化し、`input_size == 25` 時のみ `direct_byproduct_sensing_reach`, `state_mediated_byproduct_sensing_reach`, `active_byproduct_sensing_reach`, `byproduct_direct_slots`, `byproduct_mediated_slots` を追記する（22 入力時は出力辞書無変更で、`state[0..2]` 出力ノード `22..24` を決して誤計上しない）。
+
+### スライス 3 実験契約（`experiments\shared_lifecycle\chemical_plume_evolution.py`）
+
+- **設定単一ソース（`ChemicalPlumeEvolutionConfig(CapabilityCostEvolutionConfig)`）:** スライス 2 検証済み既定（`CapabilityCostConfig(0.12, 0.35, 0.05, 0.10)`, `dt=0.005`, `repulsion_stiffness=200.0`, `max_overlap=0.45`, `max_cells=128`, `max_hidden=12`, `max_connections=36`, `9×9`, `cell_size=1.2`, `capacity=5.0`, `regen=0.40`, `E0=5.5`, `Emax=8.5`, `bond_energy_transfer_rate=0.25`, `max_age=80`, `evolution_steps=2000`, `seeds=(0..5)`, `assay_min_post_dev_steps=50`, `assay_reproduce_min_energy=1e9`, `assay_tank_b_grid_size=95`, `assay_tank_b_max_age=None`）を継承し、化学場 `ByproductConfig(capacity=3.0, initial_fill=0.0, excretion_fraction=0.50, diffusion_rate=0.15, decay_rate=0.10)`（採取毒性ペナルティなし）を追加。
+- **始祖（`25 -> 15`, `output_ids = 25..39`）:** `minimal_hinged_bending_founder_25in()`（`minimal_hinged_bending_founder_genome()` のノード ID `>= 22` を `+3` シフト、無変異軌道の 22 入力始祖との完全一致を単体テスト検証済み）および Part A 用 `handbuilt_plume_avoiding_genome()`（`node 38 [profile_logit[2]]` バイアス `1.0`＋`ConnectionGene(23, 34, -6.0)`・`ConnectionGene(24, 35, -6.0)`）。
+- **Part A（手作り機構証明・500 区間・`verify_replay=True`）:** `part_a_plume_on`（`zero_bp=False, exc=0.50`）、`part_a_plume_ablated`（`zero_bp=True, exc=0.50`）、`part_a_no_excretion`（`zero_bp=False, exc=0.0`：フラグ整合性パリティ対照）。読み取り専用の計測パスで `world.step()` 直前の実 `reflect` 勾配を **`reserved` `agent_birth` 試行**（`birth_overlap` 選別バイアスを回避）へ対合し、内点・端点別の `offset · chem_grad` と `ablated == no_excretion` 厳密一致（`events`, `agent_lineage`, `cells`, `bonds`, 非副産物 `balance_history`）を検証する。
+- **Part B（自律進化・3 条件 × 6 seed × 2,000 区間 = 18 本、`--assay-workers 6`）:** 全条件で `use_capability_cost=True, homogeneous_tissue=False, axial_only=False, byproduct_sensing=True, verify_replay=True, compact_events=True, save_final_genomes=True`。
+  1. `olfaction_coevolution`（`zero_byproduct_inputs=False`, `interpreter_slot_mutation_prob=0.005`）
+  2. `olfaction_ablated_control`（`zero_byproduct_inputs=True`, `interpreter_slot_mutation_prob=0.005`）
+  3. `olfaction_fixed_interpreter`（`zero_byproduct_inputs=False`, `interpreter_slot_mutation_prob=0.0`）
+- **条件一致 Tank A / Tank B と Stage-2 多摂動因果遮断:**
+  - Tank A（鍵 `(genome_hash, interpreter_hash, homo, axial, zero_bp)`）と Tank B（鍵 `(..., cost_config_hash, byproduct_config_hash)`）はいずれも `zero_byproduct_inputs=condition.zero_byproduct_inputs` を一致させて実行する。
+  - Stage-2 は生存した `olfaction_coevolution` と `olfaction_fixed_interpreter` ランのみを対象に、稼働 `{22..24}` 到達（直接または状態媒介）を持つ `(genome, interpreter)` 代表を最大 2 系統（`top_abundant`, `max_byproduct_edges`）決定論的に選出し、無変異・`interpreter_genome` 原文渡しで 3 初期条件摂動（`baseline(1.0, 5.5)`, `lower_stock(0.8, 5.5)`, `higher_energy(1.0, 7.0)`）の ON/OFF（500 区間）を実行する。`agent_birth`/`cell_death` と最終細胞座標から算出する軌道ハッシュで独立軌道数を数え、`cumulative_intake` の平均差 $\Delta \ge 50.0$・相対差 $\ge 10\%$・独立軌道 $\ge 2$ で `adaptive_olfaction`（逆符号で `deleterious_olfaction`、その他 `neutral_hitchhiking`、辺なし `no_active_olfaction_edges`、未完了 `assay_failed`）へ 5 分類する。
+
+### Stage-0 パイロットゲートと本番 18 本実行結果（`outputs\chemical_plume_slice3_v1`）
+
+- **Stage-0 パイロット（`outputs\chemical_plume_slice3_pilot_s0`, `--pilot --assay-workers 6`）:** Part A 通過（`51.07s`）＋Part B 2 条件 seed 0 完走（`38.27s / replay 37.07s`, `35.81s / replay 39.29s`、保存誤差最大 `1.03e-10 <= 5e-10`）＋6 ワーカー解析 `67.15s`（Stage-2 12 腕実測 `22.54s`、単一アッセイ腕最大 `5.18s <= 15s`、単一 Stage-2 腕最大 `11.50s <= 60s`、18 本外挿解析 `10.54 min <= 20 min`、総時間 `33.96 min <= 120 min`）で **`pilot_gate.passed=True`・`acceptance.passed=True`** を初回で全通過した。
+- **本番実行コマンドと技術的検証:**
+  - `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.chemical_plume_evolution --out-dir outputs\chemical_plume_slice3_v1 --evolution-steps 2000 --timeout-seconds 300.0 --assay-workers 6`（Part A `33.4s`＋Part B 本試行計 `829.9s`＋独立リプレイ計 `853.2s`＋6 ワーカー解析 `441.8s`［Tank A 1,185 腕 + Tank B 1,185 腕、単一腕最大 `4.41s`＋Stage-2 78 腕 `160.2s`、単一腕最大 `21.55s`］＝総実行時間約 `36.0 分`、ディスク `483.7 MiB`）。
+  - **全検証通過（`acceptance.passed=True`, Part A 通過＋Part B `18/18` 検証通過）:** 全 18 本 `completed`・`2000/2000` 区間・`replay_exact_match=True`・`non_stem_agent_births == 0`・`cumulative_intake_b == 0.0`・維持費会計検証全件通過・保存誤差最大 `resource=2.48e-10 / cell=2.64e-10`（全件 $\le 10^{-9}$）。Part B 全 18 本・Tank B 1,185 腕・Stage-2 78 腕で **`PhysicsFailure = 0`・`timeout = 0`・`unexpected_reproduce = 0`**（Tank A のみ `olfaction_ablated_control` で非タイムアウト `bond_limit` が 1 腕発生し透明記録）。全 3 条件で Tank A 等方 2D 解析解残差ゲート通過（計 `662` `ok` ペア、最大残差 `4.25e-15`）、Tank B 端非接触（最大 `42.16 < 55.8`）、`max_cells` / `max_hidden` / `max_connections` 到達率は全条件中央値 `0.0%`。
+
+#### Part A 機構証明結果（`outputs\chemical_plume_slice3_v1\part_a`, 500 区間, `passed=True`）
+
+| 腕 | 最終細胞 / Agent | 累計採餌 | 出生数 (`reserved` / `birth_overlap` 率) | 内点 `offset · chem_grad` (`n`) | 端点 `offset · chem_grad` (`n`) | 最終占有タイル / Agent NN 距離 |
+|---|---:|---:|---:|---:|---:|---:|
+| `part_a_plume_on` (`exc=0.50`) | **62 / 31** | **9,396.29** | **285** (`6529` / `0.682`) | **-0.01685** (`4297`) | **-0.01588** (`1982`) | **51** / **1.430** |
+| `part_a_plume_ablated` (`zero_bp=True`) | 0 / 0 (`t=202` 絶滅) | 876.79 | 70 (`493` / `0.667`) | +0.02042 (`329`) | +0.03169 (`152`) | 0 / N/A |
+| `part_a_no_excretion` (`exc=0.0`, パリティ対照) | 0 / 0 (`t=202` 絶滅) | 876.79 | 70 (`493` / `0.667`) | 0.00000 (`329`) | 0.00000 (`152`) | 0 / N/A |
+
+- **フラグ整合性パリティ検証:** `part_a_plume_ablated == part_a_no_excretion` で `events`・`agent_lineage`・`cells`・`bonds`・非副産物 `balance_history` の 5 項目すべて完全一致（`passed=True`）。
+
+#### Part B 条件別結果（per-seed 中央値［IQR］、`outputs\chemical_plume_slice3_v1`, verified 18/18）
+
+| 指標 | `olfaction_coevolution` (生存 6/6) | `olfaction_ablated_control` (生存 5/6) | `olfaction_fixed_interpreter` (生存 6/6) |
+|---|---|---|---|
+| 生存数 / 絶滅 seed (区間) | **6/6** (なし) | 5/6 (s5: `t=1447`) | **6/6** (なし) |
+| 累計採餌 `cumulative_intake` (n=6) | 53,954.9 [3,331.3] | 51,308.6 [8,429.6] | **55,826.5** [7,216.7] |
+| 出生数 `agent_births` (n=6) | **1,883.0** [221.5] | 1,631.5 [685.5] | 1,726.5 [728.8] |
+| `birth_overlap` 拒否率 (n=6) | 0.510 [0.040] | 0.507 [0.046] | 0.528 [0.087] |
+| 最終空間分散（Agent NN 距離 / 占有タイル） | 1.307 [0.073] / 45.0 [2.2] | 1.252 [0.234] (n=5) / 45.0 [5.2] | **1.312** [0.060] / 45.0 [4.2] |
+| `{22..24}` 辺保有 Agent 数 / 累計辺誕生数 | 1.0 [0.75] / 13.0 [2.0] | 0.5 [1.75] / 13.5 [5.25] | **7.0** [31.25] (s1:37, s4:48, s5:14) / 13.5 [3.25] |
+| Operable `{22..24}` 到達（直接 / 状態媒介, full） | 0.025 [0.015] / 0.025 [0.015] | 0.000 [0.000] / 0.000 [0.026] | 0.021 [0.430] / **0.280** [0.817] |
+| Operable `{22..24}` 到達（状態媒介, Tank B 観測） | 0.012 [0.025] | 0.000 [0.000] | **0.280** [0.817] |
+| 実払維持費 / cell-interval (n=6) | 0.482 [0.032] | 0.490 [0.064] | 0.487 [0.113] |
+| Tank B 分化 Agent 率（生存 seed） | 0.101 [0.068] | 0.065 [0.142] (n=5) | **0.218** [0.461] |
+| Tank B `dev_cells` (`P0 / P1 / P2`) | 2.14 (1.50 / 0.01 / 0.75) | 1.46 (1.00 / 0.09 / 0.21) | 1.91 (1.00 / 0.08 / 0.53) |
+| Rarefied Genomes / Interps (`k=10`) | 10.00 / 5.70 [0.61] | 10.00 / 6.20 [1.97] | 10.00 / 1.00 [0.00] |
+
+#### Stage-2 多摂動因果遮断内訳（`olfaction_coevolution` vs `olfaction_fixed_interpreter`, `ablated_control` は対象外）
+
+| 条件 | `adaptive_olfaction` | `neutral_hitchhiking` | `deleterious_olfaction` | `no_active_olfaction_edges` (seed) | `assay_failed` |
+|---|---:|---:|---:|---:|---:|
+| `olfaction_coevolution` | **1** (`s1/rep_0`) | 6 | 0 | 1 (`[3]`) | 0 |
+| `olfaction_fixed_interpreter` | 0 | 6 | 0 | 3 (`[0, 2, 3]`) | 0 |
+
+- **観察（事実）:**
+  - **Part A の明確な機構実証:** 手作り個体 `handbuilt_plume_avoiding_genome()` は `part_a_plume_on` で 500 区間生存・採餌 `9,396.3`（対照 `876.8` の **`10.7` 倍**）・出生 `285`（対照 `70` の **`4.1` 倍**）・51 タイル分散を達成した一方、遮断対照と無排泄対照はビット単位で完全一致し区間 `202` で局所枯渇により絶滅した。`reflect` 境界下での事前勾配整合は内点（`-0.01685` vs `+0.02042`）だけでなく端点（`-0.01588` vs `+0.03169`）でも明確な負（勾配降下方向）を示した。
+  - **Part B 集団レベル比較（n=6）:** `olfaction_coevolution` は 6/6 全 seed 生存（`olfaction_ablated_control` は 5/6、seed 5 が `t=1447` で絶滅）、採餌中央値 `53,954.9 vs 51,308.6`、出生数 `1,883.0 vs 1,631.5`、Agent NN 距離 `1.307 vs 1.252`、Tank B 分化率 `10.1% vs 6.5%` と上回った一方、IQR は大きく重なり、`birth_overlap` 拒否率（`51.0% vs 50.7%`）と占有タイル数（`45.0 vs 45.0`）には明確な差がなかった。`olfaction_fixed_interpreter` では seed 1（`37/41 = 90.2%`）・seed 4（`48/48 = 100%`）・seed 5（`14/25 = 56.0%`）の 3 seed で `{22..24}` 稼働到達を持つ系統が集団の大半へ広がった一方、残り 3 seed は `0%` だった。
+  - **Stage-2 因果遮断の個別精査:** 事前登録基準を満たした `adaptive_olfaction` は `olfaction_coevolution/seed_1/rep_0` の **1 系統**（`mean_on=996.1 vs mean_off=701.4`, `Δ=+294.7`, `rel=+42.0%`, 3/3 独立軌道で `ON > OFF`；配線は局所濃度 `input 22 -> node 35 [reproduce_dy]` `w=+0.347` の単辺）。ただし同系統は `surviving_count=1` の少数系統で、単離 500 区間では ON/OFF とも最終的に絶滅しており（`baseline`/`lower_stock` とも `563.9 vs 506.4`・出生 `14 vs 8`、`higher_energy` で `1860.5 vs 1091.4`・出生 `44 vs 20`）、2D 勾配走化性（`{23, 24}` 両辺）ではない。一方、`olfaction_fixed_interpreter/seed_5/rep_1`（`input 22 -> node 31 [bud_dy]` `w=+1.193`）は 3/3 独立摂動すべてで `ON > OFF`（`Δ=+184.0`, 占有タイル `+2〜+11`, 全摂動 500 区間生存）を示したが、相対差 `+1.2% < 10%` のため事前基準どおり `neutral_hitchhiking` と分類された。`deleterious_olfaction` および `assay_failed` は全条件で `0` 件だった。
+- **解釈（観察との分離）と限界:**
+  - **機構の有効性と 2,000 区間自律獲得の障壁の分離:** Part A は、毒性ペナルティや個体 ID を一切与えなくても、受動代謝排泄プルームと反射無流束境界センサーだけで混雑回避・資源開拓が成立する十分な物理情報量を持つことを示した。しかし Part B の 2,000 区間では、無変異始祖の 2D 振動子（`state[0..1] -> reproduce_dx/dy`）だけで既に `~45` タイルへ拡散・生存できるため選択圧が穏やかであり、さらに 2D 勾配回避を新規獲得するには `{23 -> reproduce_dx < 0}` と `{24 -> reproduce_dy < 0}` の 2 本の適切符号辺が `3/25` の入力比率（ラン当たり `{22..24}` 辺誕生中央値 `13` 回）の中で同時に揃う必要がある。その結果、単辺の局所濃度利用（`input 22`）や中立ヒッチハイク普及は観察されたものの、2,000 区間で `olfaction_coevolution` が `olfaction_ablated_control` に対して集団レベルの強い走化性優位を確立する段階には至らなかった。
+  - **今後の示唆:** 化学場嗅覚の自律進化をさらに引き出すには、(a) 空間パッチ・枯渇圧をより強くして非嗅覚振動子だけでは生存・拡散しにくい環境条件にする、(b) 細胞膜物理反発力など別モダリティの局所物理知覚（スライス 4 候補）を独立診断する、(c) 補助トラック（孤立アリーナ）での探索能力拡張（NEAT 交配還流等）を検討する、という道筋が明確になった。
+- **成果物と検証:**
+  - 本番 `outputs\chemical_plume_slice3_v1\`: `suite_manifest.json`、`suite_summary.json`、`developmental_assays.json`、`stage2_ablations.json`、`chemical_plume_comparison.png`（4 パネル比較図・視覚確認済み）、`README.md`、`part_a/`（`part_a_summary.json`, `part_a_mechanism.png`［4 パネル図・視覚確認済み］, 3 腕ディレクトリ）、全 18 ラン（`runs/<condition>/seed_<k>/`）、全 78 Stage-2 遮断腕（`stage2_ablations/`）。
+  - パイロット保全: `outputs\chemical_plume_slice3_pilot_s0\`（`pilot_gate.passed=True`）。
+  - テスト: `tests\test_shared_lifecycle.py`（`4×3` 厳密センサー検証、均一場端/隅 `reflect` vs `zero`、不正組合せ全種拒否、直交遮断、`snapshot()` 後方互換、25 入力変異リプレイ）、`tests\test_interpreter_ecology.py`（25 入力配線監査、`ecology.py` キー互換・Step 3-C ゴールデン維持、`_run_single_isolated_tank_interp` 25 入力）、`tests\test_multiniche_longrun.py`（25 入力直接/状態媒介/非稼働 `P2.bend` 監査、22 入力非誤計上）、`tests\test_chemical_plume_evolution.py`（設定往復、`25in==22in` 始祖軌道一致、内点勾配＋Part A パリティ、Tank B 条件一致キャッシュ鍵、再マップ `P0.reproduce` Stage-2 監査・独立軌道ハッシュ・5 ラベル網羅、3 条件スモーク並列パリティ・`--analyze-only`・失敗モード・パイロットゲート数式）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **913 passed**（回帰ゼロ確認）。
+
 
 
 

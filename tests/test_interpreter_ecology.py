@@ -525,3 +525,157 @@ def test_isolated_tank_opt_in_extensions_return_keys_deadline_and_bud_limit():
         {"rft": tank_rep, "iso": tank_rep}, t_settle_common=0, cfg=cfg
     )
     assert eval_rep["status"] == "unexpected_reproduce"
+
+
+def test_audit_interpreted_wiring_25in_byproduct_and_ecology_keys(tmp_path: Path):
+    from experiments.shared_lifecycle.interpreter_ecology_evolution import (
+        _run_single_isolated_tank_interp,
+    )
+    from simulation.cppn import ConnectionGene, NodeGene
+    from simulation.shared_lifecycle import (
+        ByproductConfig,
+        DeathConfig,
+        EnergyCostConfig,
+        ResourceGridConfig,
+        SeparationConfig,
+    )
+
+    g_def = InterpreterGenome.default(raw_size=15, include_reproduce=True)
+    # 25-input genome with {22..24}-only wiring to bend (output_ids[14] = 39).
+    nodes25 = tuple(NodeGene(25 + i, "identity", 0.0) for i in range(15))
+    g25 = CPPNGenome(
+        25,
+        15,
+        nodes25,
+        (ConnectionGene(23, 39, -2.0),),
+        tuple(range(25, 40)),
+    )
+    rep25 = audit_interpreted_wiring(g25.to_dict(), g_def.to_dict())
+    assert rep25["any_bend_active"] is True
+    assert rep25["any_bend_dynamic"] is True
+    assert rep25["p0_bend_dynamic"] is True
+    assert rep25["profiles"]["0"]["bend"]["input_ancestors"] == [23]
+
+    # 22-input genome with internal node 22 (state[0] output) feeding bend (node 36)
+    # must NOT count node 22 as an input ancestor.
+    nodes22 = tuple(NodeGene(22 + i, "identity", 0.0) for i in range(15))
+    g22 = CPPNGenome(
+        22,
+        15,
+        nodes22,
+        (ConnectionGene(22, 36, 1.0),),
+        tuple(range(22, 37)),
+    )
+    rep22 = audit_interpreted_wiring(g22.to_dict(), g_def.to_dict())
+    assert rep22["profiles"]["0"]["bend"]["input_ancestors"] == []
+    assert rep22["any_bend_dynamic"] is False
+
+    # ecology.py default byproduct_sensing=False emits zero byproduct keys;
+    # byproduct_sensing=True emits the exact expected metadata & summary keys.
+    res_bp = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.2,
+        capacity=5.0,
+        regen_per_interval=0.4,
+        max_intake_per_cell=1.5,
+        initial_fill=1.0,
+        byproduct=ByproductConfig(
+            capacity=3.0,
+            initial_fill=0.0,
+            excretion_fraction=0.5,
+            diffusion_rate=0.15,
+            decay_rate=0.10,
+        ),
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4,
+        contraction_cost_rate=0.1,
+        bend_cost_rate=0.1,
+        bud_cost=1.0,
+        reproduce_cost=2.0,
+        reproduce_min_energy=4.0,
+    )
+    death_cfg = DeathConfig(kill_at_zero_energy=True, max_age=80)
+    sep_cfg = SeparationConfig(distance=1.5, speed=0.0)
+
+    founder22 = minimal_hinged_bending_founder_genome()
+    out_22 = tmp_path / "eco_22"
+    sum_22 = run_single_ecology(
+        condition="c22",
+        seed=0,
+        genome=founder22,
+        founder_kind="founder22",
+        resource_config=res_bp,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+        separation_config=sep_cfg,
+        mutation_config=None,
+        initial_energy=5.5,
+        energy_max=8.5,
+        max_cells=16,
+        control_steps=5,
+        timeout_seconds=30.0,
+        out_dir=out_22,
+        environment_sensing=True,
+        tissue_bending=True,
+        interpreter_genome=g_def,
+    )
+    meta_22 = json.loads((out_22 / "metadata.json").read_text(encoding="utf-8"))
+    for k in (
+        "byproduct_sensing",
+        "zero_byproduct_inputs",
+        "final_byproduct_edge_agents",
+        "final_mean_byproduct_edges",
+        "total_byproduct_edge_births",
+    ):
+        assert k not in meta_22
+        assert k not in sum_22
+
+    out_25 = tmp_path / "eco_25"
+    sum_25 = run_single_ecology(
+        condition="c25",
+        seed=0,
+        genome=g25,
+        founder_kind="founder25",
+        resource_config=res_bp,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+        separation_config=sep_cfg,
+        mutation_config=None,
+        initial_energy=5.5,
+        energy_max=8.5,
+        max_cells=16,
+        control_steps=5,
+        timeout_seconds=30.0,
+        out_dir=out_25,
+        environment_sensing=True,
+        byproduct_sensing=True,
+        zero_byproduct_inputs=False,
+        tissue_bending=True,
+        interpreter_genome=g_def,
+    )
+    meta_25 = json.loads((out_25 / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_25["byproduct_sensing"] is True
+    assert meta_25["zero_byproduct_inputs"] is False
+    assert sum_25["byproduct_sensing"] is True
+    assert sum_25["zero_byproduct_inputs"] is False
+    assert sum_25["final_byproduct_edge_agents"] == 1
+    assert sum_25["final_mean_byproduct_edges"] == pytest.approx(1.0)
+    assert sum_25["total_byproduct_edge_births"] == 0
+
+    # _run_single_isolated_tank_interp accepts byproduct_sensing & zero_byproduct_inputs.
+    cfg = InterpreterEvolutionConfig(assay_steps=10, assay_min_post_dev_steps=3)
+    tank25 = _run_single_isolated_tank_interp(
+        g25,
+        g_def,
+        cfg=cfg,
+        bond_normal_drag=cfg.bond_normal_drag,
+        homogeneous_tissue=False,
+        axial_only=False,
+        resource_config=res_bp,
+        byproduct_sensing=True,
+        zero_byproduct_inputs=True,
+    )
+    assert tank25["status"] == "completed"
+

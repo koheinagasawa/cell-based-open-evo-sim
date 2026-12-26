@@ -167,6 +167,9 @@ def audit_interpreted_wiring(
     output_ids = [int(x) for x in genome_dict["output_ids"]]
     if len(output_ids) != 15:
         raise ValueError(f"expected 15 output_ids, got {len(output_ids)}")
+    input_size = int(genome_dict["input_size"])
+    all_input_ids = frozenset(range(0, input_size))
+    dynamic_input_ids = frozenset(range(2, input_size))
 
     nodes = genome_dict.get("nodes", [])
     connections = genome_dict.get("connections", [])
@@ -204,7 +207,7 @@ def audit_interpreted_wiring(
                     anc_union |= _ancestors_of(nid, incoming)
                     in_counts.append(len(incoming.get(nid, ())))
                     biases.append(float(bias_by_id.get(nid, 0.0)))
-                dyn = bool(anc_union & _DYNAMIC_INPUT_IDS)
+                dyn = bool(anc_union & dynamic_input_ids)
                 active = any(cnt > 0 for cnt in in_counts) or any(
                     abs(b) > 1e-12 for b in biases
                 )
@@ -213,7 +216,7 @@ def audit_interpreted_wiring(
                     "output_node_ids": out_nodes,
                     "incoming_counts": in_counts,
                     "biases": biases,
-                    "input_ancestors": sorted(anc_union & _ALL_INPUT_IDS),
+                    "input_ancestors": sorted(anc_union & all_input_ids),
                     "dynamic_routed": dyn,
                     "active": active,
                     "remapped_from_default": remapped,
@@ -227,14 +230,14 @@ def audit_interpreted_wiring(
                 anc = _ancestors_of(nid, incoming)
                 in_cnt = len(incoming.get(nid, ()))
                 bias = float(bias_by_id.get(nid, 0.0))
-                dyn = bool(anc & _DYNAMIC_INPUT_IDS)
+                dyn = bool(anc & dynamic_input_ids)
                 active = in_cnt > 0 or abs(bias) > 1e-12
                 p_rep[s_name] = {
                     "raw_index": r_idx,
                     "output_node_id": nid,
                     "incoming_count": in_cnt,
                     "bias": bias,
-                    "input_ancestors": sorted(anc & _ALL_INPUT_IDS),
+                    "input_ancestors": sorted(anc & all_input_ids),
                     "dynamic_routed": dyn,
                     "active": active,
                     "remapped_from_default": remapped,
@@ -288,6 +291,8 @@ def _run_single_isolated_tank_interp(
     death_config: DeathConfig | None = None,
     separation_config: SeparationConfig | None = None,
     bond_energy_transfer_rate: float | None = None,
+    byproduct_sensing: bool = False,
+    zero_byproduct_inputs: bool = False,
     deadline: float | None = None,
 ) -> dict:
     phys = cfg.make_rft_physics_config(
@@ -361,6 +366,8 @@ def _run_single_isolated_tank_interp(
         max_control_intervals=max(1000, int(cfg.assay_steps)),
         bond_energy_transfer_rate=resolved_transfer_rate,
         environment_sensing=True,
+        byproduct_sensing=byproduct_sensing,
+        zero_byproduct_inputs=zero_byproduct_inputs,
         tissue_bending=True,
         homogeneous_tissue=homogeneous_tissue,
         axial_only=axial_only,

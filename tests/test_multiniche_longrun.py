@@ -501,3 +501,80 @@ def test_parallel_assay_workers_exact_parity_validation_and_pilot_seed_count(tmp
     # tank_b_max_abs_coord is tracked and stays strictly inside 95x95 interior (< 55.8).
     per_run = sum_w2["conditions"]["multiniche_coevolution"]["per_seed_runs"][0]
     assert per_run["tank_b_max_abs_coord"] < 55.8
+
+
+def test_audit_operable_sensing_and_wiring_25in_byproduct_and_22in_unchanged():
+    from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
+    from simulation.interpreter_genome import InterpreterGenome
+
+    g_def = InterpreterGenome.default(raw_size=15, include_reproduce=True)
+
+    # 1) 25-input direct byproduct sensing to operable P0.bend (output_ids[14] = 39).
+    nodes25 = tuple(NodeGene(25 + i, "identity", 0.0) for i in range(15))
+    g25_dir = CPPNGenome(
+        25, 15, nodes25, (ConnectionGene(23, 39, -2.0),), tuple(range(25, 40))
+    )
+    res_dir = audit_operable_sensing_and_wiring(g25_dir.to_dict(), g_def.to_dict())
+    assert res_dir["direct_byproduct_sensing_reach"] is True
+    assert res_dir["state_mediated_byproduct_sensing_reach"] is True
+    assert res_dir["active_byproduct_sensing_reach"] is True
+    assert res_dir["byproduct_direct_slots"] == ["P0.bend", "P1.bend"]
+    assert res_dir["byproduct_mediated_slots"] == ["P0.bend", "P1.bend"]
+    assert res_dir["operable_bend_dynamic"] is True
+
+    # 2) 25-input state-mediated byproduct sensing: 23 -> state[0] (25), state[0] input (2) -> P0.reproduce[1] (34).
+    g25_med = CPPNGenome(
+        25,
+        15,
+        nodes25,
+        (ConnectionGene(23, 25, 1.0), ConnectionGene(2, 34, -3.0)),
+        tuple(range(25, 40)),
+    )
+    res_med = audit_operable_sensing_and_wiring(g25_med.to_dict(), g_def.to_dict())
+    assert res_med["direct_byproduct_sensing_reach"] is False
+    assert res_med["state_mediated_byproduct_sensing_reach"] is True
+    assert res_med["active_byproduct_sensing_reach"] is True
+    assert res_med["byproduct_direct_slots"] == []
+    assert res_med["byproduct_mediated_slots"] == ["P0.reproduce"]
+
+    # 3) 25-input P2.bend-only wiring (inoperable slot: BENDING_TISSUE_PRESETS[2].max_bend_angle == 0.0) -> False.
+    interp_p2_only = InterpreterGenome(
+        profiles={
+            0: dict(g_def.profiles[0], bend=0),  # raw 0 (node 25): unconnected
+            1: dict(g_def.profiles[1], bend=0),  # raw 0 (node 25): unconnected
+            2: dict(g_def.profiles[2], bend=14),  # raw 14 (node 39): wired to input 23
+        },
+        raw_size=15,
+        include_reproduce=True,
+    )
+    res_p2 = audit_operable_sensing_and_wiring(
+        g25_dir.to_dict(), interp_p2_only.to_dict()
+    )
+    assert res_p2["direct_byproduct_sensing_reach"] is False
+    assert res_p2["state_mediated_byproduct_sensing_reach"] is False
+    assert res_p2["active_byproduct_sensing_reach"] is False
+    assert res_p2["byproduct_direct_slots"] == []
+    assert res_p2["byproduct_mediated_slots"] == []
+    assert res_p2["operable_bend_dynamic"] is False
+
+    # 4) 22-input genome with internal node 22..24 (state[0..2] output nodes) feeding bend (36)
+    # must NOT emit any byproduct keys and must keep output keys unchanged.
+    nodes22 = tuple(NodeGene(22 + i, "identity", 0.0) for i in range(15))
+    g22 = CPPNGenome(
+        22,
+        15,
+        nodes22,
+        (ConnectionGene(22, 36, 1.0), ConnectionGene(24, 36, 0.5)),
+        tuple(range(22, 37)),
+    )
+    res_22 = audit_operable_sensing_and_wiring(g22.to_dict(), g_def.to_dict())
+    for k in (
+        "direct_byproduct_sensing_reach",
+        "state_mediated_byproduct_sensing_reach",
+        "active_byproduct_sensing_reach",
+        "byproduct_direct_slots",
+        "byproduct_mediated_slots",
+    ):
+        assert k not in res_22
+    assert res_22["operable_bend_dynamic"] is False
+

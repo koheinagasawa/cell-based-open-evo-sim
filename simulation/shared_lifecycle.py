@@ -43,20 +43,31 @@ from simulation.world import World
 BASE_INPUT_SIZE = 18
 SENSING_INPUT_IDS: tuple[int, ...] = (18, 19, 20, 21)
 SENSING_INPUT_SIZE = BASE_INPUT_SIZE + len(SENSING_INPUT_IDS)
+BYPRODUCT_SENSING_INPUT_IDS: tuple[int, ...] = (22, 23, 24)
+BYPRODUCT_INPUT_SIZE = SENSING_INPUT_SIZE + len(BYPRODUCT_SENSING_INPUT_IDS)
 SIGNAL_INPUT_IDS: tuple[int, ...] = (22, 23, 24, 25)
 SIGNAL_INPUT_SIZE = SENSING_INPUT_SIZE + len(SIGNAL_INPUT_IDS)
 SUPPORTED_INPUT_SIZES: tuple[int, ...] = (
     BASE_INPUT_SIZE,
     SENSING_INPUT_SIZE,
+    BYPRODUCT_INPUT_SIZE,
     SIGNAL_INPUT_SIZE,
 )
 
 
 def _expected_input_size(
-    environment_sensing: bool, bond_signaling: bool
+    environment_sensing: bool,
+    bond_signaling: bool,
+    byproduct_sensing: bool = False,
 ) -> int:
+    if bond_signaling and byproduct_sensing:
+        raise ValueError(
+            "bond_signaling and byproduct_sensing cannot both be enabled"
+        )
     if bond_signaling:
         return SIGNAL_INPUT_SIZE
+    if byproduct_sensing:
+        return BYPRODUCT_INPUT_SIZE
     if environment_sensing:
         return SENSING_INPUT_SIZE
     return BASE_INPUT_SIZE
@@ -452,15 +463,23 @@ class ResourceGrid:
         return None
 
     def sense_local(
-        self, position, *, metabolism_type: int = 0
+        self,
+        position,
+        *,
+        metabolism_type: int = 0,
+        boundary: Literal["zero", "reflect"] = "zero",
     ) -> tuple[float, float, float]:
         """Return normalized (local_resource, grad_x, grad_y) at position.
 
         Uses the same tile_index mapping as harvest(). Off-grid positions and
-        zero-capacity grids return (0.0, 0.0, 0.0). Adjacent tiles outside the
-        grid are treated as 0.0 (matching off-grid harvest=0), producing an
-        inward gradient at boundary tiles. When byproduct is enabled and
-        metabolism_type == 1, senses byproduct_amounts normalized by byproduct.capacity.
+        zero-capacity grids return (0.0, 0.0, 0.0). With boundary="zero"
+        (default), adjacent tiles outside the grid are treated as 0.0 (matching
+        off-grid harvest=0), producing an inward gradient at boundary tiles.
+        With boundary="reflect", out-of-bounds neighbors reuse the local tile's
+        normalized concentration (matching _diffuse_pool's reflective Neumann
+        zero-flux boundary so uniform fields have zero gradient at edges). When
+        byproduct is enabled and metabolism_type == 1, senses byproduct_amounts
+        normalized by byproduct.capacity.
         """
         if (
             not isinstance(metabolism_type, Integral)
@@ -468,6 +487,8 @@ class ResourceGrid:
             or int(metabolism_type) not in (0, 1)
         ):
             raise ValueError("metabolism_type must be 0 or 1")
+        if not isinstance(boundary, str) or boundary not in ("zero", "reflect"):
+            raise ValueError("boundary must be 'zero' or 'reflect'")
         if int(metabolism_type) == 1 and self.byproduct_amounts is None:
             raise ValueError("metabolism_type=1 requires resource_config.byproduct")
         idx = self.tile_index(position)
@@ -484,10 +505,11 @@ class ResourceGrid:
         iy, ix = idx
         inv_cap = 1.0 / cap
         local = float(arr[iy, ix]) * inv_cap
-        r_right = float(arr[iy, ix + 1]) * inv_cap if ix + 1 < self.config.width else 0.0
-        r_left = float(arr[iy, ix - 1]) * inv_cap if ix - 1 >= 0 else 0.0
-        r_up = float(arr[iy + 1, ix]) * inv_cap if iy + 1 < self.config.height else 0.0
-        r_down = float(arr[iy - 1, ix]) * inv_cap if iy - 1 >= 0 else 0.0
+        oob = local if boundary == "reflect" else 0.0
+        r_right = float(arr[iy, ix + 1]) * inv_cap if ix + 1 < self.config.width else oob
+        r_left = float(arr[iy, ix - 1]) * inv_cap if ix - 1 >= 0 else oob
+        r_up = float(arr[iy + 1, ix]) * inv_cap if iy + 1 < self.config.height else oob
+        r_down = float(arr[iy - 1, ix]) * inv_cap if iy - 1 >= 0 else oob
         return local, 0.5 * (r_right - r_left), 0.5 * (r_up - r_down)
 
     def validate(self) -> None:
@@ -1224,7 +1246,7 @@ class LifecycleAgent(Agent):
             or genome.output_size != expected_outputs
         ):
             raise ValueError(
-                f"shared lifecycle requires a CPPN with 18, 22, or 26 inputs and {expected_outputs} outputs"
+                f"shared lifecycle requires a CPPN with 18, 22, or 26 inputs and {expected_outputs} outputs (25 inputs with byproduct_sensing)"
             )
         if (
             not isinstance(agent_order, Integral)
@@ -1524,6 +1546,8 @@ class SharedLifecycleWorld(World):
         zero_environment_inputs: bool = False,
         bond_signaling: bool = False,
         zero_bond_signals: bool = False,
+        byproduct_sensing: bool = False,
+        zero_byproduct_inputs: bool = False,
         second_genome: CPPNGenome | None = None,
         founder_positions: (
             tuple[tuple[float, float], tuple[float, float]] | None
@@ -1607,6 +1631,22 @@ class SharedLifecycleWorld(World):
             raise ValueError(
                 "bond_signaling requires environment_sensing=True"
             )
+        if not isinstance(byproduct_sensing, bool):
+            raise ValueError("byproduct_sensing must be a boolean")
+        if not isinstance(zero_byproduct_inputs, bool):
+            raise ValueError("zero_byproduct_inputs must be a boolean")
+        if zero_byproduct_inputs and not byproduct_sensing:
+            raise ValueError(
+                "zero_byproduct_inputs requires byproduct_sensing=True"
+            )
+        if byproduct_sensing and not environment_sensing:
+            raise ValueError(
+                "byproduct_sensing requires environment_sensing=True"
+            )
+        if byproduct_sensing and bond_signaling:
+            raise ValueError(
+                "bond_signaling and byproduct_sensing cannot both be enabled"
+            )
         if environment_sensing and resource_config is None:
             raise ValueError("environment_sensing requires resource_config")
         if (second_genome is None) != (founder_positions is None):
@@ -1614,7 +1654,7 @@ class SharedLifecycleWorld(World):
                 "second_genome and founder_positions must be supplied together"
             )
         expected_inputs = _expected_input_size(
-            environment_sensing, bond_signaling
+            environment_sensing, bond_signaling, byproduct_sensing
         )
         expected_outputs = 15 if tissue_bending else 11
         genomes = (genome,) if second_genome is None else (genome, second_genome)
@@ -1767,16 +1807,25 @@ class SharedLifecycleWorld(World):
         has_byproduct = (
             resource_config is not None and resource_config.byproduct is not None
         )
-        if (
+        uses_type1 = (
             int(initial_metabolism_type) == 1
             or (
                 second_metabolism_type is not None
                 and int(second_metabolism_type) == 1
             )
             or meta_mut_prob > 0.0
-        ) and not has_byproduct:
+        )
+        if uses_type1 and not has_byproduct:
             raise ValueError(
                 "Type 1 metabolism and metabolism_mutation_prob > 0 require resource_config.byproduct"
+            )
+        if byproduct_sensing and not has_byproduct:
+            raise ValueError(
+                "byproduct_sensing requires resource_config.byproduct"
+            )
+        if byproduct_sensing and uses_type1:
+            raise ValueError(
+                "byproduct_sensing cannot be combined with Type 1 metabolism or metabolism_mutation_prob > 0"
             )
 
         interp_mut_prob = _require_finite_real(
@@ -1818,6 +1867,8 @@ class SharedLifecycleWorld(World):
         self.zero_environment_inputs = zero_environment_inputs
         self.bond_signaling = bond_signaling
         self.zero_bond_signals = zero_bond_signals
+        self.byproduct_sensing = byproduct_sensing
+        self.zero_byproduct_inputs = zero_byproduct_inputs
         self.resource_grid = (
             None if resource_config is None else ResourceGrid(resource_config)
         )
@@ -2064,6 +2115,19 @@ class SharedLifecycleWorld(World):
             )
             norm_energy = float(cell.energy) / self._energy_max
             env = np.array([local, gx, gy, norm_energy], dtype=float)
+        if self.byproduct_sensing:
+            if self.zero_byproduct_inputs:
+                byproduct_env = np.zeros(
+                    len(BYPRODUCT_SENSING_INPUT_IDS), dtype=float
+                )
+            else:
+                assert self.resource_grid is not None
+                # metabolism_type=1 selects the byproduct pool (Resource B).
+                b_local, b_gx, b_gy = self.resource_grid.sense_local(
+                    cell.position, metabolism_type=1, boundary="reflect"
+                )
+                byproduct_env = np.array([b_local, b_gx, b_gy], dtype=float)
+            return np.concatenate((base, env, byproduct_env))
         if not self.bond_signaling:
             return np.concatenate((base, env))
         assert signals is not None
@@ -3381,4 +3445,7 @@ class SharedLifecycleWorld(World):
             snap["interpreter_slot_mutation_prob"] = (
                 self.interpreter_slot_mutation_prob
             )
+        if self.byproduct_sensing:
+            snap["byproduct_sensing"] = True
+            snap["zero_byproduct_inputs"] = self.zero_byproduct_inputs
         return snap

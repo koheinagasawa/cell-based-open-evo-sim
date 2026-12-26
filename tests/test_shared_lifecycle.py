@@ -5519,6 +5519,409 @@ def test_capability_cost_reserve_spawn_boundary_uses_cell_maintenance():
     assert_balance_conservation(w_allow)
 
 
+def _make_25_input_genome(
+    *,
+    output_size: int = 15,
+    state_biases=(1.0, 0.0, 0.0, 0.0),
+    bud_gate=0.0,
+    bud_direction=(1.0, 0.0),
+    contraction=0.0,
+    reproduce_gate=0.0,
+    reproduce_direction=(0.0, 1.0),
+    extra_biases=(0.0, 0.0, 0.0, 0.0),
+    connections=(),
+) -> CPPNGenome:
+    biases = [
+        *state_biases,
+        bud_gate,
+        *bud_direction,
+        contraction,
+        reproduce_gate,
+        *reproduce_direction,
+    ]
+    if output_size == 15:
+        biases.extend(extra_biases)
+    nodes = tuple(NodeGene(25 + i, "identity", b) for i, b in enumerate(biases))
+    return CPPNGenome(
+        25, output_size, nodes, tuple(connections), tuple(range(25, 25 + output_size))
+    )
+
+
+def test_resource_grid_sense_local_reflect_vs_zero_boundary_and_validation():
+    from simulation.shared_lifecycle import ByproductConfig
+
+    cfg = ResourceGridConfig(
+        width=9,
+        height=9,
+        cell_size=1.2,
+        capacity=5.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.0,
+        initial_fill=0.0,
+        byproduct=ByproductConfig(
+            capacity=3.0,
+            initial_fill=0.5,
+            excretion_fraction=0.5,
+            diffusion_rate=0.15,
+            decay_rate=0.10,
+        ),
+    )
+    grid = ResourceGrid(cfg)
+    assert grid.byproduct_amounts is not None
+    grid.byproduct_amounts[...] = 1.5  # uniform 0.5 normalized everywhere
+
+    # Right edge tile (iy=4, ix=8) at (4.8, 0.0).
+    assert grid.tile_index((4.8, 0.0)) == (4, 8)
+    assert grid.sense_local(
+        (4.8, 0.0), metabolism_type=1, boundary="reflect"
+    ) == pytest.approx((0.5, 0.0, 0.0))
+    assert grid.sense_local(
+        (4.8, 0.0), metabolism_type=1, boundary="zero"
+    ) == pytest.approx((0.5, -0.25, 0.0))
+    # Default boundary must remain "zero".
+    assert grid.sense_local(
+        (4.8, 0.0), metabolism_type=1
+    ) == pytest.approx((0.5, -0.25, 0.0))
+
+    # Corner tiles also yield (0.5, 0.0, 0.0) under reflective zero-flux boundary.
+    for pos in ((4.8, 4.8), (-4.8, -4.8), (-4.8, 4.8), (4.8, -4.8)):
+        assert grid.sense_local(
+            pos, metabolism_type=1, boundary="reflect"
+        ) == pytest.approx((0.5, 0.0, 0.0))
+
+    # Off-grid and zero-capacity still return (0.0, 0.0, 0.0) under reflect.
+    assert grid.sense_local((99.0, 99.0), metabolism_type=1, boundary="reflect") == (
+        0.0,
+        0.0,
+        0.0,
+    )
+    zero_bp = ResourceGrid(
+        ResourceGridConfig(
+            width=3,
+            height=3,
+            cell_size=1.0,
+            capacity=5.0,
+            regen_per_interval=0.0,
+            max_intake_per_cell=1.0,
+            byproduct=ByproductConfig(capacity=0.0, initial_fill=0.0),
+        )
+    )
+    assert zero_bp.sense_local((0.0, 0.0), metabolism_type=1, boundary="reflect") == (
+        0.0,
+        0.0,
+        0.0,
+    )
+
+    with pytest.raises(ValueError, match="boundary"):
+        grid.sense_local((0.0, 0.0), metabolism_type=1, boundary="periodic")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="boundary"):
+        grid.sense_local((0.0, 0.0), metabolism_type=1, boundary=1)  # type: ignore[arg-type]
+
+
+def test_byproduct_sensing_exact_inputs_and_orthogonal_ablations():
+    from simulation.shared_lifecycle import (
+        BYPRODUCT_INPUT_SIZE,
+        BYPRODUCT_SENSING_INPUT_IDS,
+        SUPPORTED_INPUT_SIZES,
+        ByproductConfig,
+    )
+
+    assert BYPRODUCT_SENSING_INPUT_IDS == (22, 23, 24)
+    assert BYPRODUCT_INPUT_SIZE == 25
+    assert SUPPORTED_INPUT_SIZES == (18, 22, 25, 26)
+
+    g25 = _make_25_input_genome(output_size=15)
+    res_cfg = ResourceGridConfig(
+        width=4,
+        height=3,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.0,
+        max_intake_per_cell=1.0,
+        initial_fill=0.0,
+        byproduct=ByproductConfig(
+            capacity=3.0,
+            initial_fill=0.0,
+            excretion_fraction=0.5,
+            diffusion_rate=0.15,
+            decay_rate=0.10,
+        ),
+    )
+
+    def make_world(zero_env: bool, zero_bp: bool) -> SharedLifecycleWorld:
+        w = SharedLifecycleWorld(
+            g25.copy(),
+            seed=3,
+            initial_energy=4.0,
+            energy_max=8.0,
+            tissue_bending=True,
+            resource_config=res_cfg,
+            environment_sensing=True,
+            zero_environment_inputs=zero_env,
+            byproduct_sensing=True,
+            zero_byproduct_inputs=zero_bp,
+        )
+        assert w.resource_grid is not None
+        assert w.resource_grid.byproduct_amounts is not None
+        assert w.resource_grid.tile_index((0.0, 0.0)) == (1, 2)
+        # Distinct Resource A values (cap_A=5.0)
+        w.resource_grid.amounts[...] = 0.0
+        w.resource_grid.amounts[1, 2] = 2.5  # 0.50
+        w.resource_grid.amounts[1, 1] = 1.0  # 0.20
+        w.resource_grid.amounts[1, 3] = 4.0  # 0.80 -> gx_A = 0.30
+        w.resource_grid.amounts[0, 2] = 0.5  # 0.10
+        w.resource_grid.amounts[2, 2] = 3.5  # 0.70 -> gy_A = 0.30
+        # Distinct Byproduct B values (cap_B=3.0)
+        w.resource_grid.byproduct_amounts[...] = 0.0
+        w.resource_grid.byproduct_amounts[1, 2] = 0.6  # 0.20
+        w.resource_grid.byproduct_amounts[1, 1] = 0.3  # 0.10
+        w.resource_grid.byproduct_amounts[1, 3] = 1.5  # 0.50 -> gx_B = 0.20
+        w.resource_grid.byproduct_amounts[0, 2] = 0.9  # 0.30
+        w.resource_grid.byproduct_amounts[2, 2] = 2.4  # 0.80 -> gy_B = 0.25
+        return w
+
+    w_both = make_world(False, False)
+    w_no_env = make_world(True, False)
+    w_no_bp = make_world(False, True)
+    w_neither = make_world(True, True)
+
+    in_both = w_both.inputs_for("cell-000000")
+    in_no_env = w_no_env.inputs_for("cell-000000")
+    in_no_bp = w_no_bp.inputs_for("cell-000000")
+    in_neither = w_neither.inputs_for("cell-000000")
+
+    assert in_both.shape == (25,)
+    expected_env = (0.5, 0.3, 0.3, 0.5)
+    expected_bp = (0.2, 0.2, 0.25)
+
+    assert in_both[18:22] == pytest.approx(expected_env)
+    assert in_both[22:25] == pytest.approx(expected_bp)
+    assert in_no_env[18:22] == pytest.approx((0.0, 0.0, 0.0, 0.0))
+    assert in_no_env[22:25] == pytest.approx(expected_bp)
+    assert in_no_bp[18:22] == pytest.approx(expected_env)
+    assert in_no_bp[22:25] == pytest.approx((0.0, 0.0, 0.0))
+    assert in_neither[18:25] == pytest.approx((0.0,) * 7)
+    np.testing.assert_array_equal(in_both[:18], in_neither[:18])
+
+    snap_on = w_both.snapshot()
+    snap_off = w_no_bp.snapshot()
+    assert snap_on["byproduct_sensing"] is True
+    assert snap_on["zero_byproduct_inputs"] is False
+    assert snap_off["byproduct_sensing"] is True
+    assert snap_off["zero_byproduct_inputs"] is True
+
+    # Edge tile uses reflect boundary inside SharedLifecycleWorld.inputs_for.
+    w_edge = SharedLifecycleWorld(
+        g25.copy(),
+        seed=0,
+        initial_energy=4.0,
+        energy_max=8.0,
+        tissue_bending=True,
+        resource_config=ResourceGridConfig(
+            width=9,
+            height=9,
+            cell_size=1.2,
+            capacity=5.0,
+            regen_per_interval=0.0,
+            max_intake_per_cell=1.0,
+            initial_fill=1.0,
+            byproduct=ByproductConfig(capacity=3.0, initial_fill=0.5),
+        ),
+        environment_sensing=True,
+        byproduct_sensing=True,
+    )
+    w_edge.cells[0].position = np.array([4.8, 0.0], dtype=float)
+    edge_in = w_edge.inputs_for("cell-000000")
+    # Resource A keeps default zero boundary (inward gradient -0.5);
+    # Byproduct B uses reflective zero-flux boundary (zero gradient 0.0).
+    assert edge_in[18:21] == pytest.approx((1.0, -0.5, 0.0))
+    assert edge_in[22:25] == pytest.approx((0.5, 0.0, 0.0))
+
+
+def test_byproduct_sensing_validation_and_backward_compatibility():
+    from simulation.shared_lifecycle import ByproductConfig
+
+    g18 = make_lifecycle_genome()
+    g22 = _make_22_input_genome()
+    g25_11 = _make_25_input_genome(output_size=11)
+    g25_15 = _make_25_input_genome(output_size=15)
+    res_bp = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.4,
+        max_intake_per_cell=1.0,
+        byproduct=ByproductConfig(
+            capacity=3.0,
+            initial_fill=0.0,
+            excretion_fraction=0.5,
+            diffusion_rate=0.15,
+            decay_rate=0.10,
+        ),
+    )
+    res_no_bp = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.4,
+        max_intake_per_cell=1.0,
+    )
+
+    # LifecycleAgent accepts 25-input genomes and keeps backward-compatible error substring.
+    agent25 = LifecycleAgent(g25_15.copy(), tissue_bending=True, profile_one_reproduce_enabled=False)
+    assert agent25.genome.input_size == 25
+    g20 = CPPNGenome(
+        20,
+        15,
+        tuple(NodeGene(20 + i, "identity", 0.0) for i in range(15)),
+        (),
+        tuple(range(20, 35)),
+    )
+    with pytest.raises(ValueError, match="18, 22, or 26 inputs and 15 outputs"):
+        LifecycleAgent(g20, tissue_bending=True, profile_one_reproduce_enabled=False)
+
+    # Reject non-bool flags.
+    with pytest.raises(ValueError, match="byproduct_sensing"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="zero_byproduct_inputs"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+            zero_byproduct_inputs=1,  # type: ignore[arg-type]
+        )
+
+    # Reject zero_byproduct_inputs without byproduct_sensing.
+    with pytest.raises(ValueError, match="zero_byproduct_inputs"):
+        SharedLifecycleWorld(
+            g22.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            zero_byproduct_inputs=True,
+        )
+
+    # Reject byproduct_sensing without environment_sensing.
+    with pytest.raises(ValueError, match="environment_sensing"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=False,
+            byproduct_sensing=True,
+        )
+
+    # Reject bond_signaling + byproduct_sensing combo.
+    with pytest.raises(ValueError, match="bond_signaling"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            bond_signaling=True,
+            byproduct_sensing=True,
+        )
+
+    # Reject byproduct_sensing without resource_config.byproduct.
+    with pytest.raises(ValueError, match="byproduct"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_no_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+        )
+
+    # Reject Type 1 metabolism and metabolism_mutation_prob > 0 with byproduct_sensing.
+    with pytest.raises(ValueError, match="Type 1"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+            initial_metabolism_type=1,
+        )
+    with pytest.raises(ValueError, match="Type 1"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            second_genome=g25_11.copy(),
+            founder_positions=((-1.0, 0.0), (1.0, 0.0)),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+            initial_metabolism_type=0,
+            second_metabolism_type=1,
+        )
+    with pytest.raises(ValueError, match="metabolism_mutation_prob"):
+        SharedLifecycleWorld(
+            g25_11.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+            metabolism_mutation_prob=0.1,
+        )
+
+    # Wrong input size rejected.
+    with pytest.raises(ValueError, match="25 inputs"):
+        SharedLifecycleWorld(
+            g22.copy(),
+            resource_config=res_bp,
+            environment_sensing=True,
+            byproduct_sensing=True,
+        )
+
+    # Default byproduct_sensing=False must omit new keys from snapshot().
+    w_default = SharedLifecycleWorld(
+        g18.copy(), resource_config=res_bp, environment_sensing=False
+    )
+    snap_default = w_default.snapshot()
+    assert "byproduct_sensing" not in snap_default
+    assert "zero_byproduct_inputs" not in snap_default
+
+    # 25-input mutated offspring replay identically.
+    mut_cfg = MutationConfig(0.3, 0.3, 0.05, 0.15, 0.15)
+    struct_cfg = StructuralMutationConfig(0.3, 0.3, 6, 20, 1.0)
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.4, bud_cost=1.0, reproduce_cost=2.0, reproduce_min_energy=4.0
+    )
+    g25_repro = _make_25_input_genome(
+        output_size=15,
+        bud_gate=1.0,
+        reproduce_gate=1.0,
+        connections=(ConnectionGene(23, 34, -2.0),),
+    )
+
+    def run_25() -> dict:
+        w = SharedLifecycleWorld(
+            g25_repro.copy(),
+            seed=19,
+            initial_energy=6.0,
+            energy_max=8.0,
+            max_cells=24,
+            tissue_bending=True,
+            resource_config=res_bp,
+            cost_config=cost_cfg,
+            death_config=DeathConfig(kill_at_zero_energy=True, max_age=25),
+            separation_config=SeparationConfig(distance=1.5, speed=0.8),
+            mutation_config=mut_cfg,
+            structural_mutation_config=struct_cfg,
+            environment_sensing=True,
+            byproduct_sensing=True,
+        )
+        for _ in range(10):
+            w.step()
+        assert all(a.genome.input_size == 25 for a in w.agents.values())
+        assert_balance_conservation(w)
+        return w.snapshot()
+
+    assert run_25() == run_25()
+
+
+
 
 
 
