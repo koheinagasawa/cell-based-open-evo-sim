@@ -1398,6 +1398,106 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - パイロット保全: `outputs\chemical_plume_slice3_pilot_s0\`（`pilot_gate.passed=True`）。
   - テスト: `tests\test_shared_lifecycle.py`（`4×3` 厳密センサー検証、均一場端/隅 `reflect` vs `zero`、不正組合せ全種拒否、直交遮断、`snapshot()` 後方互換、25 入力変異リプレイ）、`tests\test_interpreter_ecology.py`（25 入力配線監査、`ecology.py` キー互換・Step 3-C ゴールデン維持、`_run_single_isolated_tank_interp` 25 入力）、`tests\test_multiniche_longrun.py`（25 入力直接/状態媒介/非稼働 `P2.bend` 監査、22 入力非誤計上）、`tests\test_chemical_plume_evolution.py`（設定往復、`25in==22in` 始祖軌道一致、内点勾配＋Part A パリティ、Tank B 条件一致キャッシュ鍵、再マップ `P0.reproduce` Stage-2 監査・独立軌道ハッシュ・5 ラベル網羅、3 条件スモーク並列パリティ・`--analyze-only`・失敗モード・パイロットゲート数式）。最終全スイート `$env:MPLBACKEND='Agg'; python -m pytest -q` → **913 passed**（回帰ゼロ確認）。
 
+## 戦略 D 生態系トラック スライス 4（改訂案 2）: 11×11 動的土壌モザイク×増幅変異スケール下での化学場嗅覚因果監査
+
+**状態:** 承認済み・完了（`outputs\lowkick_olfaction_slice4_opt2_v1`, Part A 通過＋Part B `17/18` 検証通過・`acceptance.passed=False`；ユーザー決定［案 a］により `soil_zero_wired_on seed=4` の決定論的 `bond_limit` 失敗を隠蔽せず確定記録；二層ハイブリッド戦略［戦略 D］生態系トラック第 4 スライス完了）  
+**問い:** スライス 3 で観察された 2D 化学場走化性（`{23, 24}` 勾配回避）の自律獲得ボトルネックに対し、動的土壌枯渇モザイク（`11×11`）・増幅重み変異スケール（`weight_std=0.4, add_weight_range=3.0`）・ゼロ重みシード済み勾配 4 辺（`zero_wired_founder_25in()`）の下で、(1) ゼロ重みシード始祖から機能的な 2D 負走化性が単一要因対照（`zero_byproduct_inputs=True`）を上回って自律獲得されるか、(2) 未配線始祖（11 辺）からの新規構造辺発見とどの程度異なるか。  
+**証拠レベルと因果主張の境界:**
+- `11×11` 動的土壌モザイク（`regen=0.55`）・`evo_max_age=100`・`SeparationConfig(1.5, 0.80)`・増幅重み変異スケール（`weight_std=0.4, bias_std=0.1, add_weight_range=3.0`）は全 3 条件共通の**固定背景レジーム**であり、スライス 3 に対する変異スケールや動的土壌の単独因果証明とは主張しない。
+- **`soil_zero_wired_on` vs `soil_zero_wired_ablated`** のみが完全対応の単一要因嗅覚因果対照である。`soil_unwired_on` vs `soil_zero_wired_on` は構造辺発見比較であると同時に初期辺数も `11` vs `15` で異なり、対応遮断腕を持たないため記述的比較に限定する。
+- Part A（手作り個体 3 腕 × 500 区間）は機構証明であり進化獲得の証拠ではない。Stage-2 の 3 摂動（`baseline` / `lower_stock` / `higher_energy`）は決定論的な初期条件頑健性摂動であり独立乱数 seed ではない。Tank A/B の既定インタープリタ比較は**対照インタープリタリセット（paired interpreter reset）**と呼称する。
+
+### 初回 Stage-0 パイロット不合格と承認済み案 2 へのピボット経緯（意思決定記録）
+
+- **初回案 A パイロット（`outputs\lowkick_olfaction_slice4_pilot_s0`, `speed=0.35`, `2,000` 区間, `stage2_steps=500`, 4 条件設計のうち seed 0 の 3 条件実行 → `pilot_gate.passed=False` で即時停止）:**
+  - 低キック `speed=0.35`（`0.80` の約 44% へ減衰であり除去ではない）下の Part A（500 区間, `116.91s`）は `passed=True`（ON 採餌 `12,947.0` vs Ablated `662.8` = **19.5 倍**、出生 `257 vs 27`［Ablated は区間 `~118` で絶滅］、`interior_dot=-0.0122 vs +0.0184`、5 項目パリティ `True`）を示し、Part B 全 3 ランとも飽和ゼロ（`max_cells_cap_hit_rate=0.0000`, `cell_limit_rejections=0`, ピーク `34 / 38 / 108`）・保存誤差 $\le 7.42\times 10^{-11}$・`acceptance.passed=True` だった。
+  - しかし以下の理由で Stage-0 パイロットゲート 9 項目が不合格となったため、本番 24 本を起動せず即時停止した:
+    1. **低キック 2 条件の生態絶滅:** `lowkick_zero_wired` seed 0 が区間 `562`（`peak=34, births=110, intake=4,814.3, birth_overlap=69.5%, min_fertility=0.356`）、`lowkick_zero_wired_ablated` seed 0 が区間 `965`（`peak=38, births=222, intake=8,465.5, birth_overlap=73.0%`）でともに局所土壌枯渇＋混雑により絶滅（`analytical_drift=no_survivors`、`events_diverged=True` だが双方最終座標空配列のため `final_positions_diverged=False`）。
+    2. **生存 `highkick_zero_wired`（`speed=0.80`）の実行時間超過:** `final_cells=75, agents=55, peak=108, births=2,183, intake=74,942.0` と非飽和で 2,000 区間完走した一方、本試行 `173.38s`・リプレイ `206.21s`（`> 150s`）、最大 Stage-2 腕 `64.49s`（`> 60s`, 平均 `35.04s`）、24 本外挿解析 `34.59 min`（`> 20 min`；外挿総時間 `45.17 min` は 2 ラン早期絶滅による過小見積りで、全 24 本生存時は ~190–200 分規模）と時間ゲートを超過した。
+  - なお記述的所見（n=1）として、初回パイロットの `highkick_zero_wired` seed 0（2,000 区間）では Stage-2（`source kick_speed=0.80`）で `rep_0`（`de_novo 24->25`［`state[0]`］＋`seeded 24->35` 等 5 辺）が `adaptive_olfaction`（`mean_on=15,497.8 vs mean_off=3,538.9`, `Δ=+11,958.9 / +337.9%`, 3/3 摂動勝利, `lower_stock` OFF は絶滅）、`rep_1` が `deleterious_olfaction`（`-1,612.9 / -13.2%`）と判定された。
+- **承認済みピボット（案 2）と不採用代替案:**
+  - `speed=0.50〜0.55` への中途調整や時間ゲート緩和案は採らず、初回パイロットで非飽和生存と適応シグナルを確認した `11×11` 動的土壌＋`speed=0.80` レジームへ完全対応の単一要因遮断対照を置く **改訂案 2（3 条件 × 6 seed × `1,500` 区間 = `18` 本、Stage-2 `400` 区間・最大 `144` 腕、6 ワーカー）** をユーザー承認により採用した。
+  - **シード 0 選択バイアス防止契約:** 初回パイロットで `speed=0.80` seed 0（2,000 区間）を既に観察しているため、`suite_summary.json`・`README.md`・本正本すべてで **全検証 seed (`0..5`)** に加え、厳密なサンプル外 **ホールドアウト 5 seed (`1..5`)** の集計と Stage-2 件数を併記する。
+- **改訂案 2 再パイロット（`outputs\lowkick_olfaction_slice4_pilot_opt2_s0`, `--pilot --assay-workers 6` → `pilot_gate.passed=True`）:**
+  - Part A（500 区間, `speed=0.80`, `56.22s`）通過（`15,666.1 vs 888.8` = 17.6 倍, 出生 `346 vs 56`, `interior_dot=-0.0118 vs +0.0214`, パリティ `True`）。
+  - Part B seed 0 の 2 条件（`soil_zero_wired_on`: `52.30s / replay 52.23s, cells=83, peak=108, births=1,571`；`soil_zero_wired_ablated`: `40.55s / replay 38.30s, cells=76, peak=79, births=1,697`）が双方生存・イベント/最終座標分岐（`passed=True`）・飽和率 `0.0000`・保存誤差 $\le 5\times 10^{-10}$ で通過。
+  - 6 ワーカー解析 `102.44s`（Stage-2 12 腕 `31.97s`、単一アッセイ腕最大 `4.64s <= 15s`、単一 Stage-2 腕最大 `15.01s <= 60s`、18 本外挿解析 `16.32 min <= 20 min`、総時間 `44.76 min <= 120 min`）により全ゲート通過（`reasons=[]`）。
+
+### スライス 4（改訂案 2）実験・監査契約（`experiments\shared_lifecycle\lowkick_olfaction_evolution.py`, コア無変更）
+
+- **コア・既存ハーネス無変更:** `simulation\` およびスライス 1〜3 の既存ハーネス・テストは一切変更していない（`tests\test_lowkick_olfaction_evolution.py` を新規追加し、既存 913 件＋新規 6 件＝計 **919 passed** を確認）。
+- **設定単一ソース（`LowKickOlfactionConfig(ChemicalPlumeEvolutionConfig)`）:** `evo_width=11, evo_height=11, evo_regen_per_interval=0.55, evo_max_age=100, evolution_steps=1500, stage2_steps=400, part_a_steps=500, separation_config=SeparationConfig(1.5, 0.80)`, `SoilFertilityConfig(initial=1.0, baseline=1.0, min=0.35, max=2.0, corpse_gain=0.45, harvest_depletion=0.02, relaxation=0.01)`（Tank B は `soil_fertility=None` 継承）, `MutationConfig(weight_probability=0.2, bias_probability=0.2, activation_probability=0.05, weight_std=0.4, bias_std=0.1)`, `StructuralMutationConfig(split_prob=0.10, add_prob=0.10, max_hidden=12, max_connections=36, add_weight_range=3.0)`, `pilot_max_cells_cap_hit_rate=0.05`（その他能力コスト・排泄プルーム・物理 `dt=0.005, repulsion=200.0, max_overlap=0.45, max_cells=128` はスライス 3 継承）。
+- **始祖と 3 条件（各 6 seed `0..5` × `1,500` 区間 = 18 本、`verify_replay=True`, `interpreter_slot_mutation_prob=0.005`）:**
+  - `zero_wired_founder_25in()`: `minimal_hinged_bending_founder_25in()`（11 辺）に `_SEEDED_GRAD_EDGES = ((23, 30), (24, 31), (23, 34), (24, 35))`（`w=0.0`）を加えた 15 辺始祖（非ゼロ副産物入力発生下での 20 ステップ無変異軌道完全一致を単体テスト確認済み）。
+  - 3 条件: `soil_zero_wired_on`（`zero_wired`, `zero_bp=False`）、`soil_zero_wired_ablated`（`zero_wired`, `zero_bp=True`）、`soil_unwired_on`（`unwired`, `zero_bp=False`）。
+- **実効配線剪定・系統由来追跡・条件付き機能走化性プローブ・全段メタデータ検証:**
+  - `strip_zero_weight_edges`: 無効辺・`|w| <= 1e-12` を除去し、さらに残余非ゼロ辺で `output_ids` へ到達不能なデッドエンド分岐（`w=0` シード辺の `split` が生む `23 -> h (w=1)` 等）を逆探索剪定する。配線監査と Stage-2 代表選出の双方に剪定済みコピーを渡し、Stage-2 実行時のみ `(genome_hash, interpreter_hash)` から未剪定原文へ戻す（`ecology.py` の生 `final_byproduct_edge_*` は獲得証拠に用いない）。
+  - `audit_effective_byproduct_wiring`: 4 本のシード座標辺を 4 状態（`negative / positive / zero / absent`）で `bud` / `reproduce` 別に排他分類し、`lineage.json`＋`events_lifecycle.json` の `structural_mutation` 履歴から各実効 `{22..24}` 辺の由来（`seeded` 直結／`split` 連鎖 vs `de_novo` `add`［`split` 後の同座標再 `add` を含む］）を厳密追跡する。
+  - `probe_functional_chemotaxis`（一次機能指標）: 固定 Profile 0 幹細胞入力（`dev=(0,0), rel=0, mask=0, res_local=0.5, res_g=(0,0), norm_energy=0.7, chem_local=0.45`）＋4 合成勾配 `(±0.2, 0), (0, ±0.2)` ごとに `state[0..3]` 循環ロールアウト（`burn_in=15 + measure=20`＝計 80 ステップ）を実行し、`reproduce` / `bud` の平均 $\hat{\mathbf{u}}(\mathbf{g})\cdot \hat{\mathbf{g}}$ を算出（`||u|| <= 1e-12` は `0.0` 定義・回数記録）。事前宣言正基準は `soil_zero_wired_on` の seed 中央値 `repro_alignment < -0.05` かつ生存ペア seed の `>= 4/6` で `soil_zero_wired_ablated` より厳密に負。
+  - 全段 `metadata.json` 検証ゲート（Part A・Part B・Stage-2 の `separation_config`, `death_config`, `resource_config.soil_fertility`, `zero_byproduct_inputs`, `founder_kind`, `mutation_config`, `structural_mutation_config` を厳密照合し不一致ランを `verified_keys` から除外）と飽和報告（パイロットでは `max_cells_cap_hit_rate <= 0.05`［欠損・空系列は不合格］を硬停止ゲート、本番では `acceptance.passed` を落とさず全ラン `max_cells_cap_hit_rate`・`cell_limit` 拒否数を透明記録）。
+
+### 本番 18 本実行結果（`outputs\lowkick_olfaction_slice4_opt2_v1`, `17/18` 検証通過・`acceptance.passed=False`）
+
+- **実行コマンドと運用実績:**
+  - `$env:MPLBACKEND='Agg'; python -m experiments.shared_lifecycle.lowkick_olfaction_evolution --out-dir outputs\lowkick_olfaction_slice4_opt2_v1 --assay-workers 6`（Part A `50.54s`＋Part B 本試行計 `748.1s`＋独立リプレイ計 `807.5s`＋6 ワーカー解析 `782.0s`［Tank A 1,800 腕＋Tank B 1,800 腕、単一腕最大 `5.63s`＋Stage-2 102 腕 `240.4s`、単一腕最大 `30.92s`］＝総実行時間約 `39.8 分`、ディスク `558.6 MiB`）。
+- **技術的検証と `1/18` 決定論的物理失敗の透明記録:**
+  - **`acceptance.passed=False`（`17/18` 検証通過・失敗 1 件）:** 唯一の不合格は **`soil_zero_wired_on seed=4`** で、区間 `1306/1500`（`t=130.65`）に `failure_reason='bond_limit'`（`bond_limit (after): cell-002142, cell-002147`, `max_bond_ratio=2.2`）で決定論的停止した（`replay_exact_match=True`, 保存誤差最大 `resource=9.53e-11 / cell=6.48e-12`, `final_cells=112, births=1,213`）。停止時点で `16` 細胞・`12` 細胞の大型多細胞個体（`67` P2 骨格細胞・`30` ヒンジ）へ発達しており、増幅変異スケール下で大型 P2 骨格体の結合伸長が `max_bond_ratio=2.2` を超過したものである。ユーザー決定（案 a）に基づき、閾値変更や再走での隠蔽は行わず `17/18`・`acceptance.passed=False` として確定記録した（孤立 Tank A アッセイでも非タイムアウト `bond_limit` が計 5 腕［`soil_zero_wired_ablated` 4 腕・`soil_zero_wired_on` 1 腕］発生し透明記録）。
+  - **検証通過 17 本の整合性:** 全 17 本で `1500/1500` 完走・`replay_exact_match=True`・`non_stem_agent_births == 0`・`cumulative_intake_b == 0.0`・維持費会計検証全通過・全段 `metadata.json` 一致・保存誤差最大 `resource=1.605e-10 / cell=2.597e-10`（全件 $\le 10^{-9}$）。全条件でタイムアウト `0`・`unexpected_reproduce == 0`・Tank A 等方解析残差最大 `8.27e-15`（`778` `ok` ペア）・Tank B 端非接触（最大 `46.18 < 55.8`）。飽和率は **16/17 本で `0.0000`**（`cell_limit=0`）、`soil_zero_wired_on seed=5` のみ `0.0107`（`peak=128, cell_limit=735`）。
+
+#### Part A 機構証明結果（`outputs\lowkick_olfaction_slice4_opt2_v1\part_a`, 500 区間, `speed=0.80`, `11×11` 土壌, `passed=True`）
+
+| 腕 | 最終細胞 / Agent | 累計採餌 | 出生数 (`reserved` / `birth_overlap` 率) | 内点 `offset · chem_grad` (`n`) | 端点 `offset · chem_grad` (`n`) | 最終占有タイル / Agent NN 距離 |
+|---|---:|---:|---:|---:|---:|---:|
+| `part_a_plume_on` (`exc=0.50`) | **57 / 33** | **15,666.06** | **346** (`11881` / `0.705`) | **-0.01177** (`8618`) | **-0.01108** (`2685`) | **44** / **1.468** |
+| `part_a_plume_ablated` (`zero_bp=True`) | 0 / 0 (`t=189` 絶滅) | 888.84 | 56 (`592` / `0.667`) | +0.02139 (`411`) | +0.04025 (`181`) | 0 / N/A |
+| `part_a_no_excretion` (`exc=0.0`, パリティ対照) | 0 / 0 (`t=189` 絶滅) | 888.84 | 56 (`592` / `0.667`) | 0.00000 (`411`) | 0.00000 (`181`) | 0 / N/A |
+
+- **フラグ整合性パリティ検証:** `part_a_plume_ablated == part_a_no_excretion` で 5 項目すべて完全一致（`passed=True`）。なお再利用した Part A 図表ヘッダおよび `purpose` はスライス 3 ラベルを保持しつつ、実測は本スライス 4 案 2 の `11×11` 動的土壌＋`speed=0.80`（`max_age=100`）で実行されている。
+
+#### Part B 条件別結果 — 全検証 seed (`0..5`, `n=5/6/6`) とホールドアウト seed (`1..5`, `n=4/5/5`) 併記（per-seed 中央値［IQR］）
+
+| 指標 | `soil_zero_wired_on`<br>全検証 `n=5` / **ホールドアウト `n=4`** | `soil_zero_wired_ablated`<br>全検証 `n=6` / **ホールドアウト `n=5`** | `soil_unwired_on`<br>全検証 `n=6` / **ホールドアウト `n=5`** |
+|---|---|---|---|
+| 検証済（生存）数 | 5 (5)［s4 `bond_limit`］ / **4 (4)** | 6 (6) / **5 (5)** | 6 (6) / **5 (5)** |
+| 累計採餌 `cumulative_intake` | 57,318.1 [4,753.1] / **57,707.8 [4,289.5]** | 54,932.0 [1,693.3] / **55,124.8 [1,502.5]** | 58,082.8 [3,015.8] / **58,675.6 [1,240.5]** |
+| 出生数 `agent_births` | 1,545.0 [37.0] / **1,528.5 [212.2]** | 1,754.5 [140.8] / **1,763.0 [181.0]** | 1,875.0 [89.2] / **1,875.0 [119.0]** |
+| `birth_overlap` 拒否率 | 0.547 [0.054] / **0.563 [0.052]** | 0.542 [0.092] / **0.521 [0.108]** | 0.585 [0.052] / **0.574 [0.041]** |
+| 飽和率 `max_cells_cap_hit_rate` / `cell_limit` 拒否 | 0.0000 [0.0000] (s5: 0.0107, 735) / **0.0000 [0.0027]** | 0.0000 [0.0000] (0) / **0.0000 [0.0000]** | 0.0000 [0.0000] (0) / **0.0000 [0.0000]** |
+| 最終 Agent NN 距離 / 占有タイル | 1.350 [0.072] / 66.0 [3.0] ｜ **1.382 / 65.0** | 1.304 [0.064] / 64.5 [3.2] ｜ **1.319 / 64.0** | 1.368 [0.030] / 64.0 [12.5] ｜ **1.361 / 63.0** |
+| **条件付き機能走化性 `repro_alignment`** | **-0.0502 [0.0322]** / **-0.0370 [0.0339]** | -0.0013 [0.0473] / **-0.0166 [0.0530]** | 0.0000 [0.0000] / **0.0000 [0.0000]** |
+| 条件付き機能走化性 `bud_alignment` | +0.0015 [0.0808] / **+0.0362 [0.0786]** | +0.0405 [0.0447] / **+0.0397 [0.0590]** | 0.0000 [0.0000] / **0.0000 [0.0000]** |
+| 実効 `{22..24}` 直接 / 状態媒介到達 (full) | 1.000 / 1.000 ｜ **1.000 / 1.000** | 1.000 / 1.000 ｜ **1.000 / 1.000** | 0.047 [0.093] / 0.060 [0.180] ｜ **0.016 / 0.016** |
+| 実効由来到達（`seeded` 由来 / `de_novo` 由来） | 1.000 / 0.000 (s0: 1.0) ｜ **1.000 / 0.000** | 1.000 / 0.024 ｜ **1.000 / 0.031** | 0.000 / 0.060 ｜ **0.000 / 0.016** |
+| シード `reproduce` 辺 4 状態（Neg / Pos / Zero / Abs） | **0.48 / 0.07 / 0.00 / 0.40** ｜ **0.46 / 0.17 / 0.00 / 0.38** | 0.33 / 0.46 / 0.00 / 0.06 ｜ **0.33 / 0.46 / 0.00 / 0.07** | 0.00 / 0.00 / 0.00 / 1.00 ｜ **0.00 / 0.00 / 0.00 / 1.00** |
+| 実払維持費 / cell-interval | 0.429 [0.045] / **0.420 [0.030]** | 0.509 [0.038] / **0.502 [0.027]** | 0.498 [0.030] / **0.486 [0.024]** |
+| Tank B 分化 Agent 率（対照インタープリタリセット併設） | 0.197 [0.218] / **0.224 [0.280]** | 0.171 [0.195] / **0.231 [0.187]** | 0.167 [0.103] / **0.170 [0.048]** |
+
+- **事前宣言機能走化性基準判定（`passed=False`）:** 全検証ペア 5 seed（`0, 1, 2, 3, 5`）で `soil_zero_wired_on` 中央値 `-0.0502 < -0.05` を僅かに満たしたものの、`soil_zero_wired_ablated` より厳密に負となったペアは **`3/5`**（`s0: -0.0695 vs +0.0139`, `s1: -0.0502 vs -0.0316`, `s3: -0.0559 vs +0.0214`；非成立 `s2: -0.00004 vs -0.0166`, `s5: -0.0237 vs -0.0747`、s4 欠損）で `>= 4/6` 未達。サンプル外ホールドアウト `1..5`（`n=4` ペア）では ON 中央値 `-0.0370` vs Ablated `-0.0166`、厳密に負は **`2/4`**（`s1, s3`）であった。
+
+#### Stage-2 多摂動因果遮断内訳（400 区間, `speed=0.80`, 全 102 腕, 失敗・タイムアウト 0）
+
+| 条件 | 対象集合 | `adaptive_olfaction` | `neutral_hitchhiking` | `deleterious_olfaction` | `no_active_olfaction_edges` (seed) | `assay_failed` |
+|---|---|---:|---:|---:|---:|---:|
+| `soil_zero_wired_on` | 全検証 (`0,1,2,3,5`) | **1** (`s3/rep_1`) | 9 | 0 | 0 | 0 |
+| `soil_zero_wired_on` | **ホールドアウト (`1,2,3,5`)** | **1** (`s3/rep_1`) | 7 | 0 | 0 | 0 |
+| `soil_unwired_on` | 全検証 (`0..5`) | 0 | 7 | 0 | 2 (`[4, 5]`) | 0 |
+| `soil_unwired_on` | **ホールドアウト (`1..5`)** | 0 | 5 | 0 | 2 (`[4, 5]`) | 0 |
+
+- **観察（事実）:**
+  - **Part A 機構証明の頑健性:** `11×11` 動的土壌モザイク下では、`speed=0.35`（`19.5` 倍）だけでなく `speed=0.80`（`17.6` 倍、`15,666.1 vs 888.8`、出生 `346 vs 56`、Ablated は区間 `189` で絶滅）でも手作りプルーム回避個体が明確な生存・採餌差を生んだ。
+  - **シード済み生殖辺の符号偏りと個別適応系統の実在:** `soil_zero_wired_on` ではシード済み `reproduce` 辺の正重み（プルーム中心へ向かう上勾配方向）が `0.07`（ホールドアウト `0.17`）へ強く抑えられ、代わりに負重み `0.48`（ホールドアウト `0.46`）および `split` による直接辺消失 `0.40`（ホールドアウト `0.38`）へ偏った（`soil_zero_wired_ablated` は `Neg/Pos/Abs = 0.33 / 0.46 / 0.06` でほぼ対称）。さらに Stage-2 因果遮断では **ホールドアウト `soil_zero_wired_on/seed_3/rep_1`** が `adaptive_olfaction` と判定された（4 辺すべて `seeded` 由来［`23->30 (+2.11)`, `23->42 (-0.68, split)`, `24->31 (-1.58)`, `24->35 (-0.79)`］、条件付き機能プローブ `repro_alignment=-0.0627, bud_alignment=-0.1215`、`mean_on=5,825.5 vs mean_off=5,099.4`, **`Δ=+726.1 / +14.2%`**, 3/3 独立摂動すべてで `ON > OFF`［`+759.8 / +963.9 / +454.7`］かつ全摂動 400 区間生存・占有タイル `+1〜+3`；ただし最終集団での `surviving_count=1` の少数系統）。なお `s1/rep_1` も 3/3 摂動 `ON > OFF`（`+693.9 / +4.4%`）だったが相対差 `< 10%` のため事前基準どおり `neutral_hitchhiking` となった。
+  - **集団レベル優位および未配線発見の不在:** 事前宣言機能走化性基準は `passed=False`（全検証 `3/5`・ホールドアウト `2/4`・ホールドアウト中央値 `-0.0370`）であり、集団レベルの累計採餌・出生数・`birth_overlap` 拒否率・占有タイル数でも `soil_zero_wired_on` が `soil_zero_wired_ablated` を明確に上回る証拠は得られなかった。`soil_unwired_on` は実効 `{22..24}` 到達中央値 `0.047`（ホールドアウト `0.016`）、機能走化性 `0.0000`、Stage-2 `adaptive_olfaction = 0`（2/6 seed は実効辺なし）にとどまった。
+  - **非飽和維持と大型体 `bond_limit` 露出:** 16/17 検証ランで飽和率 `0.0000` を維持した一方、増幅変異スケール下で大型 P2 骨格多細胞体が出現し、生態 1/18 ラン（`soil_zero_wired_on seed=4`）と Tank A 5 腕で `bond_limit` を踏んだ。
+- **解釈（観察との分離）と限界:**
+  - **正重み排除は働くが集団優位には至らない構造:** `soil_zero_wired_on` の生殖辺正重み排除（`0.07 vs 0.46`）とホールドアウト `s3/rep_1` の `adaptive_olfaction`（`+14.2%`, 3/3 勝利）は、化学場勾配に対する純化選択と個別の適応的走化性創発が本世界で実際に機能することを示す。しかし `speed=0.80` の受動分離キックが非嗅覚個体の拡散と生存（6/6 全生存、占有 ~65 タイル）を依然支えるため、無性生殖・1,500 区間では「正重みの有害系統を落とす」弱選択にはなっても、集団全体を支配する 2D 負走化性へは固定しきれなかった。一方、`speed=0.35` へ弱めると未適応始祖自体が局所土壌枯渇で絶滅するジレンマ（初回パイロット）が露呈した。
+  - **無性探索の構造障壁と次段への示唆:** `soil_unwired_on` で 2D 走化性辺の自律発見が 0 件に留まったこと、および `zero_wired` でも有益な複数辺・状態回路の組合せが集団へ速やかに固定しなかったことは、無性変異のみでの多辺協調探索の限界を示唆する。次段（スライス 5 候補）としては、(a) **NEAT 局所交配（有性組換え）の共有生態系還流**による多辺モジュール結合の促進、(b) **細胞膜物理反発力（$\mathbf{F}_{\text{rep}}$）の局所触覚知覚**という別モダリティの検証、(c) **補助トラック（孤立アリーナ）での表現刷新と大型多細胞体 `bond_limit` 安定性検証**のいずれかを 1 変更 1 診断で設計する根拠が揃った。
+  - **限界:** `seed=4` 物理失敗により `soil_zero_wired_on` の検証サンプル数が `n=5`（ホールドアウト `n=4`）へ減少し、固定背景条件（`11×11` 土壌＋`max_age=100`＋増幅変異）内の複数要因は分離していない。
+- **成果物と検証:**
+  - 初回案 A パイロット保全: `outputs\lowkick_olfaction_slice4_pilot_s0\`（`pilot_gate.passed=False`, 無改変保全）。
+  - 改訂案 2 再パイロット保全: `outputs\lowkick_olfaction_slice4_pilot_opt2_s0\`（`pilot_gate.passed=True`）。
+  - 本番 `outputs\lowkick_olfaction_slice4_opt2_v1\`: `suite_manifest.json`、`suite_summary.json`（全 seed＋`holdout_summary` 併記）、`developmental_assays.json`、`stage2_ablations.json`、`lowkick_olfaction_comparison.png`（4 パネル図・視覚確認済み）、`README.md`、`part_a/`（`part_a_summary.json`, `part_a_mechanism.png`［4 パネル図・視覚確認済み］, 3 腕ディレクトリ）、全 18 ラン（`runs/<condition>/seed_<k>/`, `seed_4/failure.json` 含む）、全 102 Stage-2 遮断腕（`stage2_ablations/`）。
+  - テスト: `tests\test_lowkick_olfaction_evolution.py`（設定往復・条件契約・`zero_wired` 20 ステップ無変異軌道一致と非ゼロ副産物入力確認、`strip_zero_weight_edges` と `w=0` 分割デッドエンド剪定・`select_effective_stage2_representatives`、`split`→同座標再 `add` の `seeded`/`de_novo` 厳密由来追跡、`probe_functional_chemotaxis`［始祖 0.0・手作り負・状態媒介非ゼロ・`gaussian` 罠検出・`bud`/`reproduce` 分離・ゼロベクトルガード］、Stage-2 逐次/並列 Job Object パリティ＋メタデータ＋再マップ解釈器、Part A `speed=0.80` 土壌パリティ、3 条件×2 seed×40 ステップ スモーク［`holdout_summary`・`workers=1/2` `--analyze-only` パリティ・メタデータ改ざん除外・飽和/欠損/非乖離パイロットゲート・`FileExistsError`］）。全リポジトリ `$env:MPLBACKEND='Agg'; python -m pytest -q` → **919 passed**（既存 913 件無変更・回帰ゼロ確認）。
+
 
 
 
