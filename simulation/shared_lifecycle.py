@@ -23,13 +23,18 @@ from simulation.bending_organism import (
 )
 from simulation.cell import Cell
 from simulation.cppn import (
+    CompatibilityConfig,
     CPPNGenome,
+    InnovationTracker,
     MutationConfig,
     MutationRecord,
+    NEATGenome,
     StructuralMutationConfig,
+    compatibility_distance,
+    crossover,
 )
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
-from simulation.interpreter_genome import InterpreterGenome
+from simulation.interpreter_genome import InterpreterGenome, crossover_interpreter
 from simulation.physics.inertial import (
     InertialPhysicsConfig,
     InertialPhysicsSolver,
@@ -94,6 +99,34 @@ def _genome_hash(genome: CPPNGenome) -> str:
         genome.to_dict(), sort_keys=True, allow_nan=False
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _neat_genome_hash(genome: NEATGenome) -> str:
+    payload = json.dumps(
+        genome.to_dict(), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _copy_crossover_record(record: Mapping[str, object] | None) -> dict | None:
+    if record is None:
+        return None
+    return {
+        "preference": str(record["preference"]),
+        "skipped_cycle_innovations": list(record["skipped_cycle_innovations"]),  # type: ignore[arg-type]
+        "skipped_limit_innovations": list(record["skipped_limit_innovations"]),  # type: ignore[arg-type]
+    }
+
+
+def _copy_interpreter_crossover_record(
+    record: Mapping[str, object] | None,
+) -> dict | None:
+    if record is None:
+        return None
+    return {
+        "differing_slots": int(record["differing_slots"]),  # type: ignore[arg-type]
+        "sources": dict(record["sources"]),  # type: ignore[arg-type]
+    }
 
 
 def _serialize_mutation_record(record: MutationRecord) -> dict:
@@ -1114,6 +1147,137 @@ class SeparationConfig:
         object.__setattr__(self, "speed", spd)
 
 
+_COMPATIBILITY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "c_excess",
+        "c_disjoint",
+        "c_weight",
+        "c_bias",
+        "c_activation",
+        "distance_threshold",
+        "small_genome_threshold",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LocalMatingConfig:
+    """Opt-in local facultative NEAT + InterpreterGenome mating configuration."""
+
+    mating_radius: float = 2.0
+    crossover_prob: float = 1.0
+    compatibility_config: CompatibilityConfig | None = None
+
+    def __post_init__(self) -> None:
+        radius = _require_finite_real(self.mating_radius, "mating_radius")
+        prob = _require_finite_real(self.crossover_prob, "crossover_prob")
+        if prob > 1.0:
+            raise ValueError("crossover_prob must be within [0, 1]")
+        if self.compatibility_config is not None and not isinstance(
+            self.compatibility_config, CompatibilityConfig
+        ):
+            raise ValueError(
+                "compatibility_config must be a CompatibilityConfig or None"
+            )
+        object.__setattr__(self, "mating_radius", radius)
+        object.__setattr__(self, "crossover_prob", prob)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "mating_radius": self.mating_radius,
+            "crossover_prob": self.crossover_prob,
+            "compatibility_config": (
+                None
+                if self.compatibility_config is None
+                else asdict(self.compatibility_config)
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> LocalMatingConfig:
+        if not isinstance(data, Mapping) or set(data.keys()) != {
+            "mating_radius",
+            "crossover_prob",
+            "compatibility_config",
+        }:
+            raise ValueError("invalid LocalMatingConfig dictionary keys")
+        raw_cc = data["compatibility_config"]
+        if raw_cc is None:
+            compat_cfg = None
+        elif (
+            isinstance(raw_cc, Mapping)
+            and set(raw_cc.keys()) == _COMPATIBILITY_CONFIG_KEYS
+        ):
+            compat_cfg = CompatibilityConfig(**raw_cc)  # type: ignore[arg-type]
+        else:
+            raise ValueError(
+                "compatibility_config must be a valid CompatibilityConfig dict or None"
+            )
+        return cls(
+            mating_radius=data["mating_radius"],  # type: ignore[arg-type]
+            crossover_prob=data["crossover_prob"],  # type: ignore[arg-type]
+            compatibility_config=compat_cfg,
+        )
+
+
+def _select_mating_partner_from_candidates(
+    *,
+    parent_agent_id: str,
+    parent_position: Sequence[float] | np.ndarray,
+    parent_neat: NEATGenome,
+    cells: Sequence[tuple[str, Sequence[float] | np.ndarray]],
+    agents_by_id: Mapping[str, tuple[int, NEATGenome]],
+    mating_config: LocalMatingConfig,
+) -> tuple[str | None, float | None, float | None, int]:
+    """Deterministically select closest compatible foreign partner within mating_radius.
+
+    Returns (partner_agent_id, min_cell_distance, compatibility_distance, incompatible_skips).
+    Deduplicates foreign living cells by agent_id keeping minimum Euclidean distance and breaks
+    ties by smallest partner agent_order. Compatibility filter uses strict '<' matching cppn.py.
+    """
+    px = float(parent_position[0])
+    py = float(parent_position[1])
+    radius = mating_config.mating_radius
+    min_dist_by_agent: dict[str, float] = {}
+    for other_agent_id, other_pos in cells:
+        if other_agent_id == parent_agent_id:
+            continue
+        dist = math.hypot(float(other_pos[0]) - px, float(other_pos[1]) - py)
+        if dist <= radius:
+            prev = min_dist_by_agent.get(other_agent_id)
+            if prev is None or dist < prev:
+                min_dist_by_agent[other_agent_id] = dist
+
+    if not min_dist_by_agent:
+        return None, None, None, 0
+
+    candidates = sorted(
+        (
+            (min_dist, agents_by_id[aid][0], aid, agents_by_id[aid][1])
+            for aid, min_dist in min_dist_by_agent.items()
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    dist_cfg = (
+        mating_config.compatibility_config
+        if mating_config.compatibility_config is not None
+        else CompatibilityConfig()
+    )
+    if mating_config.compatibility_config is None:
+        min_dist, _, partner_id, partner_neat = candidates[0]
+        delta = compatibility_distance(parent_neat, partner_neat, dist_cfg)
+        return partner_id, float(min_dist), float(delta), 0
+
+    threshold = dist_cfg.distance_threshold
+    skips = 0
+    for min_dist, _, partner_id, partner_neat in candidates:
+        delta = compatibility_distance(parent_neat, partner_neat, dist_cfg)
+        if delta < threshold:
+            return partner_id, float(min_dist), float(delta), skips
+        skips += 1
+    return None, None, None, skips
+
+
 class SharedLifecycleInterpreter(SlotBasedInterpreter):
     """Map an 11-element Raw Vector to State, bud, contraction, and optional reproduce."""
 
@@ -1225,7 +1389,7 @@ class LifecycleAgent(Agent):
 
     def __init__(
         self,
-        genome: CPPNGenome,
+        genome: CPPNGenome | None = None,
         *,
         agent_order: int = 0,
         parent_agent_id: str | None = None,
@@ -1236,14 +1400,25 @@ class LifecycleAgent(Agent):
         metabolism_type: int = 0,
         tissue_bending: bool = False,
         interpreter_genome: InterpreterGenome | None = None,
+        neat_genome: NEATGenome | None = None,
     ) -> None:
         if not isinstance(tissue_bending, bool):
             raise ValueError("tissue_bending must be a boolean")
+        if neat_genome is not None:
+            if not isinstance(neat_genome, NEATGenome):
+                raise ValueError("neat_genome must be a NEATGenome or None")
+            if genome is not None:
+                raise ValueError(
+                    "cannot specify both genome and neat_genome; genome is derived from neat_genome.to_cppn()"
+                )
+            resolved_genome = neat_genome.to_cppn()
+        else:
+            resolved_genome = genome
         expected_outputs = 15 if tissue_bending else 11
         if (
-            not isinstance(genome, CPPNGenome)
-            or genome.input_size not in SUPPORTED_INPUT_SIZES
-            or genome.output_size != expected_outputs
+            not isinstance(resolved_genome, CPPNGenome)
+            or resolved_genome.input_size not in SUPPORTED_INPUT_SIZES
+            or resolved_genome.output_size != expected_outputs
         ):
             raise ValueError(
                 f"shared lifecycle requires a CPPN with 18, 22, or 26 inputs and {expected_outputs} outputs (25 inputs with byproduct_sensing)"
@@ -1318,7 +1493,12 @@ class LifecycleAgent(Agent):
         self._metabolism_type = int(metabolism_type)
         self._tissue_bending = tissue_bending
         self._interpreter_genome = interpreter_genome
-        super().__init__(genome, interpreter, id=f"agent-{self._agent_order:06d}")
+        self._neat_genome = neat_genome
+        super().__init__(resolved_genome, interpreter, id=f"agent-{self._agent_order:06d}")
+
+    @property
+    def neat_genome(self) -> NEATGenome | None:
+        return self._neat_genome
 
     @property
     def tissue_bending(self) -> bool:
@@ -1364,12 +1544,26 @@ class LifecycleAgent(Agent):
         flip_birth_profile: bool = False,
         flip_metabolism_type: bool = False,
         interpreter_genome: InterpreterGenome | None = None,
+        neat_genome: NEATGenome | None = None,
+        generation: int | None = None,
     ) -> LifecycleAgent:
         """Create an independent offspring Agent inheriting genotype and rules."""
         if not isinstance(flip_birth_profile, bool):
             raise ValueError("flip_birth_profile must be a boolean")
         if not isinstance(flip_metabolism_type, bool):
             raise ValueError("flip_metabolism_type must be a boolean")
+        if generation is None:
+            next_generation = self._generation + 1
+        else:
+            if (
+                not isinstance(generation, Integral)
+                or isinstance(generation, bool)
+                or int(generation) < self._generation + 1
+            ):
+                raise ValueError(
+                    "generation must be an integer >= parent generation + 1"
+                )
+            next_generation = int(generation)
         if flip_birth_profile:
             if self._raw_birth_profile is None:
                 raise ValueError(
@@ -1388,11 +1582,32 @@ class LifecycleAgent(Agent):
             if interpreter_genome is None
             else interpreter_genome
         )
+        if self._neat_genome is not None or neat_genome is not None:
+            if genome is not None:
+                raise ValueError(
+                    "cannot pass explicit genome override when using neat_genome"
+                )
+            if neat_genome is not None and not isinstance(neat_genome, NEATGenome):
+                raise ValueError("neat_genome must be a NEATGenome or None")
+            next_neat = self._neat_genome if neat_genome is None else neat_genome
+            return LifecycleAgent(
+                None,
+                agent_order=agent_order,
+                parent_agent_id=self.id,
+                generation=next_generation,
+                birth_profile=next_birth_profile,
+                profile_one_contraction_slot=self._profile_one_contraction_slot,
+                profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
+                metabolism_type=next_metabolism,
+                tissue_bending=self._tissue_bending,
+                interpreter_genome=next_interpreter,
+                neat_genome=next_neat,
+            )
         return LifecycleAgent(
             self.genome.copy() if genome is None else genome,
             agent_order=agent_order,
             parent_agent_id=self.id,
-            generation=self.generation + 1,
+            generation=next_generation,
             birth_profile=next_birth_profile,
             profile_one_contraction_slot=self._profile_one_contraction_slot,
             profile_one_reproduce_enabled=self._profile_one_reproduce_enabled,
@@ -1557,6 +1772,7 @@ class SharedLifecycleWorld(World):
         metabolism_mutation_prob: float = 0.0,
         interpreter_genome: InterpreterGenome | None = None,
         interpreter_slot_mutation_prob: float = 0.0,
+        mating_config: LocalMatingConfig | None = None,
     ):
         if not isinstance(tissue_bending, bool):
             raise ValueError("tissue_bending must be a boolean")
@@ -1851,6 +2067,18 @@ class SharedLifecycleWorld(World):
             else None
         )
 
+        if mating_config is not None:
+            if not isinstance(mating_config, LocalMatingConfig):
+                raise ValueError("mating_config must be a LocalMatingConfig or None")
+            if bp_mut_prob > 0.0:
+                raise ValueError(
+                    "mating_config is not compatible with birth_profile_mutation_prob > 0"
+                )
+            if meta_mut_prob > 0.0:
+                raise ValueError(
+                    "mating_config is not compatible with metabolism_mutation_prob > 0"
+                )
+
         self.max_cells = int(max_cells)
         self.max_control_intervals = _require_positive_int(
             max_control_intervals, "max_control_intervals"
@@ -1862,6 +2090,14 @@ class SharedLifecycleWorld(World):
         self.birth_profile_mutation_prob = bp_mut_prob
         self.metabolism_mutation_prob = meta_mut_prob
         self.interpreter_slot_mutation_prob = interp_mut_prob
+        self.mating_config = mating_config
+        self.innovation_tracker: InnovationTracker | None = (
+            None
+            if mating_config is None
+            else InnovationTracker(
+                expected_inputs, expected_outputs, genomes[0].output_ids
+            )
+        )
         self.bond_energy_transfer_rate = transfer_rate
         self.environment_sensing = environment_sensing
         self.zero_environment_inputs = zero_environment_inputs
@@ -1955,16 +2191,30 @@ class SharedLifecycleWorld(World):
         founders = []
         cells = []
         for order, g in enumerate(genomes):
-            agent = LifecycleAgent(
-                g.copy() if self._paired_founders else g,
-                agent_order=order,
-                birth_profile=birth_profile,
-                profile_one_contraction_slot=profile_one_contraction_slot,
-                profile_one_reproduce_enabled=resolved_profile_one_reproduce,
-                metabolism_type=founder_metabolisms[order],
-                tissue_bending=tissue_bending,
-                interpreter_genome=resolved_founder_interp,
-            )
+            if self.mating_config is not None:
+                assert self.innovation_tracker is not None
+                founder_neat = NEATGenome.from_cppn(g, self.innovation_tracker)
+                agent = LifecycleAgent(
+                    neat_genome=founder_neat,
+                    agent_order=order,
+                    birth_profile=birth_profile,
+                    profile_one_contraction_slot=profile_one_contraction_slot,
+                    profile_one_reproduce_enabled=resolved_profile_one_reproduce,
+                    metabolism_type=founder_metabolisms[order],
+                    tissue_bending=tissue_bending,
+                    interpreter_genome=resolved_founder_interp,
+                )
+            else:
+                agent = LifecycleAgent(
+                    g.copy() if self._paired_founders else g,
+                    agent_order=order,
+                    birth_profile=birth_profile,
+                    profile_one_contraction_slot=profile_one_contraction_slot,
+                    profile_one_reproduce_enabled=resolved_profile_one_reproduce,
+                    metabolism_type=founder_metabolisms[order],
+                    tissue_bending=tissue_bending,
+                    interpreter_genome=resolved_founder_interp,
+                )
             self._register_agent_lineage(agent, birth_control_interval=0)
             position = (
                 (0.0, 0.0) if founder_positions is None else founder_positions[order]
@@ -2175,6 +2425,12 @@ class SharedLifecycleWorld(World):
         birth_control_interval: int,
         mutations: Sequence[dict] = (),
         interpreter_mutations: Sequence[dict] = (),
+        second_parent_agent_id: str | None = None,
+        mated: bool = False,
+        heterozygous_mating: bool = False,
+        mating_distance: float | None = None,
+        partner_compatibility_distance: float | None = None,
+        nonshared_edges_inherited: int = 0,
     ) -> None:
         entry: dict = {
             "id": agent.id,
@@ -2202,6 +2458,25 @@ class SharedLifecycleWorld(World):
             )
             entry["interpreter_mutation_count"] = len(interpreter_mutations)
             entry["interpreter_mutations"] = [dict(m) for m in interpreter_mutations]
+        if self.mating_config is not None:
+            assert agent.neat_genome is not None
+            entry["second_parent_agent_id"] = second_parent_agent_id
+            entry["mated"] = bool(mated)
+            entry["heterozygous_mating"] = bool(heterozygous_mating)
+            entry["mating_distance"] = (
+                None if mating_distance is None else float(mating_distance)
+            )
+            entry["partner_compatibility_distance"] = (
+                None
+                if partner_compatibility_distance is None
+                else float(partner_compatibility_distance)
+            )
+            entry["nonshared_edges_inherited"] = int(nonshared_edges_inherited)
+            entry["enabled_connection_count"] = sum(
+                1 for c in agent.neat_genome.connections if c.enabled
+            )
+            entry["total_connection_count"] = len(agent.neat_genome.connections)
+            entry["neat_genome_hash"] = _neat_genome_hash(agent.neat_genome)
         self._agent_lineage[agent.id] = entry
         if self._paired_founders:
             self._agent_lineage[agent.id]["founder_agent_id"] = (
@@ -2247,6 +2522,31 @@ class SharedLifecycleWorld(World):
         # from CPPN parameter, structural, birth_profile, and metabolism RNG streams.
         ss = np.random.SeedSequence([self.seed, 0x494E5452, int(child_agent_order)])
         return np.random.Generator(np.random.PCG64(ss))
+
+    def _mating_rng(self, child_agent_order: int) -> np.random.Generator:
+        # Stream tag 0x4D415445 ('MATE') decouples crossover draws from all mutation streams.
+        return np.random.default_rng(
+            np.random.SeedSequence([self.seed, 0x4D415445, int(child_agent_order)])
+        )
+
+    def _select_mating_partner(
+        self, parent_cell: _LifecycleCell
+    ) -> tuple[str | None, float | None, float | None, int]:
+        assert self.mating_config is not None
+        parent_agent: LifecycleAgent = self.agents[parent_cell.agent_id]
+        assert parent_agent.neat_genome is not None
+        return _select_mating_partner_from_candidates(
+            parent_agent_id=parent_cell.agent_id,
+            parent_position=parent_cell.position,
+            parent_neat=parent_agent.neat_genome,
+            cells=[(c.agent_id, c.position) for c in self.cells],
+            agents_by_id={
+                aid: (ag.agent_order, ag.neat_genome)
+                for aid, ag in self.agents.items()
+                if ag.neat_genome is not None
+            },
+            mating_config=self.mating_config,
+        )
 
     @property
     def extinct(self) -> bool:
@@ -2504,53 +2804,199 @@ class SharedLifecycleWorld(World):
         child_velocity = parent_vel_before + half_kick
         parent_vel_after = parent_vel_before - half_kick
 
-        working_genome = parent_agent.genome
-        mutated_genome: CPPNGenome | None = None
         mutation_records: tuple[dict, ...] = ()
-        if self.mutation_config is not None:
-            working_genome, raw_records = working_genome.mutate(
-                self.mutation_config,
-                self._offspring_mutation_rng(self._next_agent_order),
-            )
-            mutated_genome = working_genome
-            mutation_records = tuple(
-                _serialize_mutation_record(r) for r in raw_records
-            )
         structural_record: dict[str, object] | None = None
-        if self.structural_mutation_config is not None:
-            working_genome, structural_record = working_genome.mutate_structure(
-                self.structural_mutation_config,
-                self._structural_mutation_rng(self._next_agent_order),
-            )
-            if structural_record["applied"]:
-                mutated_genome = working_genome
         birth_profile_mutated = False
-        if self.birth_profile_mutation_prob > 0.0:
-            bp_rng = self._birth_profile_mutation_rng(self._next_agent_order)
-            if float(bp_rng.random()) < self.birth_profile_mutation_prob:
-                birth_profile_mutated = True
         metabolism_mutated = False
-        if self.metabolism_mutation_prob > 0.0:
-            meta_rng = self._metabolism_mutation_rng(self._next_agent_order)
-            if float(meta_rng.random()) < self.metabolism_mutation_prob:
-                metabolism_mutated = True
         child_interp: InterpreterGenome | None = None
         interp_changes: list[dict[str, object]] = []
-        if parent_agent.interpreter_genome is not None:
-            if self.interpreter_slot_mutation_prob > 0.0:
-                child_interp, interp_changes = parent_agent.interpreter_genome.mutate(
-                    self.interpreter_slot_mutation_prob,
-                    self._interpreter_mutation_rng(self._next_agent_order),
+        extra_mating_event_fields: dict[str, object] = {}
+        lineage_mating_kwargs: dict[str, object] = {}
+
+        if self.mating_config is None:
+            working_genome = parent_agent.genome
+            mutated_genome: CPPNGenome | None = None
+            if self.mutation_config is not None:
+                working_genome, raw_records = working_genome.mutate(
+                    self.mutation_config,
+                    self._offspring_mutation_rng(self._next_agent_order),
+                )
+                mutated_genome = working_genome
+                mutation_records = tuple(
+                    _serialize_mutation_record(r) for r in raw_records
+                )
+            if self.structural_mutation_config is not None:
+                working_genome, structural_record = working_genome.mutate_structure(
+                    self.structural_mutation_config,
+                    self._structural_mutation_rng(self._next_agent_order),
+                )
+                if structural_record["applied"]:
+                    mutated_genome = working_genome
+            if self.birth_profile_mutation_prob > 0.0:
+                bp_rng = self._birth_profile_mutation_rng(self._next_agent_order)
+                if float(bp_rng.random()) < self.birth_profile_mutation_prob:
+                    birth_profile_mutated = True
+            if self.metabolism_mutation_prob > 0.0:
+                meta_rng = self._metabolism_mutation_rng(self._next_agent_order)
+                if float(meta_rng.random()) < self.metabolism_mutation_prob:
+                    metabolism_mutated = True
+            if parent_agent.interpreter_genome is not None:
+                if self.interpreter_slot_mutation_prob > 0.0:
+                    child_interp, interp_changes = (
+                        parent_agent.interpreter_genome.mutate(
+                            self.interpreter_slot_mutation_prob,
+                            self._interpreter_mutation_rng(self._next_agent_order),
+                        )
+                    )
+                else:
+                    child_interp = parent_agent.interpreter_genome
+            child_agent = parent_agent.inherit_offspring(
+                self._next_agent_order,
+                genome=mutated_genome,
+                flip_birth_profile=birth_profile_mutated,
+                flip_metabolism_type=metabolism_mutated,
+                interpreter_genome=child_interp,
+            )
+        else:
+            assert parent_agent.neat_genome is not None
+            assert self.innovation_tracker is not None
+            partner_id, raw_mating_dist, raw_compat_dist, incompat_skips = (
+                self._select_mating_partner(parent)
+            )
+            do_mate = False
+            mate_rng: np.random.Generator | None = None
+            if partner_id is not None:
+                mate_rng = self._mating_rng(self._next_agent_order)
+                do_mate = float(mate_rng.random()) < self.mating_config.crossover_prob
+
+            if do_mate:
+                assert partner_id is not None and mate_rng is not None
+                partner_agent: LifecycleAgent = self.agents[partner_id]
+                assert partner_agent.neat_genome is not None
+                parent_a = parent_agent.neat_genome
+                parent_b = partner_agent.neat_genome
+                smc = self.structural_mutation_config
+                working_neat, crossover_rec = crossover(
+                    parent_a,
+                    parent_b,
+                    mate_rng,
+                    preference="equal",
+                    max_hidden=None if smc is None else smc.max_hidden,
+                    max_enabled_connections=(
+                        None if smc is None else smc.max_connections
+                    ),
+                )
+                heterozygous_mating = parent_a != parent_b
+                # Count enabled connection innovations inherited from partner (parent_b)
+                # that were not enabled in maternal parent_a.
+                parent_a_enabled = {
+                    c.innovation for c in parent_a.connections if c.enabled
+                }
+                parent_b_enabled = {
+                    c.innovation for c in parent_b.connections if c.enabled
+                }
+                child_enabled = {
+                    c.innovation for c in working_neat.connections if c.enabled
+                }
+                nonshared_edges_inherited = len(
+                    (child_enabled & parent_b_enabled) - parent_a_enabled
+                )
+                if (
+                    parent_agent.interpreter_genome is not None
+                    and partner_agent.interpreter_genome is not None
+                ):
+                    working_interp, interp_crossover_rec = crossover_interpreter(
+                        parent_agent.interpreter_genome,
+                        partner_agent.interpreter_genome,
+                        mate_rng,
+                    )
+                else:
+                    working_interp = parent_agent.interpreter_genome
+                    interp_crossover_rec = None
+                second_parent_agent_id: str | None = partner_agent.id
+                mating_distance: float | None = raw_mating_dist
+                partner_compat_distance: float | None = raw_compat_dist
+                child_generation = (
+                    max(parent_agent.generation, partner_agent.generation) + 1
                 )
             else:
-                child_interp = parent_agent.interpreter_genome
-        child_agent = parent_agent.inherit_offspring(
-            self._next_agent_order,
-            genome=mutated_genome,
-            flip_birth_profile=birth_profile_mutated,
-            flip_metabolism_type=metabolism_mutated,
-            interpreter_genome=child_interp,
-        )
+                working_neat = parent_agent.neat_genome
+                working_interp = parent_agent.interpreter_genome
+                crossover_rec = None
+                interp_crossover_rec = None
+                heterozygous_mating = False
+                nonshared_edges_inherited = 0
+                second_parent_agent_id = None
+                mating_distance = None
+                partner_compat_distance = None
+                child_generation = parent_agent.generation + 1
+
+            pre_mutation_hidden = len(working_neat.nodes) - working_neat.output_size
+            pre_mutation_enabled_connections = sum(
+                1 for c in working_neat.connections if c.enabled
+            )
+
+            if self.mutation_config is not None:
+                working_neat, raw_records = working_neat.mutate(
+                    self.mutation_config,
+                    self._offspring_mutation_rng(self._next_agent_order),
+                )
+                mutation_records = tuple(
+                    _serialize_mutation_record(r) for r in raw_records
+                )
+            if self.structural_mutation_config is not None:
+                working_neat, structural_record = working_neat.mutate_structure(
+                    self.structural_mutation_config,
+                    self._structural_mutation_rng(self._next_agent_order),
+                    self.innovation_tracker,
+                )
+            if working_interp is not None:
+                if self.interpreter_slot_mutation_prob > 0.0:
+                    child_interp, interp_changes = working_interp.mutate(
+                        self.interpreter_slot_mutation_prob,
+                        self._interpreter_mutation_rng(self._next_agent_order),
+                    )
+                else:
+                    child_interp = working_interp
+
+            child_agent = parent_agent.inherit_offspring(
+                self._next_agent_order,
+                neat_genome=working_neat,
+                generation=child_generation,
+                interpreter_genome=child_interp,
+            )
+            lineage_mating_kwargs = {
+                "second_parent_agent_id": second_parent_agent_id,
+                "mated": do_mate,
+                "heterozygous_mating": heterozygous_mating,
+                "mating_distance": mating_distance,
+                "partner_compatibility_distance": partner_compat_distance,
+                "nonshared_edges_inherited": nonshared_edges_inherited,
+            }
+            extra_mating_event_fields = {
+                "second_parent_agent_id": second_parent_agent_id,
+                "mated": bool(do_mate),
+                "heterozygous_mating": bool(heterozygous_mating),
+                "mating_distance": (
+                    None if mating_distance is None else float(mating_distance)
+                ),
+                "partner_compatibility_distance": (
+                    None
+                    if partner_compat_distance is None
+                    else float(partner_compat_distance)
+                ),
+                "incompatible_mating_skips": int(incompat_skips),
+                "nonshared_edges_inherited": int(nonshared_edges_inherited),
+                "pre_mutation_hidden": int(pre_mutation_hidden),
+                "pre_mutation_enabled_connections": int(
+                    pre_mutation_enabled_connections
+                ),
+                "crossover": _copy_crossover_record(crossover_rec),
+                "interpreter_crossover": _copy_interpreter_crossover_record(
+                    interp_crossover_rec
+                ),
+            }
+
         child_genome_hash = _genome_hash(child_agent.genome)
         child = self._new_cell(
             child_agent,
@@ -2578,6 +3024,7 @@ class SharedLifecycleWorld(World):
             birth_control_interval=self.time,
             mutations=mutation_records,
             interpreter_mutations=interp_changes,
+            **lineage_mating_kwargs,
         )
         self.add_cell(child)
         self._next_birth_order += 1
@@ -2622,6 +3069,7 @@ class SharedLifecycleWorld(World):
             parent_energy=energy,
             child_energy=energy,
             **extra_interp_fields,
+            **extra_mating_event_fields,
         )
         return float(reservation.reserved_cost)
 
@@ -2887,6 +3335,10 @@ class SharedLifecycleWorld(World):
         for agent_id, agent in self.agents.items():
             if agent.id != agent_id:
                 raise ValueError("Agent registry key and Agent id differ")
+            if self.mating_config is not None and agent.neat_genome is None:
+                raise ValueError(
+                    f"active agent missing neat_genome in mating mode: {agent_id}"
+                )
             if not agent.cells:
                 raise ValueError(
                     f"active agent has empty cell membership: {agent_id}"
@@ -3382,6 +3834,15 @@ class SharedLifecycleWorld(World):
                     "id": agent.id,
                     "agent_order": agent.agent_order,
                     "parent_agent_id": agent.parent_agent_id,
+                    **(
+                        {
+                            "second_parent_agent_id": self._agent_lineage[agent.id][
+                                "second_parent_agent_id"
+                            ]
+                        }
+                        if self.mating_config is not None
+                        else {}
+                    ),
                     "generation": agent.generation,
                     "birth_profile": agent.birth_profile,
                     "metabolism_type": agent.metabolism_type,
@@ -3448,4 +3909,11 @@ class SharedLifecycleWorld(World):
         if self.byproduct_sensing:
             snap["byproduct_sensing"] = True
             snap["zero_byproduct_inputs"] = self.zero_byproduct_inputs
+        if self.mating_config is not None:
+            assert self.innovation_tracker is not None
+            snap["mating_config"] = self.mating_config.to_dict()
+            snap["innovation_tracker_summary"] = {
+                "next_node_id": self.innovation_tracker.next_node_id,
+                "next_innovation": self.innovation_tracker.next_innovation,
+            }
         return snap

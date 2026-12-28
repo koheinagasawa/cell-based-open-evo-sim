@@ -1498,6 +1498,118 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - 本番 `outputs\lowkick_olfaction_slice4_opt2_v1\`: `suite_manifest.json`、`suite_summary.json`（全 seed＋`holdout_summary` 併記）、`developmental_assays.json`、`stage2_ablations.json`、`lowkick_olfaction_comparison.png`（4 パネル図・視覚確認済み）、`README.md`、`part_a/`（`part_a_summary.json`, `part_a_mechanism.png`［4 パネル図・視覚確認済み］, 3 腕ディレクトリ）、全 18 ラン（`runs/<condition>/seed_<k>/`, `seed_4/failure.json` 含む）、全 102 Stage-2 遮断腕（`stage2_ablations/`）。
   - テスト: `tests\test_lowkick_olfaction_evolution.py`（設定往復・条件契約・`zero_wired` 20 ステップ無変異軌道一致と非ゼロ副産物入力確認、`strip_zero_weight_edges` と `w=0` 分割デッドエンド剪定・`select_effective_stage2_representatives`、`split`→同座標再 `add` の `seeded`/`de_novo` 厳密由来追跡、`probe_functional_chemotaxis`［始祖 0.0・手作り負・状態媒介非ゼロ・`gaussian` 罠検出・`bud`/`reproduce` 分離・ゼロベクトルガード］、Stage-2 逐次/並列 Job Object パリティ＋メタデータ＋再マップ解釈器、Part A `speed=0.80` 土壌パリティ、3 条件×2 seed×40 ステップ スモーク［`holdout_summary`・`workers=1/2` `--analyze-only` パリティ・メタデータ改ざん除外・飽和/欠損/非乖離パイロットゲート・`FileExistsError`］）。全リポジトリ `$env:MPLBACKEND='Agg'; python -m pytest -q` → **919 passed**（既存 913 件無変更・回帰ゼロ確認）。
 
+---
+
+## 戦略 D 生態系トラック スライス 5（M1-a）: 局所任意有性生殖 NEAT と InterpreterGenome 組換え
+
+**状態:** 承認済み・完了（`outputs\local_mating_slice5_v1`, Part A 通過＋Part B `17/18` 検証通過・`acceptance.passed=False`；ユーザー決定［案 a］により `asexual_neat_control` seed 3 の決定論的 `bond_limit` 失敗を隠蔽・再実行せず完了証拠として確定記録；二層ハイブリッド戦略［戦略 D］生態系トラック第 5 スライス完了；**注: 本スライスの `LocalMatingConfig` 交配則は暫定的な実験機構であり、確定した世界法則のデザインではない**）  
+**問い:** Step 1〜2 で検証済みの NEAT 歴史的革新番号（`InnovationTracker` / `NEATGenome` / `crossover` / `compatibility_distance` / `speciate`）および `InterpreterGenome` 相同スロット組換え（`crossover_interpreter`）を、外部選択なしの共有有限生態系 `SharedLifecycleWorld` へ opt-in の暫定局所任意有性生殖（`LocalMatingConfig`）として還流したとき、(Part A・決定論的組換え機構実証) 互いに補完的な 1D 化学勾配辺のみを持つ 2 始祖から、無変異のまま局所交配単独で 2D 二重辺組換え体が決定論的に生成・機能発現するか、(Part B・記述的進化比較) スライス 4 改訂案 2 の固定背景（`11×11` 動的土壌モザイク×`speed=0.80`×増幅変異スケール×未配線始祖）の下で、無制限局所交配（`mating_local`）・互換距離制限付き種分化交配（`mating_speciated`, 厳密 `delta < 0.75`）・NEAT 無性対照（`asexual_neat_control`, `r_mate=0.0`）の 3 条件は、組換え動態・革新/種多様性・多細胞分化・新規嗅覚獲得においてどのように異なるか。  
+**証拠レベルと因果主張の境界:**
+- **暫定的な実験機構の位置づけ（確定した世界法則デザインではない）:** 本スライスで導入した `LocalMatingConfig`（距離 `mating_radius` 内の他 Agent 探索＋`compatibility_distance < threshold` 互換フィルタ）は、有性組換えと生殖隔離が生態系の革新・分化動態を実際に変えるかを検証するための**暫定的な実験機構（experimental scaffolding）であり、確定したボトムアップ世界法則のデザインではない**。将来的には物理接触、Field 媒介の配偶子・胞子、行動媒介の交配要求など、よりボトムアップな交配機構へ置換し得る前提で位置づける。
+- **Part A（機構実証・非進化優位）:** 無変異・縦配置 2 始祖（`((0.0, -0.6), (0.0, 0.6))`）での決定論的組換え機構証明であり、有性生殖の進化的優位性の証拠ではない。
+- **Part B（記述的比較）:** 3 条件 × 6 seed (`0..5`) × `1,500` 区間（検証通過 `17/18` 本＋独立リプレイ全件一致＋2,516 腕 Tank A/B＋72 腕 Stage-2）の記述的比較として設計・評価しており、恣意的な単一仮説合否ゲートは置かない（ただし `asexual_neat_control` の `sexual_births == 0` はパイロット・本番双方の受入ゲートで厳格強制）。
+- **母系第 1 親系統の注記:** 2 始祖実行時の時系列 `founder_i_*` および `shared_scarce_tiles` と系統の `founder_agent_id` は、既存仕様どおり**第 1 親（出産側・母系 `parent_agent_id`）のみ**を追跡する。両親由来の系譜は `lineage.json`・`events_lifecycle.json`・`final_snapshot.json["agents"]` の `second_parent_agent_id` に記録する。
+- **近親交配（kin mating）の注記:** 共通背景では `separation_distance = 1.5 < mating_radius = 2.0` であるため、直前に分裂した親子や近縁個体も交配半径内に入り得る。よって単なる `sexual_births` を遠縁交配（outcrossing）と同一視せず、`heterozygous_sexual_births`（`parent_a != parent_b`）、`nonshared_edges_inherited`（交配後子孫と相手 `parent_b` の双方で有効かつ母系 `parent_a` では有効でなかった接続革新数）、および `partner_compatibility_distance` 分布を明示報告する。
+
+### コア・ハーネス契約（opt-in・`mating_config=None` 完全後方互換）
+
+- **不変ファイル:** `simulation\cppn.py`、`simulation\interpreter_genome.py`、`simulation\physics\`、`ResourceGrid` は一切変更せず、Step 1〜2 の公開 NEAT / `InterpreterGenome` 関数群をそのまま再利用した。
+- **`simulation\shared_lifecycle.py`（T1）:**
+  - `LocalMatingConfig(mating_radius: float = 2.0, crossover_prob: float = 1.0, compatibility_config: CompatibilityConfig | None = None)`（frozen dataclass, `to_dict()` / `from_dict()`、`preference` 欄なし・常に `"equal"`）。有限非負 `mating_radius`・`0 <= crossover_prob <= 1`・`CompatibilityConfig | None` を検証。
+  - `LifecycleAgent`: opt-in `neat_genome: NEATGenome | None = None` を `__init__` と `inherit_offspring(..., neat_genome=None, generation=None)` へ追加（`second_parent_agent_id` は `LifecycleAgent` に保持せず `self._agent_lineage` のみで単一管理）。**単一ソース不変条件:** `neat_genome is not None` のときは `__init__` 内で `neat_genome.to_cppn()` を 1 回だけ導出し、明示 `genome` との併用および `inherit_offspring` での `genome=` 上書きを `ValueError` で拒否する。
+  - `SharedLifecycleWorld(..., mating_config: LocalMatingConfig | None = None)`: 有効時は `birth_profile_mutation_prob == 0.0`・`metabolism_mutation_prob == 0.0` を要求し、`self.innovation_tracker = InnovationTracker(expected_inputs, expected_outputs, founder_output_ids)` を生成して始祖を `NEATGenome.from_cppn` で変換する。
+  - **決定論的パートナー選択・RNG・交配順序（`_finish_spawn` のエネルギー/上限/重複拒否通過後のみ実行；`_reserve_spawn` では呼ばない）:**
+    - 純粋ヘルパー `_select_mating_partner_from_candidates(...)` が、親出産細胞から距離 `<= mating_radius`（境界含む）の他 Agent 生存細胞を `agent_id` で最小距離集約し `(min_dist, partner.agent_order)` 昇順で整列する。互換距離 `delta = compatibility_distance(parent_neat, partner_neat, dist_cfg)` を常時算出し、`compatibility_config is not None` 時は厳密 **`delta < threshold`**（`simulation\cppn.py:1830` と一致）を初めて満たす候補を採用し、不適合候補ごとに `incompatible_mating_skips` を加算する（適合候補不在でも記録）。
+    - 独立 RNG `_mating_rng(child_agent_order)`: `np.random.default_rng(np.random.SeedSequence([self.seed, 0x4D415445, child_agent_order]))`（`'MUTA'`, `'STRU'`, `'INTR'`, `'BPRO'`, `'META'` から完全分離）。
+    - 適合パートナー取得後に `mate_rng.random() < crossover_prob` で交配判定し、成立時は `crossover(parent_a, parent_b, mate_rng, preference="equal", max_hidden=..., max_enabled_connections=...)`（`parent_a`＝出産母系親）、両親とも `InterpreterGenome` 保有時は `crossover_interpreter(...)`、`child_generation = max(gen_a, gen_b) + 1` を適用。直後に `pre_mutation_hidden` / `pre_mutation_enabled_connections` を記録してから `NEATGenome.mutate` → `NEATGenome.mutate_structure(..., self.innovation_tracker)` → `InterpreterGenome.mutate` の順に実行する。
+  - **厳密ガードとコード隔離・既知の結合メモ（`if self.mating_config is not None:`）:** 暫定交配則は厳格な opt-in であり、既定 `mating_config=None` では `snapshot()`・`lineage`・`events` のキー集合および Step 3-C ゴールデン SHA-256 ダイジェストをビット単位で不変に保つ。実装上、交配探索と組換えは `_select_mating_partner_from_candidates` および `_finish_spawn` の `mating_config is not None` 分岐内に隔離されている（`cppn.py`・`interpreter_genome.py`・`physics\`・`ResourceGrid` は無変更）。一方で、現状 `mating_config is not None` が `SharedLifecycleWorld` 内で `NEATGenome`＋`InnovationTracker` を有効化するスイッチも兼ねており（そのため `asexual_neat_control` は `mating_radius=0.0` を指定している）、将来の交配機構へ `LocalMatingConfig` を置換する際は `NEATGenome` 追跡の有効化スイッチと交配則を分離する設計課題がある点を明記する。有効時も `snapshot()` には `mating_config` とコンパクトな `innovation_tracker_summary`（`next_node_id`, `next_innovation`）および各 Agent の `second_parent_agent_id` のみを載せ、全 `neat_genome` や `innovation_tracker.to_dict()` は載せない。
+- **`experiments\shared_lifecycle\ecology.py`（T2）:**
+  - `mating_config` 引回しに加え、`verify_replay=True` 時に `replay_world.innovation_tracker.to_dict() == world.innovation_tracker.to_dict()` を検証。
+  - 構造変異 3-way 照合は `mating_config is None` 経路を無変更に保ち、`mating_config is not None` 時のみ `pre_mutation_hidden` / `pre_mutation_enabled_connections` からの増分 `(dh, dc)` と `agent_birth`・時系列を 3-way 照合（無性 NEAT 出生では `pre_mutation_* == parent_lineage` も追加検証し、有性・無性とも `mated` 集合を `lineage` と突合）。
+  - `mating_config is not None` 時のみ `final_genomes.json` に `neat_genome`、`metadata.json` に `mating_config`、`summary` に 12 件の交配キー（`mating_radius`, `sexual_births`, `asexual_births`, `mating_rate`, `heterozygous_sexual_births`, `mean_partner_compatibility_distance`, `mean_nonshared_edges_inherited`, `incompatible_mating_skips`, `total_innovations`, `max_total_connections_observed`, `skipped_cycle_innovations_total`, `skipped_limit_innovations_total`；0 出生／0 有性時は `None` で `NaN`/`0.0` 偽装なし）を出力。
+- **`experiments\shared_lifecycle\local_mating_evolution.py`（T3）:**
+  - `LowKickOlfactionConfig` のサブクラスではなく**コンポジション** `LocalMatingEvolutionConfig` を採用し、`base_config = LowKickOlfactionConfig(stage2_max_lineages_per_run=1)` を明示設定（最大 Stage-2 腕数 `3 条件 × 6 seed × 1 代表 × 3 摂動 × 2 = 108` 腕、パイロット解析上限 `<= 20.0 min`）。スライス 4 の `_precompute_assay_arms_parallel`・`_execute_stage2_arms_parallel`（`_run_slice4_worker`）へ `cfg.base_config` を渡してそのまま再利用。
+  - NEAT 分割は `"disabled"` を用いるためスライス 4 の `"removed"` 由来ウォーカーは呼ばず、`NEATConnectionGene.innovation` 多様性（`total_innovations`, `unique_innovations_final`, `unique_enabled_innovations_final`）と空集団ガード付き `speciate(surviving_neats, CompatibilityConfig(distance_threshold=0.75))` による最終種数を集計。Part A・Part B・Stage-2 の全段で `metadata["mating_config"]` を検証（`--analyze-only` 含む）。
+  - **Part B 固定背景と 3 条件（始祖 `minimal_hinged_bending_founder_25in()` 未配線 de novo, `1,500` 区間 × `6` seed `0..5` = 18 本）:** `11×11` 動的土壌モザイク（`regen=0.55`）・`evo_max_age=100`・`SeparationConfig(1.5, 0.80)`・`ByproductConfig(3.0, 0.0, 0.50, 0.15, 0.10)`・`CapabilityCostConfig`・`dt=0.005, repulsion=200.0, max_overlap=0.45, max_cells=128`・`weight_std=0.4, add_weight_range=3.0, max_hidden=12, max_connections=36`・`interpreter_slot_mutation_prob=0.005`。3 条件は `mating_local`（`r_mate=2.0`, フィルタなし）、`mating_speciated`（`r_mate=2.0`, `delta < 0.75`）、`asexual_neat_control`（`r_mate=0.0`）。
+
+### Stage-0 パイロットゲート検証（`outputs\local_mating_slice5_pilot_s0`, 全通過）
+
+- **実行コマンド:** `$env:MPLBACKEND='Agg'; python -u -m experiments.shared_lifecycle.local_mating_evolution --out-dir outputs\local_mating_slice5_pilot_s0 --pilot --assay-workers 6`（ディスク `79.8 MiB`）。
+- **判定:** **`pilot_gate.passed=True`**（`reasons=[]`, `mating_speciated_filter_untriggered=False`）。
+  - Part A（500 区間, `4.97s`）通過（無性二重辺組換え `0` vs 局所交配 `33`、probe `-0.932`・4 勾配すべて `< 0`）。
+  - Part B seed 0（3/3 完走・生存・`replay=True`・`cap_hit_rate=0.0`・保存誤差 $\le 5.63\times 10^{-11} \le 5\times 10^{-10}$・維持費会計通過）: `mating_local`（`52.1s / replay 58.7s`, `sexual=1,164`, 互換距離中央値 `0.466`［IQR `0.247..0.899`, mean `0.596`, max `2.469`］）、`mating_speciated`（`52.9s / replay 55.9s`, `sexual=1,363`, **`incompatible_mating_skips=921`**［`delta < 0.75` 正常発火］）、`asexual_neat_control`（`39.7s / replay 44.2s`, `sexual=0`）。
+  - 6 ワーカー解析 `120.23s`（Stage-2 実測 18 腕 `18.40s`, `max_assay_arm=4.33s <= 15.0s`, `max_stage2_arm=12.18s <= 60.0s`）、18 本外挿解析 **`11.72 min <= 20.0 min`**・外挿総時間 **`42.16 min <= 120.0 min`**。
+
+### 本番 18 本実行結果（`outputs\local_mating_slice5_v1`, `17/18` 検証通過・`acceptance.passed=False`）
+
+- **実行コマンドと運用実績:**
+  - `$env:MPLBACKEND='Agg'; python -u -m experiments.shared_lifecycle.local_mating_evolution --out-dir outputs\local_mating_slice5_v1 --assay-workers 6`（Part A `5.08s`＋Part B 本試行計 `977.6s`＋独立リプレイ計 `1,009.7s`＋6 ワーカー解析 `753.1s`［Tank A 1,258 腕＋Tank B 1,258 腕＝2,516 腕、単一腕最大 `6.38s`＋Stage-2 72 腕 `154.9s`、単一腕最大 `31.09s`］＝総実行時間約 `45.8 分`、ディスク `418.3 MiB`）。
+- **技術的検証と `1/18` 決定論的物理失敗の透明記録:**
+  - **`acceptance.passed=False`（`17/18` 検証通過・失敗 1 件）:** 唯一の失敗は **`asexual_neat_control` seed 3** で、制御区間 `1461/1500`（`t=146.115`）に `failure_reason='bond_limit'`（`bond_limit (after): cell-001897, cell-001901`, `max_bond_ratio=2.2`）で決定論的停止した（`replay_exact_match=True`, 保存誤差最大 `resource=1.09e-10 / cell=5.30e-11`, `final_cells=75, births=1,453, sexual_births=0, max_cells_per_agent_observed=16, max_hinges=20`）。スライス 4 改訂案 2（`seed=4` `bond_limit`）と同じ背景物理レジームにおける大型多細胞体での結合伸長上限ヒットであり、ユーザー決定（案 a）により隠蔽・再実行せず `17/18`・`acceptance.passed=False` として確定記録した。
+  - **孤立タンク非タイムアウト失敗の透明記録:** Tank A / Tank B 全 2,516 腕および Stage-2 全 72 腕でタイムアウト `0`・`unexpected_reproduce == 0`。非タイムアウト `bond_limit` は `mating_speciated` で Tank A `6` 腕・Tank B `1` 腕、`asexual_neat_control` で Tank A `4` 腕・Tank B `0` 腕、`mating_local` で `0 / 0` 腕が発生し、いずれも `ok` 統計から分離して集計した。
+  - **検証通過 17 本の整合性:** 全 17 本（`mating_local` 6/6, `mating_speciated` 6/6, `asexual_neat_control` 5/6）で `1500/1500` 完走・`replay_exact_match=True`（`innovation_tracker` 一致含む）・`non_stem_agent_births == 0`・`cumulative_intake_b == 0.0`・維持費会計検証全通過・全段 `metadata.json`（`mating_config` 含む）一致・保存誤差最大 `resource=1.75e-10 / cell=1.86e-10`（全件 $\le 10^{-9}$）・`max_cells_cap_hit_rate == 0.0000`（全 17 本）・Tank A 等方解析残差最大 `7.28e-15`（436 `ok` ペア）・Tank B 端非接触（最大 `47.58 < 55.8`）。`asexual_neat_control` は全本で `sexual_births == 0`、`mating_speciated` は全 6/6 seed で `incompatible_mating_skips > 0`（`filter_untriggered_seeds == []`）、両有性条件とも `recombination_practically_unexercised_seeds == []`。
+
+#### Part A 決定論的組換え機構実証結果（`outputs\local_mating_slice5_v1\part_a`, 500 区間, 無変異, 縦配置 2 始祖, `passed=True`；進化優位性の証拠ではない）
+
+| 腕 | `r_mate` | 総出生 | 有性出生（異型） | 正規二重辺組換え体出生（初出区間） | `replay_exact_match` | 保存誤差最大 (res / cell) |
+|---|---:|---:|---:|---:|---|---:|
+| `part_a_asexual_neat` | 0.0 | 42 | 0 (0) | **0** (—) | `True` | `1.14e-12 / 2.30e-12` |
+| `part_a_local_mating` | 2.0 | 33 | **27** (2) | **33** (`t=3`) | `True` | `1.02e-12 / 8.81e-13` |
+
+- **条件付き機能走化性プローブ（`probe_functional_chemotaxis`, Profile 0 幹細胞 4 合成勾配）:**
+  - Founder A（`23->34: -6.0` のみ）: 全体 `-0.4557`（`+x: -0.8750, -x: -0.9478, +y: +0.8600, -y: -0.8600`）
+  - Founder B（`24->35: -6.0` のみ）: 全体 `-0.4763`（`+x: +0.5004, -x: -0.5004, +y: -0.9204, -y: -0.9850`）
+  - 正規二重辺組換え体（`23->34`＋`24->35`）: 全体 **`-0.9320`**（`+x: -0.8750, -x: -0.9478, +y: -0.9204, -y: -0.9850`；4 勾配すべて `< 0.0` かつ `min(A, B) - 0.1` 未満を達成）。
+
+#### Part B 記述的比較（1）：組換え動態と NEAT 革新・種多様性（検証通過ランの per-seed 中央値［IQR］）
+
+| 指標 | `mating_local` (`n=6`, 生存 `5`) | `mating_speciated` (`n=6`, 生存 `6`) | `asexual_neat_control` (`n=5`, 生存 `5`［s3 `bond_limit`］) |
+|---|---|---|---|
+| 有性出生 `sexual_births` / 交配率 `mating_rate` | 814.5 [268.8] / **0.942** [0.019] | **1,138.0** [171.8] / 0.872 [0.053] | **0.0** [0.0] / **0.000** [0.000] |
+| 異型有性出生 `heterozygous_sexual_births` | 814.5 [268.8] (100%) | 1,138.0 [171.8] (100%) | 0.0 [0.0] |
+| 相手互換距離 `mean_partner_compatibility_distance` | **0.508** [0.096] | **0.279** [0.016] | N/A |
+| 継承非共有辺 `mean_nonshared_edges_inherited` | **0.955** [0.247] | 0.433 [0.125] | N/A |
+| 不適合スキップ `incompatible_mating_skips` | 0.0 [0.0] | **408.5** [385.5] (全 6/6 発火: `339..921`) | 0.0 [0.0] |
+| `InterpreterGenome` 異型組換え回数 | 453.0 [275.2] | 445.5 [160.8] | 0.0 [0.0] |
+| 累計革新数 `total_innovations` | 143.5 [32.8] | 215.5 [33.0] | **224.0** [18.0] |
+| **最終ユニーク革新 `unique_innovations_final`** | 54.0 [16.2] (`0..63`) | **69.5** [4.8] (**`60..79`**, 非重複 +44.8%) | 48.0 [2.0] (`43..58`) |
+| 最終有効革新 `unique_enabled_innovations_final` | 49.5 [13.5] | **65.0** [5.2] | 45.0 [3.0] |
+| 最終種数 `final_species_count`（`delta < 0.75`） | 3.0 [0.8] (`0..6`) | **5.0** [0.0] (`5..7`) | **6.0** [2.0] (`5..7`) |
+| 最大種占有率 `final_largest_species_fraction` | 0.556 [0.136] (`n=5`) | 0.433 [0.254] (`n=6`) | 0.397 [0.073] (`n=5`) |
+| 最大総接続 `max_total_connections_observed` / 無効辺平均 | **47.0** [3.8] / **8.95** [3.09] | 41.0 [4.2] / 7.71 [2.56] | 27.0 [2.0] / 2.62 [2.70] |
+| 上限スキップ `skipped_limit_innovations_total`（cycle） | **117.0** [536.2] (max `1,098`; cycle `0`) | **0.0** [1.5] (max `4`; cycle `0`) | 0.0 [0.0] (cycle `0`) |
+| Rarefied Genomes / Interps (`k=10`) | 10.00 / 7.03 [0.69] (`n=5`) | 10.00 / 6.76 [0.87] (`n=6`) | 10.00 / 6.08 [0.51] (`n=5`) |
+
+#### Part B 記述的比較（2）：生態・多細胞分化・ボディプラン・嗅覚・Stage-2
+
+| 指標 | `mating_local` (`n=6`, 生存 `5`) | `mating_speciated` (`n=6`, 生存 `6`) | `asexual_neat_control` (`n=5`, 生存 `5`) |
+|---|---|---|---|
+| 生存数（絶滅詳細） | 5/6（s4 が `t=1182` で絶滅） | **6/6** | 5/5（s3 は `t=1461` `bond_limit`） |
+| 累計採餌 `cumulative_intake` | 50,239.3 [6,628.0] | **57,539.7** [2,157.5] | 56,438.8 [1,487.4] |
+| 総出生 `agent_births` / `birth_overlap` 拒否率 | 848.5 [321.2] / 0.630 [0.041] | 1,284.5 [277.5] / **0.531** [0.088] | **1,563.0** [182.0] / 0.571 [0.086] |
+| 飽和率 `max_cells_cap_hit_rate` | 0.0000 [0.0000] | 0.0000 [0.0000] | 0.0000 [0.0000] |
+| Tank B 分化率 `tank_b_frac_differentiated` | **0.700** [0.193] (`n=5`) | **0.653** [0.322] (`n=6`) | 0.455 [0.413] (`n=5`) |
+| Tank B 5 区分集計 (`all_stem / P0+P1 / P0+P2 / 3-tissue / stemless`) | `51 / 8 / 51 / 15 (12.0%) / 0` (`n=125`) | `92 / 45 / 95 / 23 (9.0%) / 0` (`n=255`) | `171 / 25 / 54 / 6 (2.3%) / 0` (`n=256`) |
+| Tank A 平均 `rft_disp` | 0.0068 [0.0533] (`n=5`) | 0.0133 [0.0195] (`n=6`) | 0.0032 [0.0311] (`n=5`) |
+| 実効 `{22..24}` 嗅覚到達率 (full) | 0.964 [0.150] (`n=5`) | 0.382 [0.675] (`n=6`) | 0.017 [0.618] (`n=5`) |
+| 条件付き機能走化性 `repro_alignment` / `bud_alignment` | `0.0000` [0.0181] (min `-0.155`) / `0.0000` | `0.0000` [0.0046] / `0.0000` | `0.0000` [0.0000] / `0.0000` |
+| Stage-2 遮断 (`adaptive / neutral / deleterious / no_edge / failed`) | `0 / 4 / 0 / 1 (s3) / 0` | `0 / 5 / 0 / 1 (s4) / 0` | `0 / 3 / 0 / 2 (s1, s4) / 0` |
+
+- **観察（事実）:**
+  - **Part A:** 無変異 2 始祖から、無性対照では二重辺組換え体が `0/42` 件だったのに対し、局所交配では `t=3` で正規二重辺組換え体が初回誕生して計 `33/33` 件（うち有性 `27` 件、その後の無性増殖含む）生じ、4 合成勾配すべてで負の走化性整合（`-0.9320`）を示した。
+  - **無制限局所交配（`mating_local`）の肥大・低下:** `mating_local` は全 6 seed で高い交配率（`0.942`）・大きい相手互換距離（`0.508`）・高い非共有辺継承（`0.955`）を示した一方、最大総接続 `47.0`・平均無効辺 `8.95`・上限スキップ中央値 `117.0`（最大 `1,098`）とトポロジが肥大し、最終種数 `3.0`・累計革新 `143.5`・出生数 `848.5`・採餌 `50,239` は 3 条件中最低、`seed=4` が `t=1182` で絶滅した。
+  - **互換距離フィルタ（`mating_speciated`, `delta < 0.75`）の救済と革新保持増:** `mating_speciated` は全 6/6 seed で互換スキップが発火し（中央値 `408.5`, 範囲 `339..921`）、相手互換距離を `0.279` へ半減させ、`skipped_limit_innovations_total` を中央値 `0.0`（最大 `4`）へ抑えつつ **6/6 全 seed 生存**・3 条件中最高の累計採餌中央値（`57,539.7`）・最終種数 `5.0`（IQR `0.0`）を維持した。さらに最終生存集団が保持するユニーク革新数 `unique_innovations_final` は中央値 **`69.5`（範囲 `60..79`）** となり、`asexual_neat_control`（中央値 `48.0`, 範囲 `43..58`）に対して全生存 seed で範囲非重複のまま **+44.8%（約 +45%）** 高かった。
+  - **多細胞分化率・3 組織ボディプランと新規嗅覚:** Tank B 分化率は両有性条件（`mating_local: 0.700`, `mating_speciated: 0.653`）および 3 組織体比率（`12.0%`, `9.0%`）が `asexual_neat_control`（`0.455`, `2.3%`）より高い中央値を示した（ただし `n=5..6` で seed 間 IQR `0.19〜0.41` と幅あり）。一方、未配線始祖からの de novo 嗅覚については実効 `{22..24}` 辺が 12/16 生存ランで出現したものの、Stage-2 因果遮断では **全 12 代表が `neutral_hitchhiking`、`adaptive_olfaction == 0`** であり、機能走化性プローブ中央値も全 3 条件で `~0.0` に留まった。
+- **解釈（観察との分離）と限界:**
+  - **無制限交配による構造的アウトブリーディング低下と種分化交配による緩和:** `preference="equal"` の無制限交配（`mating_local`）では異系統間の非共有辺が急速に和集合化して `max_connections=36` 上限・無効辺蓄積・機能破綻（繁殖低下・種数減・s4 絶滅）を招いたのに対し、厳密 `delta < 0.75` の局所互換フィルタ（`mating_speciated`）は異種間交配の破綻を抑止しつつ同種内での革新共有を維持し、無性系譜で起こりやすいクローン置換による革新喪失を減らした（結果として累計革新数は無性と同水準でも最終生存革新プールが約 +45% 大きく維持された）と整合する。
+  - **新規 2D 嗅覚創発には不十分:** 局所交配＋種分化により最終革新プールと分化ボディプランは増えたものの、`1,500` 区間・`speed=0.80` の環境では新規（未配線）状態からの適応的化学走化性は 0 件であり、交配導入だけでは弱い空間選択圧や 1D 鎖・木構造身体制約を乗り越える新規感覚運動適応には至らないことが確認された。
+  - **限界:** (1) `asexual_neat_control` seed 3 の `bond_limit` 停止により無性対照の検証サンプルは `n=5`（`acceptance.passed=False`）。(2) `LocalMatingConfig`（半径検索＋互換距離フィルタ）は暫定的な実験機構であり、確定した世界法則デザインではない（将来の物理接触・Field 媒介配偶子/胞子・行動媒介交配等へ置換する際は `mating_config is not None` と `NEATGenome`/`InnovationTracker` 有効化の結合も分離する）。(3) `separation_distance=1.5 < mating_radius=2.0` による近親交配混在は定量的には異型率 100%・互換距離 `0.279/0.508` で把握しているが、近縁交配禁止（最小距離下限）との比較は行っていない。(4) 分化率・`three_tissue` 増加は `n=5..6` の記述的傾向であり、因果確認にはさらなる統計検証や介入が必要。(5) 強 RFT 遊泳や OEE の証拠とはしない。
+- **成果物と検証:**
+  - パイロット保全: `outputs\local_mating_slice5_pilot_s0\`（`pilot_gate.passed=True`）。
+  - 本番 `outputs\local_mating_slice5_v1\`: `suite_manifest.json`、`suite_summary.json`、`developmental_assays.json`、`stage2_ablations.json`、`part_a_mechanism.png`（視覚確認済み）、`local_mating_comparison.png`（視覚確認済み）、`README.md`、`part_a/`（`part_a_summary.json`＋2 腕）、全 18 ラン（`runs/<condition>/seed_<k>/`, `asexual_neat_control/seed_3/failure.json` 含む）、全 72 Stage-2 遮断腕（`stage2_ablations/`）。
+  - テスト: `tests\test_shared_lifecycle.py`（7 件追加：決定論オラクル［`crossover` / `crossover_interpreter` `"first"`+`"second"` / `mutate` / `mutate_structure` / `InnovationTracker` 完全一致］、半径境界 `1.999/2.0/2.001`・同 Agent 除外・3 個体等距離タイブレーク、厳密 `<` 互換距離・スキップ加算、和集合上限 `skipped_limit_innovations`＋後続 `mutate_structure`、無変異有性・無性 NEAT 3-way 照合＋リプレイ `innovation_tracker` 一致、`mating_config=None` 厳密キー集合後方互換）および `tests\test_local_mating_evolution.py`（3 件追加：設定往復と `base_config.stage2_max_lineages_per_run==1`、Part A 縦配置 2 始祖組換え実証、3 条件×2 seed×40 step 直列/2 ワーカー並列一致＋Stage-2 `_run_slice4_worker` 稼働＋`--analyze-only`＋`FileExistsError` 保護）。全リポジトリ `$env:MPLBACKEND='Agg'; python -m pytest -q` → **929 passed**（Step 3-C ゴールデン SHA-256 含め回帰ゼロ確認）。
+
+
 
 
 

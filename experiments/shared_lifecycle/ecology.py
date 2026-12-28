@@ -38,6 +38,7 @@ from simulation.shared_lifecycle import (
     SIGNAL_INPUT_IDS,
     DeathConfig,
     EnergyCostConfig,
+    LocalMatingConfig,
     ResourceGridConfig,
     SeparationConfig,
     SharedLifecycleWorld,
@@ -488,6 +489,7 @@ def _execute_world(
     metabolism_mutation_prob: float = 0.0,
     interpreter_genome: InterpreterGenome | None = None,
     interpreter_slot_mutation_prob: float = 0.0,
+    mating_config: LocalMatingConfig | None = None,
     initial_snapshot: dict | None = None,
 ) -> tuple[SharedLifecycleWorld, dict[str, list[float]], str, str | None, float]:
     steps_int, limit_int = _validate_control_budget(
@@ -546,6 +548,7 @@ def _execute_world(
         metabolism_mutation_prob=metabolism_mutation_prob,
         interpreter_genome=interpreter_genome,
         interpreter_slot_mutation_prob=interpreter_slot_mutation_prob,
+        mating_config=mating_config,
     )
     series: dict[str, list[float]] = {col: [] for col in METRIC_COLUMNS}
     if tissue_bending:
@@ -834,6 +837,7 @@ def run_single_ecology(
     metabolism_mutation_prob: float = 0.0,
     interpreter_genome: InterpreterGenome | None = None,
     interpreter_slot_mutation_prob: float = 0.0,
+    mating_config: LocalMatingConfig | None = None,
     save_final_genomes: bool = False,
     purpose: str | None = None,
 ) -> dict:
@@ -898,6 +902,7 @@ def run_single_ecology(
         "metabolism_mutation_prob": metabolism_mutation_prob,
         "interpreter_genome": interpreter_genome,
         "interpreter_slot_mutation_prob": interpreter_slot_mutation_prob,
+        "mating_config": mating_config,
     }
     world, series, status, failure_reason, elapsed = _execute_world(**exec_kwargs)
 
@@ -970,6 +975,9 @@ def run_single_ecology(
                 row["interpreter_differing_loci"] = int(
                     agent.interpreter_genome.differing_loci_from_default()
                 )
+            if mating_config is not None:
+                assert agent.neat_genome is not None
+                row["neat_genome"] = agent.neat_genome.to_dict()
             final_genomes_payload.append(row)
         _write_json(out_path / "final_genomes.json", final_genomes_payload)
     if world.failure is not None:
@@ -1051,6 +1059,8 @@ def run_single_ecology(
     if byproduct_sensing:
         metadata["byproduct_sensing"] = True
         metadata["zero_byproduct_inputs"] = bool(zero_byproduct_inputs)
+    if mating_config is not None:
+        metadata["mating_config"] = mating_config.to_dict()
     _write_json(out_path / "metadata.json", metadata)
 
     max_res_err, max_cell_err = _conservation_errors(world)
@@ -1083,6 +1093,15 @@ def run_single_ecology(
                 and replay_world.balance_history == world.balance_history
                 and replay_world.agent_lineage == world.agent_lineage
                 and replay_world.snapshot() == world.snapshot()
+                and (
+                    mating_config is None
+                    or (
+                        replay_world.innovation_tracker is not None
+                        and world.innovation_tracker is not None
+                        and replay_world.innovation_tracker.to_dict()
+                        == world.innovation_tracker.to_dict()
+                    )
+                )
             )
             if not replay_exact_match:
                 raise RuntimeError(
@@ -1213,24 +1232,78 @@ def run_single_ecology(
 
     # Independent 3-way cross-check for structural mutations: lineage graph-size
     # deltas (skipping founders) vs agent_birth structural_mutation records vs series.
+    # Under mating_config, compare against post-crossover pre_mutation_* counts so
+    # sexual recombination changes are decoupled from structural mutation deltas.
     lineage_struct_ops: dict[str, str] = {}
-    for entry in lineage:
-        parent_id = entry["parent_agent_id"]
-        if parent_id is None:
-            continue
-        parent_entry = lineage_by_id[parent_id]
-        dh = int(entry["hidden_nodes"]) - int(parent_entry["hidden_nodes"])
-        dc = int(entry["connection_count"]) - int(parent_entry["connection_count"])
-        if (dh, dc) == (1, 1):
-            lineage_struct_ops[entry["id"]] = "split"
-        elif (dh, dc) == (0, 1):
-            lineage_struct_ops[entry["id"]] = "add"
-        elif (dh, dc) == (0, 0):
-            continue
-        else:
+    if mating_config is None:
+        for entry in lineage:
+            parent_id = entry["parent_agent_id"]
+            if parent_id is None:
+                continue
+            parent_entry = lineage_by_id[parent_id]
+            dh = int(entry["hidden_nodes"]) - int(parent_entry["hidden_nodes"])
+            dc = int(entry["connection_count"]) - int(parent_entry["connection_count"])
+            if (dh, dc) == (1, 1):
+                lineage_struct_ops[entry["id"]] = "split"
+            elif (dh, dc) == (0, 1):
+                lineage_struct_ops[entry["id"]] = "add"
+            elif (dh, dc) == (0, 0):
+                continue
+            else:
+                raise RuntimeError(
+                    f"unexpected structural graph delta ({dh}, {dc}) for agent {entry['id']}"
+                )
+    else:
+        birth_event_by_child = {e["child_agent_id"]: e for e in agent_birth_events}
+        lineage_mated_ids = {e["id"] for e in lineage if e.get("mated")}
+        event_mated_ids = {
+            e["child_agent_id"] for e in agent_birth_events if e.get("mated")
+        }
+        if lineage_mated_ids != event_mated_ids:
             raise RuntimeError(
-                f"unexpected structural graph delta ({dh}, {dc}) for agent {entry['id']}"
+                f"mating flag mismatch between lineage ({len(lineage_mated_ids)}) "
+                f"and agent_birth events ({len(event_mated_ids)})"
             )
+        for entry in lineage:
+            if int(entry["connection_count"]) != int(entry["enabled_connection_count"]):
+                raise RuntimeError(
+                    f"connection_count ({entry['connection_count']}) disagrees with "
+                    f"enabled_connection_count ({entry['enabled_connection_count']}) "
+                    f"for agent {entry['id']}"
+                )
+            parent_id = entry["parent_agent_id"]
+            if parent_id is None:
+                continue
+            ev = birth_event_by_child.get(entry["id"])
+            if ev is None:
+                raise RuntimeError(
+                    f"missing agent_birth event for lineage entry {entry['id']}"
+                )
+            pre_h = int(ev["pre_mutation_hidden"])
+            pre_c = int(ev["pre_mutation_enabled_connections"])
+            if not ev.get("mated"):
+                parent_entry = lineage_by_id[parent_id]
+                if pre_h != int(parent_entry["hidden_nodes"]) or pre_c != int(
+                    parent_entry["connection_count"]
+                ):
+                    raise RuntimeError(
+                        f"asexual NEAT pre_mutation counts ({pre_h}, {pre_c}) disagree "
+                        f"with parent lineage ({parent_entry['hidden_nodes']}, "
+                        f"{parent_entry['connection_count']}) for agent {entry['id']}"
+                    )
+            dh = int(entry["hidden_nodes"]) - pre_h
+            dc = int(entry["connection_count"]) - pre_c
+            if (dh, dc) == (1, 1):
+                lineage_struct_ops[entry["id"]] = "split"
+            elif (dh, dc) == (0, 1):
+                lineage_struct_ops[entry["id"]] = "add"
+            elif (dh, dc) == (0, 0):
+                continue
+            else:
+                raise RuntimeError(
+                    f"unexpected post-crossover structural graph delta ({dh}, {dc}) "
+                    f"for agent {entry['id']}"
+                )
     event_struct_ops = {
         e["child_agent_id"]: str(e["structural_mutation"]["operation"])
         for e in agent_birth_events
@@ -1726,6 +1799,64 @@ def run_single_ecology(
                     and ev["structural_mutation"]["change"].get("source")
                     in BYPRODUCT_SENSING_INPUT_IDS
                 ),
+            }
+        )
+    if mating_config is not None:
+        assert world.innovation_tracker is not None
+        total_births = len(agent_birth_events)
+        mated_birth_events = [e for e in agent_birth_events if e.get("mated")]
+        sexual_births = len(mated_birth_events)
+        asexual_births = total_births - sexual_births
+        heterozygous_sexual_births = sum(
+            1 for e in mated_birth_events if e.get("heterozygous_mating")
+        )
+        mean_partner_compat: float | None = (
+            None
+            if sexual_births == 0
+            else float(
+                sum(float(e["partner_compatibility_distance"]) for e in mated_birth_events)
+                / sexual_births
+            )
+        )
+        mean_nonshared_edges: float | None = (
+            None
+            if sexual_births == 0
+            else float(
+                sum(int(e["nonshared_edges_inherited"]) for e in mated_birth_events)
+                / sexual_births
+            )
+        )
+        incompatible_mating_skips_total = sum(
+            int(e.get("incompatible_mating_skips", 0)) for e in agent_birth_events
+        )
+        skipped_cycle_total = sum(
+            len(e["crossover"]["skipped_cycle_innovations"])
+            for e in mated_birth_events
+            if isinstance(e.get("crossover"), dict)
+        )
+        skipped_limit_total = sum(
+            len(e["crossover"]["skipped_limit_innovations"])
+            for e in mated_birth_events
+            if isinstance(e.get("crossover"), dict)
+        )
+        summary.update(
+            {
+                "mating_radius": float(mating_config.mating_radius),
+                "sexual_births": int(sexual_births),
+                "asexual_births": int(asexual_births),
+                "mating_rate": (
+                    None if total_births == 0 else float(sexual_births / total_births)
+                ),
+                "heterozygous_sexual_births": int(heterozygous_sexual_births),
+                "mean_partner_compatibility_distance": mean_partner_compat,
+                "mean_nonshared_edges_inherited": mean_nonshared_edges,
+                "incompatible_mating_skips": int(incompatible_mating_skips_total),
+                "total_innovations": int(world.innovation_tracker.next_innovation),
+                "max_total_connections_observed": max(
+                    (int(e["total_connection_count"]) for e in lineage), default=0
+                ),
+                "skipped_cycle_innovations_total": int(skipped_cycle_total),
+                "skipped_limit_innovations_total": int(skipped_limit_total),
             }
         )
     return summary

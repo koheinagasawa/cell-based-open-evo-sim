@@ -5921,6 +5921,774 @@ def test_byproduct_sensing_validation_and_backward_compatibility():
     assert run_25() == run_25()
 
 
+def test_local_mating_config_and_lifecycle_agent_neat_validation():
+    from simulation.cppn import CompatibilityConfig, InnovationTracker, NEATGenome
+    from simulation.shared_lifecycle import LocalMatingConfig
+
+    cfg_default = LocalMatingConfig()
+    assert cfg_default.mating_radius == 2.0
+    assert cfg_default.crossover_prob == 1.0
+    assert cfg_default.compatibility_config is None
+    assert not hasattr(cfg_default, "preference")
+    assert LocalMatingConfig.from_dict(cfg_default.to_dict()) == cfg_default
+
+    cfg_spec = LocalMatingConfig(
+        mating_radius=1.5,
+        crossover_prob=0.75,
+        compatibility_config=CompatibilityConfig(distance_threshold=0.75),
+    )
+    assert LocalMatingConfig.from_dict(cfg_spec.to_dict()) == cfg_spec
+
+    for bad_kwargs in (
+        {"mating_radius": -0.1},
+        {"mating_radius": float("nan")},
+        {"mating_radius": True},
+        {"crossover_prob": -0.01},
+        {"crossover_prob": 1.01},
+        {"crossover_prob": float("inf")},
+        {"compatibility_config": {"distance_threshold": 0.75}},
+    ):
+        with pytest.raises(ValueError):
+            LocalMatingConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        LocalMatingConfig.from_dict({"mating_radius": 2.0})
+    with pytest.raises(ValueError):
+        LocalMatingConfig.from_dict(
+            {
+                "mating_radius": 2.0,
+                "crossover_prob": 1.0,
+                "compatibility_config": None,
+                "preference": "equal",
+            }
+        )
+
+    # LifecycleAgent single-source NEAT invariant.
+    g = make_lifecycle_genome(reproduce_gate=1.0)
+    tracker = InnovationTracker(18, 11, g.output_ids)
+    neat_g = NEATGenome.from_cppn(g, tracker)
+    agent = LifecycleAgent(neat_genome=neat_g, agent_order=0)
+    assert agent.neat_genome == neat_g
+    assert agent.genome == neat_g.to_cppn()
+    assert not hasattr(agent, "second_parent_agent_id")
+
+    with pytest.raises(ValueError, match="neat_genome"):
+        LifecycleAgent(g, neat_genome=neat_g)
+    with pytest.raises(ValueError, match="neat_genome"):
+        LifecycleAgent(neat_genome="bad")  # type: ignore[arg-type]
+
+    child_inherited = agent.inherit_offspring(1)
+    assert child_inherited.neat_genome == neat_g
+    assert child_inherited.generation == 1
+
+    child_gen = agent.inherit_offspring(2, neat_genome=neat_g, generation=4)
+    assert child_gen.generation == 4
+    with pytest.raises(ValueError, match="genome"):
+        agent.inherit_offspring(3, genome=g.copy())
+    with pytest.raises(ValueError, match="generation"):
+        agent.inherit_offspring(4, generation=0)
+
+    # SharedLifecycleWorld mating_config validation and exclusions.
+    with pytest.raises(ValueError, match="mating_config"):
+        SharedLifecycleWorld(g.copy(), mating_config="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="birth_profile_mutation_prob"):
+        SharedLifecycleWorld(
+            g.copy(),
+            birth_profile=0,
+            birth_profile_mutation_prob=0.1,
+            mating_config=cfg_default,
+        )
+    from simulation.shared_lifecycle import ByproductConfig
+
+    res_bp = ResourceGridConfig(
+        width=5,
+        height=5,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.5,
+        max_intake_per_cell=1.0,
+        byproduct=ByproductConfig(capacity=2.0, excretion_fraction=0.5),
+    )
+    with pytest.raises(ValueError, match="metabolism_mutation_prob"):
+        SharedLifecycleWorld(
+            g.copy(),
+            resource_config=res_bp,
+            metabolism_mutation_prob=0.1,
+            mating_config=cfg_default,
+        )
+
+
+def test_local_mating_deterministic_oracle_cppn_and_interpreter_recombination():
+    from simulation.cppn import (
+        CompatibilityConfig,
+        InnovationTracker,
+        NEATGenome,
+        compatibility_distance,
+        crossover,
+    )
+    from simulation.interpreter_genome import InterpreterGenome, crossover_interpreter
+    from simulation.shared_lifecycle import ByproductConfig, LocalMatingConfig
+
+    # Build two distinct 25->15 founders placed 1.8 apart (within mating_radius=2.5).
+    # Deterministic 3-step compass sweep (using state[0..1]) emits offspring in three
+    # non-overlapping directions: Step 0 spawns Gen-1 children at distance 1.5 (closer
+    # than the other founder at 1.8!), so Step 1 mates each founder with its mutated-
+    # interpreter Gen-1 child.
+    def _make_25_15(sign: float, extra_conns):
+        biases = [
+            1.0, 0.0, 0.0, 0.0,          # state[0]=1 after step 0, state[1]=state[0]
+            0.0, 1.0, 0.0,               # bud (off)
+            0.0,                         # contraction
+            1.0, 0.0, sign,              # reproduce: step0=(0,sign), step1=(-sign,0), step2=(-sign,-sign)
+            0.0, 0.0, 0.0, 0.0,          # profile_logits + bend
+        ]
+        nodes = tuple(NodeGene(25 + i, "identity", b) for i, b in enumerate(biases))
+        sweep_conns = (
+            ConnectionGene(2, 26, 1.0),          # state[0] -> next state[1]
+            ConnectionGene(2, 34, -sign),        # state[0] -> repro_dx
+            ConnectionGene(2, 35, -sign),        # state[0] -> repro_dy
+            ConnectionGene(3, 35, -sign),        # state[1] -> repro_dy
+        )
+        return CPPNGenome(
+            25, 15, nodes, sweep_conns + tuple(extra_conns), tuple(range(25, 40))
+        )
+
+    founder_a = _make_25_15(1.0, (ConnectionGene(0, 34, 0.05), ConnectionGene(1, 35, -0.05)))
+    founder_b = _make_25_15(-1.0, (ConnectionGene(4, 34, 0.05), ConnectionGene(5, 35, 0.05)))
+
+    res_cfg = ResourceGridConfig(
+        width=9,
+        height=9,
+        cell_size=1.0,
+        capacity=6.0,
+        regen_per_interval=1.0,
+        max_intake_per_cell=2.0,
+        byproduct=ByproductConfig(capacity=3.0, excretion_fraction=0.5, diffusion_rate=0.1, decay_rate=0.1),
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.1,
+        bud_cost=1.0,
+        reproduce_cost=1.0,
+        reproduce_min_energy=2.0,
+    )
+    mut_cfg = MutationConfig(
+        weight_probability=1.0,
+        bias_probability=0.0,
+        activation_probability=0.0,
+        weight_std=0.25,
+        bias_std=0.0,
+    )
+    struct_cfg = StructuralMutationConfig(
+        split_prob=0.0,
+        add_prob=1.0,
+        max_hidden=6,
+        max_connections=30,
+        add_weight_range=2.0,
+    )
+    mating_cfg = LocalMatingConfig(mating_radius=2.5, crossover_prob=1.0, compatibility_config=None)
+    base_interp = InterpreterGenome.default(raw_size=15, include_reproduce=True)
+    seed = 42
+
+    world = SharedLifecycleWorld(
+        founder_a.copy(),
+        second_genome=founder_b.copy(),
+        founder_positions=((-0.9, 0.0), (0.9, 0.0)),
+        seed=seed,
+        initial_energy=10.0,
+        energy_max=12.0,
+        max_cells=24,
+        tissue_bending=True,
+        environment_sensing=True,
+        byproduct_sensing=True,
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=50),
+        separation_config=SeparationConfig(distance=1.5, speed=0.1),
+        mutation_config=mut_cfg,
+        structural_mutation_config=struct_cfg,
+        interpreter_genome=base_interp,
+        interpreter_slot_mutation_prob=1.0,
+        mating_config=mating_cfg,
+    )
+
+    # Independent oracle tracking NEAT genomes, InterpreterGenomes, and InnovationTracker.
+    oracle_tracker = InnovationTracker(25, 15, founder_a.output_ids)
+    oracle_neats: dict[str, NEATGenome] = {
+        "agent-000000": NEATGenome.from_cppn(founder_a, oracle_tracker),
+        "agent-000001": NEATGenome.from_cppn(founder_b, oracle_tracker),
+    }
+    oracle_interps: dict[str, InterpreterGenome] = {
+        "agent-000000": base_interp,
+        "agent-000001": base_interp,
+    }
+    oracle_gens: dict[str, int] = {"agent-000000": 0, "agent-000001": 0}
+
+    for _ in range(8):
+        world.step()
+
+    birth_events = [
+        e for e in world.events if e["event"] == "agent_birth" and e["status"] == "born"
+    ]
+    assert len(birth_events) >= 4
+    saw_mixed_interp_crossover = False
+
+    for ev in birth_events:
+        child_id = ev["child_agent_id"]
+        child_order = int(child_id.split("-")[1])
+        parent_id = ev["parent_agent_id"]
+        second_id = ev["second_parent_agent_id"]
+        parent_neat = oracle_neats[parent_id]
+        parent_interp = oracle_interps[parent_id]
+
+        if ev["mated"]:
+            assert second_id is not None and second_id != parent_id
+            partner_neat = oracle_neats[second_id]
+            partner_interp = oracle_interps[second_id]
+            mate_rng = np.random.default_rng(
+                np.random.SeedSequence([seed, 0x4D415445, child_order])
+            )
+            assert float(mate_rng.random()) < mating_cfg.crossover_prob
+            crossed_neat, xover_rec = crossover(
+                parent_neat,
+                partner_neat,
+                mate_rng,
+                preference="equal",
+                max_hidden=struct_cfg.max_hidden,
+                max_enabled_connections=struct_cfg.max_connections,
+            )
+            crossed_interp, interp_xover_rec = crossover_interpreter(
+                parent_interp, partner_interp, mate_rng
+            )
+            expected_gen = max(oracle_gens[parent_id], oracle_gens[second_id]) + 1
+            assert ev["crossover"] == xover_rec
+            assert ev["interpreter_crossover"] == interp_xover_rec
+            assert ev["heterozygous_mating"] is (parent_neat != partner_neat)
+            expected_delta = compatibility_distance(
+                parent_neat, partner_neat, CompatibilityConfig()
+            )
+            assert ev["partner_compatibility_distance"] == pytest.approx(expected_delta)
+            if parent_interp != partner_interp:
+                sources = interp_xover_rec["sources"]
+                assert int(interp_xover_rec["differing_slots"]) > 0
+                if "first" in sources.values() and "second" in sources.values():
+                    saw_mixed_interp_crossover = True
+                    # Verify pre-mutation crossed_interp actually copied partner slots labeled "second".
+                    for locus, src_tag in sources.items():
+                        pid_str, slot_name = locus.split(".")
+                        pid_int = int(pid_str[1:])
+                        if src_tag == "second":
+                            assert (
+                                crossed_interp.profiles[pid_int][slot_name]
+                                == partner_interp.profiles[pid_int][slot_name]
+                            )
+                        elif src_tag == "first":
+                            assert (
+                                crossed_interp.profiles[pid_int][slot_name]
+                                == parent_interp.profiles[pid_int][slot_name]
+                            )
+        else:
+            assert second_id is None
+            crossed_neat = parent_neat
+            crossed_interp = parent_interp
+            expected_gen = oracle_gens[parent_id] + 1
+            assert ev["crossover"] is None
+            assert ev["interpreter_crossover"] is None
+
+        assert ev["pre_mutation_hidden"] == len(crossed_neat.nodes) - crossed_neat.output_size
+        assert ev["pre_mutation_enabled_connections"] == sum(
+            1 for c in crossed_neat.connections if c.enabled
+        )
+
+        mut_rng = np.random.Generator(
+            np.random.PCG64(np.random.SeedSequence([seed, 0x4D555441, child_order]))
+        )
+        struct_rng = np.random.Generator(
+            np.random.PCG64(np.random.SeedSequence([seed, 0x53545255, child_order]))
+        )
+        interp_rng = np.random.Generator(
+            np.random.PCG64(np.random.SeedSequence([seed, 0x494E5452, child_order]))
+        )
+        final_neat, _ = crossed_neat.mutate(mut_cfg, mut_rng)
+        final_neat, _ = final_neat.mutate_structure(struct_cfg, struct_rng, oracle_tracker)
+        final_interp, _ = crossed_interp.mutate(1.0, interp_rng)
+
+        oracle_neats[child_id] = final_neat
+        oracle_interps[child_id] = final_interp
+        oracle_gens[child_id] = expected_gen
+
+        assert ev["generation"] == expected_gen
+        if child_id in world.agents:
+            child_agent = world.agents[child_id]
+            assert child_agent.neat_genome == final_neat
+            assert child_agent.genome == final_neat.to_cppn()
+            assert child_agent.interpreter_genome == final_interp
+            assert child_agent.generation == expected_gen
+
+    assert saw_mixed_interp_crossover, (
+        "expected at least one mated birth combining 'first' and 'second' InterpreterGenome slots"
+    )
+    assert world.innovation_tracker is not None
+    assert world.innovation_tracker.to_dict() == oracle_tracker.to_dict()
+
+
+def test_local_mating_radius_boundary_same_agent_exclusion_and_equidistant_tiebreak():
+    from simulation.cppn import InnovationTracker, NEATGenome
+    from simulation.shared_lifecycle import (
+        LocalMatingConfig,
+        _select_mating_partner_from_candidates,
+    )
+
+    g_a = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(0, 27, 0.2),),
+    )
+    g_b = make_lifecycle_genome(
+        reproduce_gate=0.0,
+        connections=(ConnectionGene(1, 28, -0.2),),
+    )
+
+    def _run_at_dist(dist: float) -> dict:
+        w = SharedLifecycleWorld(
+            g_a.copy(),
+            second_genome=g_b.copy(),
+            founder_positions=((0.0, 0.0), (dist, 0.0)),
+            seed=3,
+            initial_energy=6.0,
+            energy_max=6.0,
+            mating_config=LocalMatingConfig(mating_radius=2.0, crossover_prob=1.0),
+        )
+        w.step()
+        births = events_by(w, "agent_birth", "born")
+        assert len(births) == 1
+        return births[0]
+
+    ev_inside = _run_at_dist(1.999)
+    assert ev_inside["mated"] is True
+    assert ev_inside["second_parent_agent_id"] == "agent-000001"
+    assert ev_inside["mating_distance"] == pytest.approx(1.999)
+
+    ev_exact = _run_at_dist(2.0)
+    assert ev_exact["mated"] is True
+    assert ev_exact["second_parent_agent_id"] == "agent-000001"
+    assert ev_exact["mating_distance"] == pytest.approx(2.0)
+
+    ev_outside = _run_at_dist(2.001)
+    assert ev_outside["mated"] is False
+    assert ev_outside["second_parent_agent_id"] is None
+    assert ev_outside["mating_distance"] is None
+
+    # Same-agent cells within radius must be excluded.
+    g_bud_repro = make_lifecycle_genome(
+        bud_gate=1.0,
+        bud_direction=(1.0, 0.0),
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+    )
+    w_single = SharedLifecycleWorld(
+        g_bud_repro.copy(),
+        seed=5,
+        initial_energy=10.0,
+        energy_max=10.0,
+        mating_config=LocalMatingConfig(mating_radius=2.0, crossover_prob=1.0),
+    )
+    w_single.step()
+    births_single = events_by(w_single, "agent_birth", "born")
+    assert len(births_single) == 1
+    assert births_single[0]["mated"] is False
+    assert births_single[0]["second_parent_agent_id"] is None
+
+    # Pure helper 3-agent equidistant tie-break favors smallest agent_order regardless of cell order.
+    tracker = InnovationTracker(18, 11, g_a.output_ids)
+    neat_parent = NEATGenome.from_cppn(g_a, tracker)
+    neat_other = NEATGenome.from_cppn(g_b, tracker)
+    cells = [
+        ("agent-000005", (0.0, 1.5)),
+        ("agent-000002", (-1.5, 0.0)),
+        ("agent-000009", (1.5, 0.0)),
+        ("agent-000000", (0.1, 0.0)),  # same agent (must be ignored)
+        ("agent-000002", (-2.5, 0.0)),  # farther cell of agent-000002
+    ]
+    agents_by_id = {
+        "agent-000000": (0, neat_parent),
+        "agent-000005": (5, neat_other),
+        "agent-000002": (2, neat_other),
+        "agent-000009": (9, neat_other),
+    }
+    partner_id, min_dist, compat_d, skips = _select_mating_partner_from_candidates(
+        parent_agent_id="agent-000000",
+        parent_position=(0.0, 0.0),
+        parent_neat=neat_parent,
+        cells=cells,
+        agents_by_id=agents_by_id,
+        mating_config=LocalMatingConfig(mating_radius=2.0, crossover_prob=1.0),
+    )
+    assert partner_id == "agent-000002"
+    assert min_dist == pytest.approx(1.5)
+    assert compat_d is not None and compat_d > 0.0
+    assert skips == 0
+
+
+def test_local_mating_strict_compatibility_threshold_and_skips():
+    from simulation.cppn import (
+        CompatibilityConfig,
+        InnovationTracker,
+        NEATGenome,
+        compatibility_distance,
+    )
+    from simulation.shared_lifecycle import (
+        LocalMatingConfig,
+        _select_mating_partner_from_candidates,
+    )
+
+    g_a = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(0, 27, 1.0),),
+    )
+    g_b = make_lifecycle_genome(
+        reproduce_gate=0.0,
+        connections=(ConnectionGene(1, 28, -1.0),),
+    )
+    tracker = InnovationTracker(18, 11, g_a.output_ids)
+    neat_a = NEATGenome.from_cppn(g_a, tracker)
+    neat_b = NEATGenome.from_cppn(g_b, tracker)
+    exact_delta = compatibility_distance(neat_a, neat_b, CompatibilityConfig())
+    assert exact_delta > 0.0
+
+    def _run_with_thresh(thresh: float | None) -> dict:
+        cc = None if thresh is None else CompatibilityConfig(distance_threshold=thresh)
+        w = SharedLifecycleWorld(
+            g_a.copy(),
+            second_genome=g_b.copy(),
+            founder_positions=((0.0, 0.0), (1.2, 0.0)),
+            seed=11,
+            initial_energy=6.0,
+            energy_max=6.0,
+            mating_config=LocalMatingConfig(
+                mating_radius=2.0, crossover_prob=1.0, compatibility_config=cc
+            ),
+        )
+        w.step()
+        return events_by(w, "agent_birth", "born")[0]
+
+    # Strict '<': delta < threshold -> accepted.
+    ev_accept = _run_with_thresh(exact_delta + 1e-6)
+    assert ev_accept["mated"] is True
+    assert ev_accept["incompatible_mating_skips"] == 0
+    assert ev_accept["partner_compatibility_distance"] == pytest.approx(exact_delta)
+
+    # Exact equality delta == threshold -> rejected (strict '<' matching cppn.py:1830).
+    ev_equal = _run_with_thresh(exact_delta)
+    assert ev_equal["mated"] is False
+    assert ev_equal["second_parent_agent_id"] is None
+    assert ev_equal["incompatible_mating_skips"] == 1
+    assert ev_equal["partner_compatibility_distance"] is None
+
+    # delta > threshold -> rejected.
+    ev_reject = _run_with_thresh(exact_delta - 1e-6)
+    assert ev_reject["mated"] is False
+    assert ev_reject["incompatible_mating_skips"] == 1
+
+    # compatibility_config=None still measures partner_compatibility_distance with 0 skips.
+    ev_unfiltered = _run_with_thresh(None)
+    assert ev_unfiltered["mated"] is True
+    assert ev_unfiltered["incompatible_mating_skips"] == 0
+    assert ev_unfiltered["partner_compatibility_distance"] == pytest.approx(exact_delta)
+
+    # Closer candidate incompatible, farther candidate compatible -> skips closer, accepts farther.
+    partner_id, dist, delta_sel, skips = _select_mating_partner_from_candidates(
+        parent_agent_id="agent-000000",
+        parent_position=(0.0, 0.0),
+        parent_neat=neat_a,
+        cells=[("agent-000001", (1.1, 0.0)), ("agent-000002", (1.8, 0.0))],
+        agents_by_id={
+            "agent-000000": (0, neat_a),
+            "agent-000001": (1, neat_b),
+            "agent-000002": (2, neat_a),
+        },
+        mating_config=LocalMatingConfig(
+            mating_radius=2.0,
+            crossover_prob=1.0,
+            compatibility_config=CompatibilityConfig(distance_threshold=exact_delta),
+        ),
+    )
+    assert partner_id == "agent-000002"
+    assert dist == pytest.approx(1.8)
+    assert delta_sel == pytest.approx(0.0)
+    assert skips == 1
+
+
+def test_local_mating_union_overflow_caps_and_post_crossover_mutate_structure():
+    from simulation.shared_lifecycle import LocalMatingConfig
+
+    # Founder A has 3 disjoint edges, Founder B has 3 different disjoint edges -> union=6 > max_connections=4.
+    g_a = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(
+            ConnectionGene(0, 27, 0.1),
+            ConnectionGene(1, 27, 0.2),
+            ConnectionGene(2, 27, 0.3),
+        ),
+    )
+    g_b = make_lifecycle_genome(
+        reproduce_gate=0.0,
+        connections=(
+            ConnectionGene(3, 28, -0.1),
+            ConnectionGene(4, 28, -0.2),
+            ConnectionGene(5, 28, -0.3),
+        ),
+    )
+    struct_cfg = StructuralMutationConfig(
+        split_prob=0.5,
+        add_prob=0.5,
+        max_hidden=1,
+        max_connections=4,
+        add_weight_range=1.0,
+    )
+    w = SharedLifecycleWorld(
+        g_a.copy(),
+        second_genome=g_b.copy(),
+        founder_positions=((0.0, 0.0), (1.2, 0.0)),
+        seed=9,
+        initial_energy=6.0,
+        energy_max=6.0,
+        structural_mutation_config=struct_cfg,
+        mating_config=LocalMatingConfig(mating_radius=2.0, crossover_prob=1.0),
+    )
+    w.step()
+    births = events_by(w, "agent_birth", "born")
+    assert len(births) == 1
+    ev = births[0]
+    assert ev["mated"] is True
+    assert len(ev["crossover"]["skipped_limit_innovations"]) == 2
+    assert ev["pre_mutation_enabled_connections"] == 4
+    child = w.agents[ev["child_agent_id"]]
+    assert child.neat_genome is not None
+    assert sum(1 for c in child.neat_genome.connections if c.enabled) <= 4
+    assert len(child.neat_genome.nodes) - child.neat_genome.output_size <= 1
+
+
+def test_run_single_ecology_neat_unmutated_sexual_asexual_3way_check_and_replay(tmp_path):
+    import json
+
+    from experiments.shared_lifecycle.ecology import run_single_ecology
+    from simulation.shared_lifecycle import LocalMatingConfig
+
+    g_a = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, 1.0),
+        connections=(ConnectionGene(0, 27, 0.5),),
+    )
+    g_b = make_lifecycle_genome(
+        reproduce_gate=1.0,
+        reproduce_direction=(0.0, -1.0),
+        connections=(ConnectionGene(1, 28, -0.5),),
+    )
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.8,
+        max_intake_per_cell=1.5,
+    )
+    cost_cfg = EnergyCostConfig(
+        maintenance_cost=0.2,
+        bud_cost=1.0,
+        reproduce_cost=1.5,
+        reproduce_min_energy=3.0,
+    )
+    death_cfg = DeathConfig(kill_at_zero_energy=True, max_age=30)
+    sep_cfg = SeparationConfig(distance=1.5, speed=0.4)
+
+    # 1) Unmutated sexual run (structural_mutation_config=None) passes 3-way check & replay.
+    out_sex = tmp_path / "sexual_unmutated"
+    summary_sex = run_single_ecology(
+        condition="sexual_unmutated",
+        seed=0,
+        genome=g_a.copy(),
+        second_genome=g_b.copy(),
+        founder_positions=((-0.6, 0.0), (0.6, 0.0)),
+        founder_kind="pair_test",
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+        separation_config=sep_cfg,
+        mutation_config=None,
+        structural_mutation_config=None,
+        mating_config=LocalMatingConfig(mating_radius=2.0, crossover_prob=1.0),
+        initial_energy=6.0,
+        energy_max=8.0,
+        max_cells=24,
+        control_steps=6,
+        timeout_seconds=30.0,
+        out_dir=out_sex,
+        verify_replay=True,
+        save_final_genomes=True,
+    )
+    assert summary_sex["status"] == "completed"
+    assert summary_sex["replay_exact_match"] is True
+    assert summary_sex["sexual_births"] >= 1
+    assert summary_sex["heterozygous_sexual_births"] >= 1
+    assert summary_sex["structural_mutations_total"] == 0
+    assert summary_sex["mean_nonshared_edges_inherited"] is not None
+    assert summary_sex["mean_nonshared_edges_inherited"] > 0.0
+    assert summary_sex["mean_partner_compatibility_distance"] is not None
+    assert summary_sex["total_innovations"] >= 2
+
+    meta_sex = json.loads((out_sex / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_sex["mating_config"] == LocalMatingConfig(2.0, 1.0, None).to_dict()
+    fg_sex = json.loads((out_sex / "final_genomes.json").read_text(encoding="utf-8"))
+    assert fg_sex and all("neat_genome" in row for row in fg_sex)
+    lin_sex = json.loads((out_sex / "lineage.json").read_text(encoding="utf-8"))
+    assert all("neat_genome" not in row and "neat_genome_hash" in row for row in lin_sex)
+    snap_sex = json.loads((out_sex / "final_snapshot.json").read_text(encoding="utf-8"))
+    assert "mating_config" in snap_sex
+    assert set(snap_sex["innovation_tracker_summary"].keys()) == {
+        "next_node_id",
+        "next_innovation",
+    }
+    assert "innovation_tracker" not in snap_sex
+    assert all("second_parent_agent_id" in ag and "neat_genome" not in ag for ag in snap_sex["agents"])
+
+    # 2) Asexual NEAT control (mating_radius=0.0) with structural mutations passes 3-way check & replay.
+    out_asex = tmp_path / "asexual_neat"
+    summary_asex = run_single_ecology(
+        condition="asexual_neat",
+        seed=1,
+        genome=g_a.copy(),
+        founder_kind="single_test",
+        resource_config=res_cfg,
+        cost_config=cost_cfg,
+        death_config=death_cfg,
+        separation_config=sep_cfg,
+        mutation_config=MutationConfig(0.5, 0.5, 0.05, 0.2, 0.1),
+        structural_mutation_config=StructuralMutationConfig(0.4, 0.4, 6, 24, 1.0),
+        mating_config=LocalMatingConfig(mating_radius=0.0, crossover_prob=1.0),
+        initial_energy=6.0,
+        energy_max=8.0,
+        max_cells=24,
+        control_steps=8,
+        timeout_seconds=30.0,
+        out_dir=out_asex,
+        verify_replay=True,
+        save_final_genomes=True,
+    )
+    assert summary_asex["status"] == "completed"
+    assert summary_asex["replay_exact_match"] is True
+    assert summary_asex["sexual_births"] == 0
+    assert summary_asex["asexual_births"] >= 1
+    assert summary_asex["mating_rate"] == 0.0
+    assert summary_asex["mean_partner_compatibility_distance"] is None
+    assert summary_asex["mean_nonshared_edges_inherited"] is None
+    assert summary_asex["incompatible_mating_skips"] == 0
+
+
+def test_mating_config_none_strict_backward_compatibility(tmp_path):
+    import json
+
+    from experiments.shared_lifecycle.ecology import run_single_ecology
+
+    g = make_lifecycle_genome(reproduce_gate=1.0, reproduce_direction=(0.0, 1.0))
+    res_cfg = ResourceGridConfig(
+        width=7,
+        height=7,
+        cell_size=1.0,
+        capacity=5.0,
+        regen_per_interval=0.8,
+        max_intake_per_cell=1.5,
+    )
+    out_dir = tmp_path / "legacy_none"
+    summary = run_single_ecology(
+        condition="legacy_none",
+        seed=0,
+        genome=g.copy(),
+        founder_kind="legacy",
+        resource_config=res_cfg,
+        cost_config=EnergyCostConfig(
+            maintenance_cost=0.2, bud_cost=1.0, reproduce_cost=1.5, reproduce_min_energy=3.0
+        ),
+        death_config=DeathConfig(kill_at_zero_energy=True, max_age=30),
+        separation_config=SeparationConfig(distance=1.5, speed=0.4),
+        mutation_config=MutationConfig(0.2, 0.2, 0.05, 0.1, 0.1),
+        structural_mutation_config=StructuralMutationConfig(0.1, 0.1, 4, 20, 1.0),
+        initial_energy=6.0,
+        energy_max=8.0,
+        max_cells=16,
+        control_steps=5,
+        timeout_seconds=30.0,
+        out_dir=out_dir,
+        verify_replay=True,
+        save_final_genomes=True,
+    )
+    mating_summary_keys = (
+        "mating_radius",
+        "sexual_births",
+        "asexual_births",
+        "mating_rate",
+        "heterozygous_sexual_births",
+        "mean_partner_compatibility_distance",
+        "mean_nonshared_edges_inherited",
+        "incompatible_mating_skips",
+        "total_innovations",
+        "max_total_connections_observed",
+        "skipped_cycle_innovations_total",
+        "skipped_limit_innovations_total",
+    )
+    for k in mating_summary_keys:
+        assert k not in summary
+
+    meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "mating_config" not in meta
+
+    fg = json.loads((out_dir / "final_genomes.json").read_text(encoding="utf-8"))
+    assert fg and all("neat_genome" not in row for row in fg)
+
+    snap = json.loads((out_dir / "final_snapshot.json").read_text(encoding="utf-8"))
+    assert "mating_config" not in snap
+    assert "innovation_tracker_summary" not in snap
+    assert all("second_parent_agent_id" not in ag for ag in snap["agents"])
+
+    lineage = json.loads((out_dir / "lineage.json").read_text(encoding="utf-8"))
+    forbidden_lin = (
+        "second_parent_agent_id",
+        "mated",
+        "heterozygous_mating",
+        "mating_distance",
+        "partner_compatibility_distance",
+        "nonshared_edges_inherited",
+        "enabled_connection_count",
+        "total_connection_count",
+        "neat_genome_hash",
+        "neat_genome",
+    )
+    for row in lineage:
+        for k in forbidden_lin:
+            assert k not in row
+
+    events = json.loads((out_dir / "events.json").read_text(encoding="utf-8"))
+    forbidden_ev = (
+        "second_parent_agent_id",
+        "mated",
+        "heterozygous_mating",
+        "mating_distance",
+        "partner_compatibility_distance",
+        "incompatible_mating_skips",
+        "nonshared_edges_inherited",
+        "pre_mutation_hidden",
+        "pre_mutation_enabled_connections",
+        "crossover",
+        "interpreter_crossover",
+    )
+    for ev in events:
+        if ev.get("event") == "agent_birth" and ev.get("status") == "born":
+            for k in forbidden_ev:
+                assert k not in ev
+
+
+
 
 
 
