@@ -18,6 +18,7 @@ from simulation.differentiated_organism import (
     DifferentiatedOrganismWorld,
     TissuePreset,
 )
+from simulation.fields import FieldChannel
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.interpreter_genome import InterpreterGenome
 from simulation.minimal_organism import _MAX_NEIGHBOR_INPUT_SLOTS
@@ -214,7 +215,7 @@ def hinges_for_new_birth(
 
 
 class BendingOrganismWorld(DifferentiatedOrganismWorld):
-    """18-input, 12-output organism world with conservative 3-cell AngularHinge actuation."""
+    """18/21/22/25-input, 12-output organism world with conservative 3-cell AngularHinge actuation."""
 
     _expected_io_shape = (18, 12)
 
@@ -232,9 +233,36 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         slot_genome: InterpreterGenome | None = None,
         physics_substeps_override: int | None = None,
         adhesion_config: AdhesionConfig | None = None,
+        field_sensing: bool = False,
+        field_sigma: float = 8.0,
+        field_source: Sequence[float] | None = None,
+        zero_field_inputs: bool = False,
+        invert_field_gradient: bool = False,
+        bond_signaling: bool = False,
+        zero_bond_signals: bool = False,
     ) -> None:
         if not isinstance(axial_only, bool):
             raise ValueError("axial_only must be a boolean")
+        for flag_name, flag_val in (
+            ("field_sensing", field_sensing),
+            ("zero_field_inputs", zero_field_inputs),
+            ("invert_field_gradient", invert_field_gradient),
+            ("bond_signaling", bond_signaling),
+            ("zero_bond_signals", zero_bond_signals),
+        ):
+            if not isinstance(flag_val, bool):
+                raise ValueError(f"{flag_name} must be a boolean")
+        if not isinstance(field_sigma, Real) or isinstance(field_sigma, bool):
+            raise ValueError("field_sigma must be a finite positive real number")
+        resolved_field_sigma = float(field_sigma)
+        if not math.isfinite(resolved_field_sigma) or resolved_field_sigma <= 0.0:
+            raise ValueError("field_sigma must be a finite positive real number")
+        if zero_field_inputs and not field_sensing:
+            raise ValueError("zero_field_inputs requires field_sensing=True")
+        if invert_field_gradient and not field_sensing:
+            raise ValueError("invert_field_gradient requires field_sensing=True")
+        if zero_bond_signals and not bond_signaling:
+            raise ValueError("zero_bond_signals requires bond_signaling=True")
         if slot_genome is not None and (
             not isinstance(slot_genome, InterpreterGenome) or slot_genome.raw_size != 12
         ):
@@ -255,6 +283,20 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self.axial_only = axial_only
         self.slot_genome = slot_genome
         self.adhesion_config = adhesion_config
+        self.field_sensing = field_sensing
+        self.field_sigma = resolved_field_sigma
+        self.zero_field_inputs = zero_field_inputs
+        self.invert_field_gradient = invert_field_gradient
+        self.bond_signaling = bond_signaling
+        self.zero_bond_signals = zero_bond_signals
+        self._field_source: tuple[float, float] | None = None
+        self._field_channel: FieldChannel | None = None
+        if field_sensing or field_source is not None:
+            self.set_field_source(field_source)
+        self._expected_io_shape = (
+            18 + (3 if field_sensing else 0) + (4 if bond_signaling else 0),
+            12,
+        )
         self._adhesion_bonds: frozenset[PhysicalBond] = frozenset()
         self._max_bond_degree = (
             _MAX_NEIGHBOR_INPUT_SLOTS
@@ -276,6 +318,74 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             homogeneous_mode=homogeneous_mode,
             physics_substeps_override=physics_substeps_override,
         )
+
+    def set_field_source(self, position: Sequence[float] | None) -> None:
+        if not self.field_sensing:
+            raise ValueError("cannot set field source when field_sensing is False")
+        if position is None:
+            self._field_source = None
+            self._field_channel = None
+            return
+        if isinstance(position, (str, bytes)):
+            raise ValueError(
+                "field_source must be a 2D sequence of finite real coordinates"
+            )
+        if isinstance(position, np.ndarray):
+            if position.shape != (2,) or position.dtype == np.bool_:
+                raise ValueError(
+                    "field_source must be a 2D sequence of finite real coordinates"
+                )
+            raw_coords = position.tolist()
+        elif isinstance(position, Sequence):
+            if len(position) != 2:
+                raise ValueError(
+                    "field_source must be a 2D sequence of finite real coordinates"
+                )
+            raw_coords = list(position)
+        else:
+            raise ValueError(
+                "field_source must be a 2D sequence of finite real coordinates"
+            )
+        coords: list[float] = []
+        for coord in raw_coords:
+            if not isinstance(coord, Real) or isinstance(coord, (bool, np.bool_)):
+                raise ValueError("field_source coordinates must be finite real numbers")
+            val = float(coord)
+            if not math.isfinite(val):
+                raise ValueError("field_source coordinates must be finite real numbers")
+            coords.append(val)
+        x, y = coords
+        channel = FieldChannel(
+            name="beacon", dim_space=2, sigma=self.field_sigma, decay=1.0
+        )
+        channel.deposit(np.array([x, y], dtype=float), 1.0)
+        self._field_source = (x, y)
+        self._field_channel = channel
+
+    def inputs_for(self, cell_id: str) -> np.ndarray:
+        if not self.field_sensing and not self.bond_signaling:
+            return super().inputs_for(cell_id)
+        base, ordered_neighbors = self._base_inputs_and_neighbors(cell_id)
+        parts: list[np.ndarray] = [base]
+        if self.field_sensing:
+            if self.zero_field_inputs or self._field_channel is None:
+                parts.append(np.zeros(3, dtype=float))
+            else:
+                cell = next(c for c in self.cells if c.id == cell_id)
+                val, grad = self._field_channel.sample(cell.position)
+                gx = float(self.field_sigma * grad[0])
+                gy = float(self.field_sigma * grad[1])
+                if self.invert_field_gradient:
+                    gx, gy = -gx, -gy
+                parts.append(np.array([float(val), gx, gy], dtype=float))
+        if self.bond_signaling:
+            signals = np.zeros(_MAX_NEIGHBOR_INPUT_SLOTS, dtype=float)
+            if not self.zero_bond_signals:
+                for slot, other in enumerate(ordered_neighbors):
+                    # Synchronous two-phase World.step commits next_state after all cells sense.
+                    signals[slot] = math.tanh(float(other.state[2]))
+            parts.append(signals)
+        return np.concatenate(parts)
 
     def _is_adhesion_bond(self, bond: PhysicalBond) -> bool:
         return bond in self._adhesion_bonds
@@ -430,4 +540,14 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                 if b in self._adhesion_bonds
             ]
             snap["adhesion_config"] = asdict(self.adhesion_config)
+        if self.field_sensing or self.bond_signaling:
+            snap["field_sensing"] = self.field_sensing
+            snap["field_sigma"] = self.field_sigma
+            snap["field_source"] = (
+                None if self._field_source is None else list(self._field_source)
+            )
+            snap["zero_field_inputs"] = self.zero_field_inputs
+            snap["invert_field_gradient"] = self.invert_field_gradient
+            snap["bond_signaling"] = self.bond_signaling
+            snap["zero_bond_signals"] = self.zero_bond_signals
         return snap

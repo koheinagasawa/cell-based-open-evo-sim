@@ -335,7 +335,9 @@ class MinimalOrganismWorld(World):
     def _expected_profile(self, cell: _BodyCell) -> int:
         return 0 if cell.birth_order == 0 else self.agent.birth_profile
 
-    def inputs_for(self, cell_id: str) -> np.ndarray:
+    def _base_inputs_and_neighbors(
+        self, cell_id: str
+    ) -> tuple[np.ndarray, list[_BodyCell]]:
         cells = {c.id: c for c in self.cells}
         cell = cells[cell_id]
         neighbors = []
@@ -359,12 +361,13 @@ class MinimalOrganismWorld(World):
         neighbors.sort(key=lambda pair: pair[0])
         if len(neighbors) > _MAX_NEIGHBOR_INPUT_SLOTS:
             raise ValueError("physical input slots exceed four")
+        ordered_neighbors = [other for _, other in neighbors]
         relative = np.zeros((_MAX_NEIGHBOR_INPUT_SLOTS, 2))
         mask = np.zeros(_MAX_NEIGHBOR_INPUT_SLOTS)
-        for slot, (_, other) in enumerate(neighbors):
+        for slot, other in enumerate(ordered_neighbors):
             relative[slot] = other.position - cell.position
             mask[slot] = 1
-        return np.concatenate(
+        base = np.concatenate(
             (
                 cell.development_position,
                 cell.state,
@@ -372,6 +375,11 @@ class MinimalOrganismWorld(World):
                 mask,
             )
         )
+        return base, ordered_neighbors
+
+    def inputs_for(self, cell_id: str) -> np.ndarray:
+        base, _ = self._base_inputs_and_neighbors(cell_id)
+        return base
 
     def _birth_event(self, status: str, parent: Cell, *, at_end=False, **details):
         self.events.append(
