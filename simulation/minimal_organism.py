@@ -23,6 +23,8 @@ from simulation.physics.inertial import (
 from simulation.policies import ConstantMaintenance
 from simulation.world import World
 
+_MAX_NEIGHBOR_INPUT_SLOTS = 4
+
 
 class MinimalOrganismInterpreter(SlotBasedInterpreter):
     def __init__(self, *, allow_profile_one: bool = False) -> None:
@@ -256,6 +258,7 @@ class MinimalOrganismWorld(World):
             "max_bond_length": 0.0,
         }
         self._candidate_ids: tuple[str, ...] | None = None
+        self._resolved_physics_config = resolved_physics
         first = self._new_cell(0, (0, 0), (0, 0), 63, (0, 0))
         self.agent.cells.append(first)
         super().__init__(
@@ -266,12 +269,34 @@ class MinimalOrganismWorld(World):
             reproduction_policy=_ReservedBudding(),
             use_neighbors=False,
             use_fields=False,
-            physics_solver=InertialPhysicsSolver(
-                config=resolved_physics
-            ),
+            physics_solver=self._build_physics_solver(),
             physics_substeps=10 if physics_dt == 0.01 else 20,
         )
         self.last_completed_snapshot = self.snapshot()
+
+    def _build_physics_solver(
+        self,
+        bonds: Sequence[PhysicalBond] = (),
+        *,
+        hinges: Sequence = (),
+    ) -> InertialPhysicsSolver:
+        existing = getattr(self, "physics_solver", None)
+        max_deg = (
+            existing.max_bond_degree
+            if existing is not None
+            else int(getattr(self, "_max_bond_degree", _MAX_NEIGHBOR_INPUT_SLOTS))
+        )
+        config = (
+            existing.config
+            if existing is not None
+            else self._resolved_physics_config
+        )
+        return InertialPhysicsSolver(
+            bonds, config=config, hinges=hinges, max_bond_degree=max_deg
+        )
+
+    def _is_adhesion_bond(self, bond: PhysicalBond) -> bool:
+        return False
 
     def _build_agent(
         self,
@@ -321,12 +346,21 @@ class MinimalOrganismWorld(World):
                 other = cells[bond.first]
             else:
                 continue
-            neighbors.append((max(cell.birth_order, other.birth_order), other))
+            neighbors.append(
+                (
+                    (
+                        max(cell.birth_order, other.birth_order),
+                        self._is_adhesion_bond(bond),
+                        other.birth_order,
+                    ),
+                    other,
+                )
+            )
         neighbors.sort(key=lambda pair: pair[0])
-        if len(neighbors) > 4:
+        if len(neighbors) > _MAX_NEIGHBOR_INPUT_SLOTS:
             raise ValueError("physical input slots exceed four")
-        relative = np.zeros((4, 2))
-        mask = np.zeros(4)
+        relative = np.zeros((_MAX_NEIGHBOR_INPUT_SLOTS, 2))
+        mask = np.zeros(_MAX_NEIGHBOR_INPUT_SLOTS)
         for slot, (_, other) in enumerate(neighbors):
             relative[slot] = other.position - cell.position
             mask[slot] = 1
@@ -362,7 +396,7 @@ class MinimalOrganismWorld(World):
         )
         reason = self._pre_birth_rejection(parent)
         if reason is None:
-            if degree >= 4:
+            if degree >= self.physics_solver.max_bond_degree:
                 reason = "degree_limit"
             elif parent.energy < 1:
                 reason = "energy_limit"
@@ -392,13 +426,32 @@ class MinimalOrganismWorld(World):
         )
 
     def _solver_for_birth(self, parent, child) -> InertialPhysicsSolver:
-        return InertialPhysicsSolver(
-            (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
-            config=self.physics_solver.config,
+        return self._build_physics_solver(
+            (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id))
         )
+
+    def _commit_birth_topology(
+        self, parent: _BodyCell, child: _BodyCell
+    ) -> dict[str, object]:
+        return {}
 
     def _finish_birth(self, reservation: _BirthReservation) -> None:
         parent = next(c for c in self.cells if c.id == reservation.parent_id)
+        # Re-check parent degree in case an earlier same-interval birth formed an adhesion bond to parent.
+        degree = sum(
+            parent.id in (b.first, b.second) for b in self.physics_solver.bonds
+        )
+        if degree >= self.physics_solver.max_bond_degree:
+            self._birth_event(
+                "rejected",
+                parent,
+                at_end=True,
+                reason="degree_limit",
+                offset=list(reservation.offset),
+                reserved_cost=1,
+                spent_cost=0,
+            )
+            return
         offset = np.asarray(reservation.offset)
         position = parent.position + offset
         for other in self.cells:
@@ -439,6 +492,7 @@ class MinimalOrganismWorld(World):
         self.add_cell(child)
         self.physics_solver = solver
         self._next_birth_order += 1
+        topology_details = self._commit_birth_topology(parent, child)
         self._birth_event(
             "born",
             parent,
@@ -453,6 +507,7 @@ class MinimalOrganismWorld(World):
             parent_energy=energy,
             child_energy=energy,
             **({"child_profile": child.profile} if self._record_birth_profile else {}),
+            **topology_details,
         )
 
     def _validate_body(self) -> None:

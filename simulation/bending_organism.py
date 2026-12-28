@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import math
-from numbers import Integral
+from numbers import Integral, Real
 
 import numpy as np
 
@@ -20,12 +20,87 @@ from simulation.differentiated_organism import (
 )
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.interpreter_genome import InterpreterGenome
+from simulation.minimal_organism import _MAX_NEIGHBOR_INPUT_SLOTS
 from simulation.physics.inertial import (
     AngularHinge,
     InertialPhysicsConfig,
     InertialPhysicsSolver,
     PhysicalBond,
 )
+
+
+@dataclass(frozen=True)
+class AdhesionConfig:
+    """Opt-in birth-time same-Agent local physical adhesion configuration."""
+
+    adhesion_radius: float = 1.25
+    max_bond_degree: int = 4
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.adhesion_radius, Real) or isinstance(
+            self.adhesion_radius, bool
+        ):
+            raise ValueError("adhesion_radius must be a finite positive real number")
+        rad = float(self.adhesion_radius)
+        if not math.isfinite(rad) or rad <= 0.0:
+            raise ValueError("adhesion_radius must be a finite positive real number")
+        if (
+            not isinstance(self.max_bond_degree, Integral)
+            or isinstance(self.max_bond_degree, bool)
+            or int(self.max_bond_degree) < 2
+        ):
+            raise ValueError("max_bond_degree must be an integer >= 2")
+        object.__setattr__(self, "adhesion_radius", rad)
+        object.__setattr__(self, "max_bond_degree", int(self.max_bond_degree))
+
+
+def adhesion_bonds_for_new_birth(
+    existing_bonds: Sequence[PhysicalBond],
+    cells: Sequence[Cell],
+    parent_id: str,
+    child: Cell,
+    adhesion_config: AdhesionConfig,
+) -> tuple[PhysicalBond, ...]:
+    """Select deterministic birth-time same-Agent adhesion bonds by physical distance."""
+    if not isinstance(adhesion_config, AdhesionConfig):
+        raise ValueError("adhesion_config must be an AdhesionConfig")
+    lineage_bond = PhysicalBond(parent_id, child.id)
+    existing_set = set(existing_bonds)
+    degrees: dict[str, int] = {}
+    for bond in (*existing_bonds, lineage_bond):
+        degrees[bond.first] = degrees.get(bond.first, 0) + 1
+        degrees[bond.second] = degrees.get(bond.second, 0) + 1
+
+    child_pos = np.asarray(child.position, dtype=float)
+    candidates: list[tuple[float, int, str]] = []
+    for other in cells:
+        if other.id == parent_id or other.id == child.id:
+            continue
+        if other.agent_id != child.agent_id:
+            continue
+        cand_bond = PhysicalBond(child.id, other.id)
+        if cand_bond in existing_set:
+            continue
+        other_pos = np.asarray(other.position, dtype=float)
+        dist = math.hypot(
+            float(child_pos[0] - other_pos[0]), float(child_pos[1] - other_pos[1])
+        )
+        if dist <= adhesion_config.adhesion_radius:
+            b_order = int(getattr(other, "birth_order", 0))
+            candidates.append((dist, b_order, other.id))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    added: list[PhysicalBond] = []
+    max_deg = adhesion_config.max_bond_degree
+    for _, _, other_id in candidates:
+        if degrees.get(child.id, 0) >= max_deg:
+            break
+        if degrees.get(other_id, 0) >= max_deg:
+            continue
+        added.append(PhysicalBond(child.id, other_id))
+        degrees[child.id] = degrees.get(child.id, 0) + 1
+        degrees[other_id] = degrees.get(other_id, 0) + 1
+    return tuple(added)
 
 
 @dataclass(frozen=True)
@@ -156,6 +231,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         axial_only: bool = False,
         slot_genome: InterpreterGenome | None = None,
         physics_substeps_override: int | None = None,
+        adhesion_config: AdhesionConfig | None = None,
     ) -> None:
         if not isinstance(axial_only, bool):
             raise ValueError("axial_only must be a boolean")
@@ -163,8 +239,28 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             not isinstance(slot_genome, InterpreterGenome) or slot_genome.raw_size != 12
         ):
             raise ValueError("slot_genome must be an InterpreterGenome with raw_size=12")
+        if adhesion_config is not None and not isinstance(
+            adhesion_config, AdhesionConfig
+        ):
+            raise ValueError("adhesion_config must be an AdhesionConfig or None")
+        if (
+            adhesion_config is not None
+            and adhesion_config.max_bond_degree > _MAX_NEIGHBOR_INPUT_SLOTS
+        ):
+            raise ValueError(
+                f"max_bond_degree={adhesion_config.max_bond_degree} exceeds the "
+                f"{_MAX_NEIGHBOR_INPUT_SLOTS}-slot physical neighbor input layout; "
+                f"expanding above {_MAX_NEIGHBOR_INPUT_SLOTS} requires expanding the input layout"
+            )
         self.axial_only = axial_only
         self.slot_genome = slot_genome
+        self.adhesion_config = adhesion_config
+        self._adhesion_bonds: frozenset[PhysicalBond] = frozenset()
+        self._max_bond_degree = (
+            _MAX_NEIGHBOR_INPUT_SLOTS
+            if adhesion_config is None
+            else adhesion_config.max_bond_degree
+        )
         self._applied_bend_commands: dict[str, float] = {}
         self._cached_stiff_map: dict[str, float] | None = None
         self._cached_strain_map: dict[str, float] | None = None
@@ -180,6 +276,9 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             homogeneous_mode=homogeneous_mode,
             physics_substeps_override=physics_substeps_override,
         )
+
+    def _is_adhesion_bond(self, bond: PhysicalBond) -> bool:
+        return bond in self._adhesion_bonds
 
     def _build_agent(
         self,
@@ -207,21 +306,63 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         return BENDING_TISSUE_PRESETS[int(cell.profile)]
 
     def _solver_for_birth(self, parent, child) -> InertialPhysicsSolver:
-        new_bonds = (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id))
-        if self.axial_only:
-            return InertialPhysicsSolver(
-                new_bonds, config=self.physics_solver.config, hinges=()
+        added_adhesion = (
+            ()
+            if self.adhesion_config is None
+            else adhesion_bonds_for_new_birth(
+                self.physics_solver.bonds,
+                self.cells,
+                parent.id,
+                child,
+                self.adhesion_config,
             )
+        )
+        new_bonds = (
+            *self.physics_solver.bonds,
+            PhysicalBond(parent.id, child.id),
+            *added_adhesion,
+        )
+        if self.axial_only:
+            return self._build_physics_solver(new_bonds, hinges=())
         cell_map = {c.id: c for c in self.cells}
         cell_map[child.id] = child
+        if self.adhesion_config is None:
+            lineage_for_hinges = self.physics_solver.bonds
+        else:
+            new_adhesion_targets = {
+                b.first if b.second == child.id else b.second for b in added_adhesion
+            }
+            # Adhesion bonds never create AngularHinges, and closed triangles never get internal hinges.
+            lineage_for_hinges = tuple(
+                b
+                for b in self.physics_solver.bonds
+                if b not in self._adhesion_bonds
+                and b.first not in new_adhesion_targets
+                and b.second not in new_adhesion_targets
+            )
         added_hinges = hinges_for_new_birth(
-            self.physics_solver.bonds, cell_map, parent.id, child
+            lineage_for_hinges, cell_map, parent.id, child
         )
-        return InertialPhysicsSolver(
+        return self._build_physics_solver(
             new_bonds,
-            config=self.physics_solver.config,
             hinges=(*self.physics_solver.hinges, *added_hinges),
         )
+
+    def _commit_birth_topology(self, parent, child) -> dict[str, object]:
+        if self.adhesion_config is None:
+            return {}
+        lineage_bond = PhysicalBond(parent.id, child.id)
+        new_adhesion = [
+            b
+            for b in self.physics_solver.bonds
+            if child.id in (b.first, b.second) and b != lineage_bond
+        ]
+        if new_adhesion:
+            self._adhesion_bonds = self._adhesion_bonds | frozenset(new_adhesion)
+        targets = sorted(
+            b.first if b.second == child.id else b.second for b in new_adhesion
+        )
+        return {"adhesion_bond_targets": targets}
 
     def _bend_commands(self) -> dict[str, float]:
         if self.drive_off or self.axial_only or not self.physics_solver.hinges:
@@ -280,4 +421,13 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         ]
         if self.slot_genome is not None:
             snap["interpreter_slots"] = self.slot_genome.to_dict()
+        if self.adhesion_config is not None:
+            snap["adhesion_bonds"] = [
+                [b.first, b.second]
+                for b in sorted(
+                    self.physics_solver.bonds, key=lambda b: (b.first, b.second)
+                )
+                if b in self._adhesion_bonds
+            ]
+            snap["adhesion_config"] = asdict(self.adhesion_config)
         return snap

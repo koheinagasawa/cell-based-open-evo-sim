@@ -241,10 +241,18 @@ class InertialPhysicsSolver:
         *,
         config: InertialPhysicsConfig | None = None,
         hinges: Sequence[AngularHinge] = (),
+        max_bond_degree: int = 4,
     ) -> None:
         self.config = config if config is not None else InertialPhysicsConfig()
         if not isinstance(self.config, InertialPhysicsConfig):
             raise ValueError("config must be an InertialPhysicsConfig")
+        if (
+            not isinstance(max_bond_degree, Integral)
+            or isinstance(max_bond_degree, bool)
+            or int(max_bond_degree) < 1
+        ):
+            raise ValueError("max_bond_degree must be an integer >= 1")
+        self.max_bond_degree = int(max_bond_degree)
         if any(not isinstance(b, PhysicalBond) for b in bonds):
             raise ValueError("bonds must contain PhysicalBond values")
         self.bonds = tuple(sorted(bonds, key=lambda b: (b.first, b.second)))
@@ -304,8 +312,10 @@ class InertialPhysicsSolver:
             b_i_list.append(ia)
             b_j_list.append(ib)
             b_pairs.append((ia, ib, bond))
-        if n and float(np.max(bond_degrees)) > 4.0:
-            raise ValueError("physical degree exceeds four")
+        if n and float(np.max(bond_degrees)) > float(self.max_bond_degree):
+            if self.max_bond_degree == 4:
+                raise ValueError("physical degree exceeds four")
+            raise ValueError(f"physical degree exceeds {self.max_bond_degree}")
 
         h_triples: list[tuple[int, int, int, AngularHinge]] = []
         for hinge in hinges_snap:

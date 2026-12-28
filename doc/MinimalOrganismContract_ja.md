@@ -279,6 +279,7 @@ Cell ごとの回転座標系は導入しない。結合先数はマスクから
 種 Cell では最初の子との結合から枠を使う。空き枠の相対位置とマスクはゼロとする。
 距離や角度で毎ステップ並べ替えず、身体の移動・変形だけでは入力枠の相手を変更しない。
 これは局所的な入力枠の規則であり、既存の ID・乱数生成方式を変更する決定ではない。
+（注：戦略 D スライス 6 で opt-in の出生時局所接着 `AdhesionConfig` を有効化した場合も、ソートキー `(max(cell.birth_order, other.birth_order), _is_adhesion_bond(bond), other.birth_order)` により系統親が必ず slot 0 に入り、接着結合はその後に配置される。`adhesion_config=None` の木構造では従来とビット完全一致する。詳細は [戦略 D スライス 6](#戦略-d-孤立アリーナ先行検証トラック-スライス-6-2d-出生時局所接着トポロジと-bend-共存の事前検証) を参照。）
 
 **理由:** 結合相手と入力枠の対応を保ち、初回の観測と実装を単純にする。
 この座標系に回転不変性はなく、その頑健性を確立したとは扱わない。
@@ -353,11 +354,9 @@ NaN・無限大はエラーとし、ランダムな方向や既定方向へ置�
 種 Cell から出芽だけで成長する間、物理結合は木構造となり、輪や網目は作れない。
 これは完成形の指定ではなく、生成できる身体構造への実験上の制約である。
 
-**後続の検討候補（未承認）:** 接触・重なりを契機とした追加の物理結合は、輪や網目を持つ身体への拡張候補である。
+**後続の検討候補（一部 opt-in 実装済み：戦略 D スライス 6）:** 接触・重なりを契機とした追加の物理結合は、輪や網目を持つ身体への拡張候補である。
 木構造でも密な面状配置は可能だが、親子以外を横につなぐ支持構造は作れない。
-追加する場合は、接触だけで自動接着するか、Cell の要求にするか、最大4結合・入力4枠との整合を別途決める。
-親子結合での機構確認後、身体を含む選択実験の前に必要性を再評価する案があるが、
-この時点で追加結合の実装やロードマップの新たな必須条件を承認したものではない。
+初期 P0-01/P0-02 の既定経路（`adhesion_config=None`）では重なった相手への自動結合を行わず木構造制約を維持する一方、戦略 D スライス 6 として孤立アリーナ（`BendingOrganismWorld`）向けに opt-in の出生時同 Agent 局所接着 `AdhesionConfig(adhesion_radius=1.25, max_bond_degree=4)` を承認・先行検証した（[戦略 D スライス 6](#戦略-d-孤立アリーナ先行検証トラック-スライス-6-2d-出生時局所接着トポロジと-bend-共存の事前検証)）。共有生態系（`SharedLifecycleWorld`）への還流は Slice 7 以降の独立課題として扱う。
 今回承認した出生時の重なりによって、重なった相手への結合が自動生成されることはない。
 
 本書では、身体 topology は Cell 群の構成・配置とつながり、物理結合は力を伝える Cell 間の辺、
@@ -3055,6 +3054,94 @@ python -m experiments.body_observation.neat_interpreter_evolution --execute --ru
      - 細胞数維持コストのない開放水面（純移動距離最大化）では、末端成長を止めない均質 12 細胞鎖（`interp_homo_full` 平均 `0.5349`）が総距離で依然優位に立ち、3 組織条件でも集団内では筋肉細胞が平均 `0.56〜0.73` 個に増えた一方、単独最速個体は幹・骨格主体であった。また一部の試行（`interp_diff_asexual` s2 等）では、進化配線で大きく育った成体を区間 145 で既定配線に戻すと大きな単発曲げ解放（`adDef > on`）が生じるケースも分離観察された。
      - 一方、細胞ごとに毎ステップ維持代謝エネルギーを支払う共有生態系（`SharedLifecycleWorld`）では「少ない細胞数で効率よく資源パッチへ泳ぐ燃費（推進距離／維持コスト）」が直接選択される。以上で **Step 1（NEAT・交配・種分化）および Step 2（3 組織発生分化・純 RFT 関節曲げ・`ProfiledInterpreter` スロット割当進化）のすべての基盤と単体因果検証が完了**し、次段 **Step 3（共有生態系 `SharedLifecycleWorld` への統合・還流）** へ進むゲートを満たした。
 - **成果物:** `outputs\neat_interpreter_step2b_v1\runs` および `outputs\neat_interpreter_step2b_v1\analysis`（`summary.json`, `summary.csv`, `paired.csv`, `comparison.png`, `anatomy_gallery.png`, 既定選出 `best_gaits.gif`、および `_save_best_gaits_gif` による個別追加描画 `best_interp_diff_oscillator.gif`［`interp_diff_full` s0, `b_flips=315`］・`best_interp_homo_swimmer.gif`［`interp_homo_full` s2, 12 細胞 `flips=798`］）。単体テスト `tests\test_interpreter_genome.py`（3 件）と `tests\test_neat_interpreter_evolution.py`（2 件）を追加（全スイート **840 passed**）。
+
+---
+
+## 戦略 D 孤立アリーナ先行検証トラック スライス 6: 2D 出生時局所接着トポロジと bend 共存の事前検証
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 6（Slice 7 の `SharedLifecycleWorld` 還流に向けた事前検証）
+
+**状態:** 承認済み・実装済み・Part A（5 決定論的チェック全通過＋`claim_met=True`）＋Stage-0 パイロット＋Part B 24 試行（`6,144` 候補 rollout）独立再実行検証済み（外部選択の孤立アリーナ先行検証であり、自律生殖や共有生態系での優位性・OEE の証拠ではない）
+
+### 設計契約・実装境界・不変条件（opt-in・`adhesion_config=None` 完全後方互換）
+
+- **物理ソルバ次数上限の opt-in 化（`simulation\physics\inertial.py`）：**
+  - **`InertialPhysicsConfig` のフィールドおよびすべての物理力式は一切変更しない**（`tests\test_angular_hinge_physics.py` の `asdict` 厳密キー一致と `tests\test_interpreter_ecology.py` の Step 3-C ゴールデン SHA-256 を無変更で維持）。
+  - `InertialPhysicsSolver.__init__(..., max_bond_degree: int = 4)` を追加し、`bool` 不可・`>= 1` の整数を検証して `_resolve_topology` の次数検査に適用する（`max_bond_degree == 4` では既存エラー文言 `"physical degree exceeds four"` を厳密維持、将来 `> 4` への拡張余地をソルバ引数側へ確保）。
+- **出生時同 Agent 局所接着（`simulation\bending_organism.py`、Slice 7 再利用可能）：**
+  - 凍結データクラス `AdhesionConfig(adhesion_radius: float = 1.25, max_bond_degree: int = 4)` と純粋関数 `adhesion_bonds_for_new_birth(existing_bonds, cells, parent_id, child, adhesion_config)` を定義した。
+  - **距離基準:** 出生時の**物理 Euclidean 距離** $\|\mathbf{x}_{\text{child}} - \mathbf{x}_{\text{other}}\|_2 \le \text{adhesion\_radius}$（`development_position` ではない）で、同一 `agent_id`・親と自身以外の既存 Cell を `(dist, other.birth_order, other.id)` 昇順にソートし、親子結合 `(parent_id, child.id)` を含む次数から両端が `max_bond_degree` 未満である限り貪欲に接着結合を追加する。
+  - `hinges_for_new_birth` のシグネチャは 100% 無変更（`simulation\shared_lifecycle.py:2762` へ影響なし）。
+- **入力枠順序の拡張と Slice 7 引き継ぎ注意（`simulation\minimal_organism.py`）：**
+  - モジュール定数 `_MAX_NEIGHBOR_INPUT_SLOTS = 4` と `_is_adhesion_bond(bond)` フック（`MinimalOrganismWorld` では `False`、`BendingOrganismWorld` では `bond in self._adhesion_bonds`）を導入し、`inputs_for` の近傍ソートキーを **`(max(cell.birth_order, other.birth_order), self._is_adhesion_bond(bond), other.birth_order)`** とした。
+  - これにより、任意の新生 Cell について系統親は `(child.birth_order, False, parent.birth_order)` となり、同時成立した任意の接着結合 `(child.birth_order, True, ...)` より必ず前に来るため、`MinimalOrganismContract_ja.md` の「出芽した Cell では親との結合が slot 0」の契約が 2D 接着下でも保存される。木構造（`adhesion_config=None`）では従来とビット完全一致する。
+  - **Slice 7 引き継ぎ注意:** `simulation\shared_lifecycle.py:2318-2324` の `SharedLifecycleWorld.inputs_for` は現在 `((max(cell.birth_order, other.birth_order), other.birth_order), other)` のみでソートしている。Slice 7 で `SharedLifecycleWorld` へ出生時局所接着を還流する際は、同箇所へ `_is_adhesion_bond(bond)` を第 2 キーとして組み込み、slot 0 = 系統親の不変条件を一致させること。
+- **`max_bond_degree > 4` 拡張時の必須要件（構築時明示拒否）：**
+  - `BendingOrganismWorld.__init__` は `adhesion_config.max_bond_degree > _MAX_NEIGHBOR_INPUT_SLOTS (4)` を構築時に明示的な `ValueError` で拒否する。将来 `degree > 4`（例：六方最密の `degree=6`）へ拡張するには、(1) 物理近傍入力枠数（現行 4 枠・18 入力）の I/O レイアウト拡張、および (2) Slice 7 の `SharedLifecycleWorld` 側で結合エネルギー同時輸送の非負・安定条件（`bond_energy_transfer_rate * max_bond_degree <= 1.0`、現行 `degree <= 4, rate <= 0.25`）を同時に見直す必要がある。
+- **接着結合と `AngularHinge` の共存不変条件：**
+  - `BendingOrganismWorld._solver_for_birth` では `if self.axial_only:` の前に `adhesion_bonds_for_new_birth` を計算するため、`axial_only=True` でもすべての接着結合が生成される。
+  - `axial_only=False` のとき、`hinges_for_new_birth` へ渡す結合集合から既存接着結合および今回の接着相手端点を含む結合を除外する。これにより **接着結合は一切 `AngularHinge` を生成せず、閉三角形 `(parent, other, child)` にも競合する内部ヒンジを作らない**（全ヒンジの両腕は厳密に系統結合）。
+- **接着誘発 `degree_limit` と原子コミット：**
+  - 同一区間内で先に成立した出生の接着結合が、同区間内で予約済みの別親の次数を `max_bond_degree` へ飽和させ得る。そのため `MinimalOrganismWorld._finish_birth` は子生成・重なり判定の前に `degree >= self.physics_solver.max_bond_degree` を再検査し、上限到達時は `status="rejected", reason="degree_limit", spent_cost=0`（`parent.energy` 無変更）で安全棄却する。
+  - `_commit_birth_topology` は `solver.inspect(candidates)` 成功および `self.physics_solver = solver` 更新後にのみ呼ばれ、`self.physics_solver.bonds` から新規接着結合を直接導出するため、`inspect` 失敗時に `_adhesion_bonds` へ状態が一切リークしない。
+  - `adhesion_config=None` では `snapshot()`（`adhesion_bonds` / `adhesion_config` 非出力）および `events`（`adhesion_bond_targets` 非出力）ともに既存キーと完全一致し、軌道もビット単位で一致する。
+
+### Stage-0 パイロットと本番前タイムアウト較正（`outputs\neat_adhesion_slice6_pilot_s0`）
+
+- 本番 24 試行の前に、Part A＋seed 0 × 3 条件 × 2 反復＝6 試行（`pop=16, gen=15, --workers 6, cpu_count=8, trial_timeout_seconds=900.0`）を独立実行した。
+- 9 ゲート中 8 ゲートを通過（Part A ハードゲート全通過・`claim_met=True`、6/6 完走・`first == repeat` 完全一致、全王者 `adult_iso <= 4.00e-15`、`adhesion_bend_full` 接着適格 `40` 件［共存 `37` 件］、`adhesion_axial_only` 接着適格 `29` 件、本番予測時間 `20.24 分 <= 45 分`）した一方、唯一 **`trial_timeout_margin_3x` のみ `max_pilot_trial_seconds = 303.67s × 3.0 = 911.01s > 900.0s`**（11.01 秒超過・実倍率 `2.96×`）で停止した。
+- ハード制約に従い即座に停止・報告し、ユーザー承認（Option A）のもと本番起動前に `trial_timeout_seconds` を `900.0 → 1200.0s`（パイロット最長比 `3.95×`）へ較正した（抗力・物理条件・探索予算は一切変更せず、パイロット成果物 `outputs\neat_adhesion_slice6_pilot_s0` も未改変で保持）。
+
+### Part A：事前宣言した 5 決定論的機構・安定性検証（`outputs\neat_adhesion_slice6_v1\part_a`）
+
+- **固定物理条件（抗力チューニング一切なし）：** アリーナ物理 `dt=0.01, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, k_rep=100.0, max_overlap=0.35, max_bond_ratio=2.2`；Slice 7 生態系物理 `dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`。全 5 ハードゲートおよび Check 1 機構主張 `claim_met` が通過した（`hard_gates_passed=True, claim_met=True`）。
+
+| Check | 対象と条件 | 実測結果（`outputs\neat_adhesion_slice6_v1\part_a\part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| 1 | 2 列三角形軸方向トラス（`axial_only=True`, 8 細胞 `6 P0 + 2 P1` 背腹逆位相進行波） | `tri=6, cycle_rank=6, adh=6, hinges=0, max_deg=4, fail=0`。`t=145..265` 初速ゼロ成体 **`adult_on = 0.02637`**（`>= 0.02`）vs **`dev_tree_only = 0.01074`**（**`2.46× > 2.0×`**）、`adult_tree_rehinged = 0.01933`、`frozen = 0.01130`、`drive_off = 0.01396`、`adult_iso = 2.50e-15 <= 1e-12`、次窓 `[265..385] = 0.04030`（定常推進確認） | ハード通過＋**`claim_met=True`** |
+| 2 | ハイブリッド 2D 体幹＋屈曲尾（`adhesion_on`＋`bend` ON, 8 細胞 `6 P0 + 2 P1`） | `tri=3, adh=3, hinges=5`, 全ヒンジ両腕が系統結合（`all_hinge_arms_lineage=True`）, 三角形内ヒンジ `0`。アリーナ（`max_L=1.2259`）および Slice 7 生態系物理（`max_L=1.2459`）とも 265 区間 **`0` 失敗** | ハード通過 |
+| 3 | `2×2` 閉シート＆直線 `+x` 4 細胞鎖（純 CPPN 発生） | `2×2` シート：`4c, 4b, adh=1, cycle_rank=1, tri=0, h=2`；直線 4 細胞鎖：`4c, 3b, adh=0, cycle_rank=0, tri=0, h=2` | ハード通過 |
+| 4 | 16 細胞 2D 密トラス vs 16 細胞 1D 直鎖の計算時間ベンチ（265 区間） | 16 細胞 2D（`29b, 14 adh, 14 tri, 0h`）：`4.63 ms/interval`（`1.23s`, `fail=0`）；16 細胞 1D（`15b, 14h`）：`3.97 ms/interval`（`1.05s`, `fail=0`）；比 **`1.17×`** | ハード通過 |
+| 5 | 大型体 `bond_limit` 応力検証（`max_cells=32`, Slice 7 生態系物理 `dt=0.005, k_rep=200`） | **ハードゲート：** 手組 32 細胞密 2D トラス（`32c, 61b, 30 adh, 30 tri, max_deg=4`）が 265 区間 **`0` 失敗**（`max_L = 1.1466 << 2.2`, `22.15 ms/interval`）。<br>**診断観察（非ゲート）：** 共振駆動（`theta=0.80, gain=12`）の 2 細胞 **`P0–P1` ダイマーは区間 `36` で `bond_limit` を決定論的に再現**（`max_L = 2.2067 > 2.2`）した一方、同一駆動の **3 細胞三角形 `P0–P1–P2` 単位は全 265 区間を完走**（`max_L = 1.3227`） | ハード通過＋共振再現・制動を確認 |
+
+### Part B：3 条件 × 4 seed × 2 反復（24 試行）比較結果（`outputs\neat_adhesion_slice6_v1`）
+
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_adhesion_evolution --execute --workers 6 --run-root outputs\neat_adhesion_slice6_new
+```
+
+- **実行・再現性・後方互換・生態系転移確認：** 全 **24/24** 試行が `1,518.29s`（25.30 分、最長試行 `439.88s << 1200.0s`、`compare_elapsed=38.11s`）で完走し、全 `6,144` 候補 rollout で **非適格 `0` 件・タイムアウト `0` 件**、全 12 ペアで `first == repeat` ビット完全一致、全 12/12 主試行王者で `adult_iso <= 5.20e-15`、全 12/12 主試行王者が Slice 7 生態系物理転移チェック（`dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`）で **`eligible`**（`max_bond_ratio_observed = 1.0097〜1.4644`）を通過した。さらに `tree_bend_control` の seed `0, 1, 2` は Step 2-B の `interp_diff_full`（`0.171181 / 0.120914 / 0.091265`）をビット完全再現した。
+
+| 条件（4 seed 主試行集計 / 各 1,024 候補） | 最良変位 `best` 平均（最大） | 接着適格候補数（三角形 / `bend` 共存） | `degree_limit` 棄却総数（うち区間末接着誘発） | 王者 `adult_on` 平均 | 王者 `adult_frozen` 平均 | 王者 `adult_iso` 最大 | Slice 7 転移適格 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `adhesion_bend_full` | `0.08523` (`0.12592`) | **`200`** (`195` / **`183`**) | `1,994` (`12`) | `0.03516` | `0.03483` | `4.00e-15` | `4/4` |
+| `tree_bend_control` | **`0.16696`** (**`0.28447`**) | `0` (`0` / `0`) | `754` (`0`) | **`0.06856`** | `0.09842` | `5.20e-15` | `4/4` |
+| `adhesion_axial_only` | `0.07730` (`0.15443`) | **`167`** (`156` / `0`) | `1,645` (`7`) | `0.00021` | `0.00021` | `3.77e-15` | `4/4` |
+
+| seed | `adhesion_bend_full` `best`（王者形態・`adult_on`・主要遮断） | `tree_bend_control` `best`（`adult_on`） | `adhesion_axial_only` `best`（`adult_on`） |
+|---:|---|---|---|
+| 0 | `0.07736`（`g8:i10`, 7c `chain` 5h, `on=0.0273`, `axial=0.0028`） | **`0.17118`**（`g14:i3`, 10c `chain` 8h, `on=0.0797`） | `0.05019`（`g9:i3`, 6c `chain` 0h, `on=8.7e-5`） |
+| 1 | `0.05448`（**`g9:i15`, 11c `triangulated_truss` 2 adh / 2 tri / 8h**, `on=0.0509`, `rehinged=0.2056`, `dev_tree=0.1650 [adult=0.1482]`） | **`0.12091`**（`g11:i15`, 12c `chain` 10h, `on=0.1041`） | `0.05167`（`g15:i3`, 6c `chain` 0h, `on=3.8e-15`） |
+| 2 | `0.08314`（`g6:i14`, 7c `chain` 5h, `on=0.0321`, `axial=0.0033`） | `0.09126`（`g14:i10`, 7c `chain` 5h, `on=0.0028`） | **`0.15443`**（`g15:i12`, 7c `chain` 0h, `on=0.00075`） |
+| 3 | `0.12592`（`g15:i9`, 7c `chain` 5h, `on=0.0304`, `axial=0.0050`） | **`0.28447`**（`g6:i7`, 7c `chain` 5h, `on=0.0877`） | `0.05290`（`g15:i10`, 7c `chain` 0h, `on=1.5e-6`） |
+
+### 観察・解釈の分離・重要な注意点と Slice 7 への含意
+
+1. **検証された機構と数値安定性（観察事実）：**
+   - Part A で 2D 出生時局所接着は `axial_only=True` のみで RFT 定常進行波推進（`2.46×` 対 `dev_tree_only`、`iso=2.50e-15`）を可能にし、`bend` との共存（全ヒンジ両腕＝系統結合・三角形内ヒンジ 0）および 32 細胞密トラスの Slice 7 生態系物理安定性（失敗 0、`max_L=1.1466`）を実証した。さらに共振 `P0–P1` ダイマーが `bond_limit`（`t=36`）を再現する一方、3 細胞三角形 `P0–P1–P2` が同駆動を `max_L=1.3227` へ制動したことは、Slice 4/5 の `bond_limit` 対策として 2D 三角形トラスが構造的に有効な方向であることを示す。
+   - Part B では `tree_bend_control` で分岐木（`branching_tree`: 193/1,024＝18.8%）となった形態が、`adhesion_bend_full` ではほぼそのまま 2D 接着閉路体（`200/1,024`＝19.5%、うち三角形 `195`・`bend` 共存 `183`、`branching_tree` は `6` 件のみ）へ変換され、`6,144` rollout・12/12 Slice 7 物理転移すべてで物理失敗 `0` を確認した。
+2. **開放水面・短予算の純移動選択で 1D ヒンジ鎖が優位だった理由と 2 つの解釈上の注意点（Caveats）：**
+   - 15 世代の開放水面純移動距離では `tree_bend_control` が 4/4 seed で `adhesion_bend_full` を上回り、`adhesion_axial_only` の初速ゼロ成体推進は平均 `0.00021`（連続変位 `0.050〜0.154` は発生期の重心ドリフト）に留まった。`adhesion_bend_full` の王者 4 体中 3 体は 1D `chain` へ回帰し、唯一 2D 三角形トラスを維持した `s1 (g9:i15, 11c, 2 adh, 2 tri, 8h)` でも `adult_on=0.0509 < dev_tree_only_adult_on=0.1482 < adult_tree_rehinged=0.2056` であった。
+   - **注意点 1（全結合 RFT 抗力）：** 現行の `bond_normal_drag` は外皮だけでなく内部・対角の接着結合を含む**すべての `PhysicalBond`** に一様作用するため、密な 2D 接着体は内部結合分の追加抗力と剛性拘束を受け、単一目的の開放水面遊泳では細長い 1D 鎖に不利となりやすい（外皮限定流体抗力は将来の物理純度向上候補）。
+   - **注意点 2（`adult_tree_rehinged` 複合遮断）：** 成体での接着除去＋木ヒンジ再構築は、(a) 接着による三角形剛性の除去、(b) 発生座標由来 `rest_angle` を持つ新規 `AngularHinge` 追加に伴う蓄積曲げエネルギー解放、(c) 全結合 RFT 抗力の減少、の 3 効果が同時に動く**複合介入**であり、単独の因果値として「接着が推進を 4 倍阻害した」と断定せず `dev_tree_only` と併せて読む必要がある。
+   - **注意点 3（GIF 目視確認による変位スケールの正直な評価）：** 追加生成した動画（`best_gaits.gif`、`oscillating_evolved_gaits.gif`、`part_a_truss_and_hybrid.gif`）の目視確認において、Part A Check 1 の `0.02637`（`t=145..265`、さらに `t=145..385` の通算ではカーブして `0.0172` へ戻る）および Part B 分化モード 15 世代の全 12 王者（接着あり王者 `g9:i15` は `active Δ = +0.0007`、振動候補 `g12:i15` / `g2:i9` も 5 Hz 級の高周波定位置振動で `0.015〜0.050`）はいずれも細胞直径の数%程度であり、視覚的に「2D 体が画面を力強く泳ぐ」段階には至っていない。本スライスの確証範囲は 2D 出芽時局所接着＋`bend` 共存の発生・物理・32 細胞安定性・`P0–P1` 三角形制動および後方互換基盤の検証であり、視覚的に明確な 2D 外洋遊泳の実証とは明確に区別する。
+3. **次段（単独アリーナでの多様な行動検証および将来の `SharedLifecycleWorld` 還流）への準備：**
+   - 以上により、2D 出生時局所接着＋`bend` 共存の数値安定性・後方互換性・32 細胞および生態系物理（`dt=0.005, k_rep=200.0, max_overlap=0.45`）適合性が孤立アリーナで検証された。生態系トラックへ還流する前に、単独アリーナ側で場知覚・結合シグナル伝達などによる多様な行動創発の検証を継続する土台としてもそのまま利用できる。
+- **成果物と検証:** パイロット `outputs\neat_adhesion_slice6_pilot_s0`（`pilot_gate.json` 含む）、本番 `outputs\neat_adhesion_slice6_v1`（`part_a\part_a_summary.json`, `part_a\part_a_adhesion_mechanism.png`, `runs\`, `analysis\summary.json`, `summary.csv`, `paired.csv`, `adhesion_evolution_comparison.png`, `best_morphologies.png`, `best_gaits.gif`, `best_gaits_keyframe.png`）。新規テスト `tests\test_adhesion_topology.py`（6 件）および `tests\test_neat_adhesion_evolution.py`（4 件）を追加（全スイート **939 passed**、回帰 0 件）。
+
 
 
 
