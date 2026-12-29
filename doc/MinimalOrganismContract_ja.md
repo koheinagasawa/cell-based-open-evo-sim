@@ -356,7 +356,7 @@ NaN・無限大はエラーとし、ランダムな方向や既定方向へ置�
 
 **後続の検討候補（一部 opt-in 実装済み：戦略 D スライス 6）:** 接触・重なりを契機とした追加の物理結合は、輪や網目を持つ身体への拡張候補である。
 木構造でも密な面状配置は可能だが、親子以外を横につなぐ支持構造は作れない。
-初期 P0-01/P0-02 の既定経路（`adhesion_config=None`）では重なった相手への自動結合を行わず木構造制約を維持する一方、戦略 D スライス 6 として孤立アリーナ（`BendingOrganismWorld`）向けに opt-in の出生時同 Agent 局所接着 `AdhesionConfig(adhesion_radius=1.25, max_bond_degree=4)` を承認・先行検証した（[戦略 D スライス 6](#戦略-d-孤立アリーナ先行検証トラック-スライス-6-2d-出生時局所接着トポロジと-bend-共存の事前検証)）。共有生態系（`SharedLifecycleWorld`）への還流はユーザー決定により孤立アリーナでの多様な行動創発検証を先行させるため、**Slice 8+** の独立課題として扱う。
+初期 P0-01/P0-02 の既定経路（`adhesion_config=None`）では重なった相手への自動結合を行わず木構造制約を維持する一方、戦略 D スライス 6 として孤立アリーナ（`BendingOrganismWorld`）向けに opt-in の出生時同 Agent 局所接着 `AdhesionConfig(adhesion_radius=1.25, max_bond_degree=4)` を承認・先行検証した（[戦略 D スライス 6](#戦略-d-孤立アリーナ先行検証トラック-スライス-6-2d-出生時局所接着トポロジと-bend-共存の事前検証)）。共有生態系（`SharedLifecycleWorld`）への還流はユーザー決定により孤立アリーナでの多様な行動創発検証（Slice 7・Slice 8〜）を先行させるため、**Slice 9+** の独立課題として扱う。
 今回承認した出生時の重なりによって、重なった相手への結合が自動生成されることはない。
 
 本書では、身体 topology は Cell 群の構成・配置とつながり、物理結合は力を伝える Cell 間の辺、
@@ -3059,7 +3059,7 @@ python -m experiments.body_observation.neat_interpreter_evolution --execute --ru
 
 ## 戦略 D 孤立アリーナ先行検証トラック スライス 6: 2D 出生時局所接着トポロジと bend 共存の事前検証
 
-**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 6（将来の **Slice 8+** での `SharedLifecycleWorld` 還流に向けた事前検証；旧計画では Slice 7 還流を想定していたが、孤立アリーナでの多様な行動検証を先行するユーザー決定により Slice 8+ へ繰り下げた）
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 6（将来の **Slice 9+** での `SharedLifecycleWorld` 還流に向けた事前検証；旧計画では Slice 7→8+ 還流を想定していたが、孤立アリーナでの多様な行動検証を先行するユーザー決定により Slice 9+ へ繰り下げた）
 
 **状態:** 承認済み・実装済み・Part A（5 決定論的チェック全通過＋`claim_met=True`）＋Stage-0 パイロット＋Part B 24 試行（`6,144` 候補 rollout）独立再実行検証済み（外部選択の孤立アリーナ先行検証であり、自律生殖や共有生態系での優位性・OEE の証拠ではない）
 
@@ -3068,16 +3068,16 @@ python -m experiments.body_observation.neat_interpreter_evolution --execute --ru
 - **物理ソルバ次数上限の opt-in 化（`simulation\physics\inertial.py`）：**
   - **`InertialPhysicsConfig` のフィールドおよびすべての物理力式は一切変更しない**（`tests\test_angular_hinge_physics.py` の `asdict` 厳密キー一致と `tests\test_interpreter_ecology.py` の Step 3-C ゴールデン SHA-256 を無変更で維持）。
   - `InertialPhysicsSolver.__init__(..., max_bond_degree: int = 4)` を追加し、`bool` 不可・`>= 1` の整数を検証して `_resolve_topology` の次数検査に適用する（`max_bond_degree == 4` では既存エラー文言 `"physical degree exceeds four"` を厳密維持、将来 `> 4` への拡張余地をソルバ引数側へ確保）。
-- **出生時同 Agent 局所接着（`simulation\bending_organism.py`、Slice 8+ 再利用可能）：**
+- **出生時同 Agent 局所接着（`simulation\bending_organism.py`、Slice 9+ 再利用可能）：**
   - 凍結データクラス `AdhesionConfig(adhesion_radius: float = 1.25, max_bond_degree: int = 4)` と純粋関数 `adhesion_bonds_for_new_birth(existing_bonds, cells, parent_id, child, adhesion_config)` を定義した。
   - **距離基準:** 出生時の**物理 Euclidean 距離** $\|\mathbf{x}_{\text{child}} - \mathbf{x}_{\text{other}}\|_2 \le \text{adhesion\_radius}$（`development_position` ではない）で、同一 `agent_id`・親と自身以外の既存 Cell を `(dist, other.birth_order, other.id)` 昇順にソートし、親子結合 `(parent_id, child.id)` を含む次数から両端が `max_bond_degree` 未満である限り貪欲に接着結合を追加する。
   - `hinges_for_new_birth` のシグネチャは 100% 無変更（`simulation\shared_lifecycle.py:2762` へ影響なし）。
-- **入力枠順序の拡張と Slice 8+ 引き継ぎ注意（`simulation\minimal_organism.py`）：**
+- **入力枠順序の拡張と Slice 9+ 引き継ぎ注意（`simulation\minimal_organism.py`）：**
   - モジュール定数 `_MAX_NEIGHBOR_INPUT_SLOTS = 4` と `_is_adhesion_bond(bond)` フック（`MinimalOrganismWorld` では `False`、`BendingOrganismWorld` では `bond in self._adhesion_bonds`）を導入し、`inputs_for` の近傍ソートキーを **`(max(cell.birth_order, other.birth_order), self._is_adhesion_bond(bond), other.birth_order)`** とした。
   - これにより、任意の新生 Cell について系統親は `(child.birth_order, False, parent.birth_order)` となり、同時成立した任意の接着結合 `(child.birth_order, True, ...)` より必ず前に来るため、`MinimalOrganismContract_ja.md` の「出芽した Cell では親との結合が slot 0」の契約が 2D 接着下でも保存される。木構造（`adhesion_config=None`）では従来とビット完全一致する。
-  - **Slice 8+ 引き継ぎ注意:** `simulation\shared_lifecycle.py:2318-2324` の `SharedLifecycleWorld.inputs_for` は現在 `((max(cell.birth_order, other.birth_order), other.birth_order), other)` のみでソートしている。Slice 8+ で `SharedLifecycleWorld` へ出生時局所接着を還流する際は、同箇所へ `_is_adhesion_bond(bond)` を第 2 キーとして組み込み、slot 0 = 系統親の不変条件を一致させること。
+  - **Slice 9+ 引き継ぎ注意:** `simulation\shared_lifecycle.py:2318-2324` の `SharedLifecycleWorld.inputs_for` は現在 `((max(cell.birth_order, other.birth_order), other.birth_order), other)` のみでソートしている。Slice 9+ で `SharedLifecycleWorld` へ出生時局所接着を還流する際は、同箇所へ `_is_adhesion_bond(bond)` を第 2 キーとして組み込み、slot 0 = 系統親の不変条件を一致させること。
 - **`max_bond_degree > 4` 拡張時の必須要件（構築時明示拒否）：**
-  - `BendingOrganismWorld.__init__` は `adhesion_config.max_bond_degree > _MAX_NEIGHBOR_INPUT_SLOTS (4)` を構築時に明示的な `ValueError` で拒否する。将来 `degree > 4`（例：六方最密の `degree=6`）へ拡張するには、(1) 物理近傍入力枠数（現行 4 枠・18 入力）の I/O レイアウト拡張、および (2) Slice 8+ の `SharedLifecycleWorld` 側で結合エネルギー同時輸送の非負・安定条件（`bond_energy_transfer_rate * max_bond_degree <= 1.0`、現行 `degree <= 4, rate <= 0.25`）を同時に見直す必要がある。
+  - `BendingOrganismWorld.__init__` は `adhesion_config.max_bond_degree > _MAX_NEIGHBOR_INPUT_SLOTS (4)` を構築時に明示的な `ValueError` で拒否する。将来 `degree > 4`（例：六方最密の `degree=6`）へ拡張するには、(1) 物理近傍入力枠数（現行 4 枠・18 入力）の I/O レイアウト拡張、および (2) Slice 9+ の `SharedLifecycleWorld` 側で結合エネルギー同時輸送の非負・安定条件（`bond_energy_transfer_rate * max_bond_degree <= 1.0`、現行 `degree <= 4, rate <= 0.25`）を同時に見直す必要がある。
 - **接着結合と `AngularHinge` の共存不変条件：**
   - `BendingOrganismWorld._solver_for_birth` では `if self.axial_only:` の前に `adhesion_bonds_for_new_birth` を計算するため、`axial_only=True` でもすべての接着結合が生成される。
   - `axial_only=False` のとき、`hinges_for_new_birth` へ渡す結合集合から既存接着結合および今回の接着相手端点を含む結合を除外する。これにより **接着結合は一切 `AngularHinge` を生成せず、閉三角形 `(parent, other, child)` にも競合する内部ヒンジを作らない**（全ヒンジの両腕は厳密に系統結合）。
@@ -3094,15 +3094,15 @@ python -m experiments.body_observation.neat_interpreter_evolution --execute --ru
 
 ### Part A：事前宣言した 5 決定論的機構・安定性検証（`outputs\neat_adhesion_slice6_v1\part_a`）
 
-- **固定物理条件（抗力チューニング一切なし）：** アリーナ物理 `dt=0.01, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, k_rep=100.0, max_overlap=0.35, max_bond_ratio=2.2`；Slice 8+ 生態系物理 `dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`。全 5 ハードゲートおよび Check 1 機構主張 `claim_met` が通過した（`hard_gates_passed=True, claim_met=True`）。
+- **固定物理条件（抗力チューニング一切なし）：** アリーナ物理 `dt=0.01, drag=0.20, bond_normal_drag=6.0, quadratic_drag=0.0, k_rep=100.0, max_overlap=0.35, max_bond_ratio=2.2`；Slice 9+ 生態系物理 `dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`。全 5 ハードゲートおよび Check 1 機構主張 `claim_met` が通過した（`hard_gates_passed=True, claim_met=True`）。
 
 | Check | 対象と条件 | 実測結果（`outputs\neat_adhesion_slice6_v1\part_a\part_a_summary.json`） | 判定 |
 |---|---|---|---|
 | 1 | 2 列三角形軸方向トラス（`axial_only=True`, 8 細胞 `6 P0 + 2 P1` 背腹逆位相進行波） | `tri=6, cycle_rank=6, adh=6, hinges=0, max_deg=4, fail=0`。`t=145..265` 初速ゼロ成体 **`adult_on = 0.02637`**（`>= 0.02`）vs **`dev_tree_only = 0.01074`**（**`2.46× > 2.0×`**）、`adult_tree_rehinged = 0.01933`、`frozen = 0.01130`、`drive_off = 0.01396`、`adult_iso = 2.50e-15 <= 1e-12`、次窓 `[265..385] = 0.04030`（定常推進確認） | ハード通過＋**`claim_met=True`** |
-| 2 | ハイブリッド 2D 体幹＋屈曲尾（`adhesion_on`＋`bend` ON, 8 細胞 `6 P0 + 2 P1`） | `tri=3, adh=3, hinges=5`, 全ヒンジ両腕が系統結合（`all_hinge_arms_lineage=True`）, 三角形内ヒンジ `0`。アリーナ（`max_L=1.2259`）および Slice 8+ 生態系物理（`max_L=1.2459`）とも 265 区間 **`0` 失敗** | ハード通過 |
+| 2 | ハイブリッド 2D 体幹＋屈曲尾（`adhesion_on`＋`bend` ON, 8 細胞 `6 P0 + 2 P1`） | `tri=3, adh=3, hinges=5`, 全ヒンジ両腕が系統結合（`all_hinge_arms_lineage=True`）, 三角形内ヒンジ `0`。アリーナ（`max_L=1.2259`）および Slice 9+ 生態系物理（`max_L=1.2459`）とも 265 区間 **`0` 失敗** | ハード通過 |
 | 3 | `2×2` 閉シート＆直線 `+x` 4 細胞鎖（純 CPPN 発生） | `2×2` シート：`4c, 4b, adh=1, cycle_rank=1, tri=0, h=2`；直線 4 細胞鎖：`4c, 3b, adh=0, cycle_rank=0, tri=0, h=2` | ハード通過 |
 | 4 | 16 細胞 2D 密トラス vs 16 細胞 1D 直鎖の計算時間ベンチ（265 区間） | 16 細胞 2D（`29b, 14 adh, 14 tri, 0h`）：`4.63 ms/interval`（`1.23s`, `fail=0`）；16 細胞 1D（`15b, 14h`）：`3.97 ms/interval`（`1.05s`, `fail=0`）；比 **`1.17×`** | ハード通過 |
-| 5 | 大型体 `bond_limit` 応力検証（`max_cells=32`, Slice 8+ 生態系物理 `dt=0.005, k_rep=200`） | **ハードゲート：** 手組 32 細胞密 2D トラス（`32c, 61b, 30 adh, 30 tri, max_deg=4`）が 265 区間 **`0` 失敗**（`max_L = 1.1466 << 2.2`, `22.15 ms/interval`）。<br>**診断観察（非ゲート）：** 共振駆動（`theta=0.80, gain=12`）の 2 細胞 **`P0–P1` ダイマーは区間 `36` で `bond_limit` を決定論的に再現**（`max_L = 2.2067 > 2.2`）した一方、同一駆動の **3 細胞三角形 `P0–P1–P2` 単位は全 265 区間を完走**（`max_L = 1.3227`） | ハード通過＋共振再現・制動を確認 |
+| 5 | 大型体 `bond_limit` 応力検証（`max_cells=32`, Slice 9+ 生態系物理 `dt=0.005, k_rep=200`） | **ハードゲート：** 手組 32 細胞密 2D トラス（`32c, 61b, 30 adh, 30 tri, max_deg=4`）が 265 区間 **`0` 失敗**（`max_L = 1.1466 << 2.2`, `22.15 ms/interval`）。<br>**診断観察（非ゲート）：** 共振駆動（`theta=0.80, gain=12`）の 2 細胞 **`P0–P1` ダイマーは区間 `36` で `bond_limit` を決定論的に再現**（`max_L = 2.2067 > 2.2`）した一方、同一駆動の **3 細胞三角形 `P0–P1–P2` 単位は全 265 区間を完走**（`max_L = 1.3227`） | ハード通過＋共振再現・制動を確認 |
 
 ### Part B：3 条件 × 4 seed × 2 反復（24 試行）比較結果（`outputs\neat_adhesion_slice6_v1`）
 
@@ -3113,9 +3113,9 @@ $env:MPLBACKEND='Agg'
 python -m experiments.body_observation.neat_adhesion_evolution --execute --workers 6 --run-root outputs\neat_adhesion_slice6_new
 ```
 
-- **実行・再現性・後方互換・生態系転移確認：** 全 **24/24** 試行が `1,518.29s`（25.30 分、最長試行 `439.88s << 1200.0s`、`compare_elapsed=38.11s`）で完走し、全 `6,144` 候補 rollout で **非適格 `0` 件・タイムアウト `0` 件**、全 12 ペアで `first == repeat` ビット完全一致、全 12/12 主試行王者で `adult_iso <= 5.20e-15`、全 12/12 主試行王者が Slice 8+ 生態系物理転移チェック（`dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`）で **`eligible`**（`max_bond_ratio_observed = 1.0097〜1.4644`）を通過した。さらに `tree_bend_control` の seed `0, 1, 2` は Step 2-B の `interp_diff_full`（`0.171181 / 0.120914 / 0.091265`）をビット完全再現した。
+- **実行・再現性・後方互換・生態系転移確認：** 全 **24/24** 試行が `1,518.29s`（25.30 分、最長試行 `439.88s << 1200.0s`、`compare_elapsed=38.11s`）で完走し、全 `6,144` 候補 rollout で **非適格 `0` 件・タイムアウト `0` 件**、全 12 ペアで `first == repeat` ビット完全一致、全 12/12 主試行王者で `adult_iso <= 5.20e-15`、全 12/12 主試行王者が Slice 9+ 生態系物理転移チェック（`dt=0.005, k_rep=200.0, max_overlap=0.45, max_bond_ratio=2.2`）で **`eligible`**（`max_bond_ratio_observed = 1.0097〜1.4644`）を通過した。さらに `tree_bend_control` の seed `0, 1, 2` は Step 2-B の `interp_diff_full`（`0.171181 / 0.120914 / 0.091265`）をビット完全再現した。
 
-| 条件（4 seed 主試行集計 / 各 1,024 候補） | 最良変位 `best` 平均（最大） | 接着適格候補数（三角形 / `bend` 共存） | `degree_limit` 棄却総数（うち区間末接着誘発） | 王者 `adult_on` 平均 | 王者 `adult_frozen` 平均 | 王者 `adult_iso` 最大 | Slice 8+ 転移適格 |
+| 条件（4 seed 主試行集計 / 各 1,024 候補） | 最良変位 `best` 平均（最大） | 接着適格候補数（三角形 / `bend` 共存） | `degree_limit` 棄却総数（うち区間末接着誘発） | 王者 `adult_on` 平均 | 王者 `adult_frozen` 平均 | 王者 `adult_iso` 最大 | Slice 9+ 転移適格 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `adhesion_bend_full` | `0.08523` (`0.12592`) | **`200`** (`195` / **`183`**) | `1,994` (`12`) | `0.03516` | `0.03483` | `4.00e-15` | `4/4` |
 | `tree_bend_control` | **`0.16696`** (**`0.28447`**) | `0` (`0` / `0`) | `754` (`0`) | **`0.06856`** | `0.09842` | `5.20e-15` | `4/4` |
@@ -3128,11 +3128,11 @@ python -m experiments.body_observation.neat_adhesion_evolution --execute --worke
 | 2 | `0.08314`（`g6:i14`, 7c `chain` 5h, `on=0.0321`, `axial=0.0033`） | `0.09126`（`g14:i10`, 7c `chain` 5h, `on=0.0028`） | **`0.15443`**（`g15:i12`, 7c `chain` 0h, `on=0.00075`） |
 | 3 | `0.12592`（`g15:i9`, 7c `chain` 5h, `on=0.0304`, `axial=0.0050`） | **`0.28447`**（`g6:i7`, 7c `chain` 5h, `on=0.0877`） | `0.05290`（`g15:i10`, 7c `chain` 0h, `on=1.5e-6`） |
 
-### 観察・解釈の分離・重要な注意点と Slice 8+ への含意
+### 観察・解釈の分離・重要な注意点と Slice 9+ への含意
 
 1. **検証された機構と数値安定性（観察事実）：**
-   - Part A で 2D 出生時局所接着は `axial_only=True` のみで RFT 定常進行波推進（`2.46×` 対 `dev_tree_only`、`iso=2.50e-15`）を可能にし、`bend` との共存（全ヒンジ両腕＝系統結合・三角形内ヒンジ 0）および 32 細胞密トラスの Slice 8+ 生態系物理安定性（失敗 0、`max_L=1.1466`）を実証した。さらに共振 `P0–P1` ダイマーが `bond_limit`（`t=36`）を再現する一方、3 細胞三角形 `P0–P1–P2` が同駆動を `max_L=1.3227` へ制動したことは、Slice 4/5 の `bond_limit` 対策として 2D 三角形トラスが構造的に有効な方向であることを示す。
-   - Part B では `tree_bend_control` で分岐木（`branching_tree`: 193/1,024＝18.8%）となった形態が、`adhesion_bend_full` ではほぼそのまま 2D 接着閉路体（`200/1,024`＝19.5%、うち三角形 `195`・`bend` 共存 `183`、`branching_tree` は `6` 件のみ）へ変換され、`6,144` rollout・12/12 Slice 8+ 物理転移すべてで物理失敗 `0` を確認した。
+   - Part A で 2D 出生時局所接着は `axial_only=True` のみで RFT 定常進行波推進（`2.46×` 対 `dev_tree_only`、`iso=2.50e-15`）を可能にし、`bend` との共存（全ヒンジ両腕＝系統結合・三角形内ヒンジ 0）および 32 細胞密トラスの Slice 9+ 生態系物理安定性（失敗 0、`max_L=1.1466`）を実証した。さらに共振 `P0–P1` ダイマーが `bond_limit`（`t=36`）を再現する一方、3 細胞三角形 `P0–P1–P2` が同駆動を `max_L=1.3227` へ制動したことは、Slice 4/5 の `bond_limit` 対策として 2D 三角形トラスが構造的に有効な方向であることを示す。
+   - Part B では `tree_bend_control` で分岐木（`branching_tree`: 193/1,024＝18.8%）となった形態が、`adhesion_bend_full` ではほぼそのまま 2D 接着閉路体（`200/1,024`＝19.5%、うち三角形 `195`・`bend` 共存 `183`、`branching_tree` は `6` 件のみ）へ変換され、`6,144` rollout・12/12 Slice 9+ 物理転移すべてで物理失敗 `0` を確認した。
 2. **開放水面・短予算の純移動選択で 1D ヒンジ鎖が優位だった理由と 2 つの解釈上の注意点（Caveats）：**
    - 15 世代の開放水面純移動距離では `tree_bend_control` が 4/4 seed で `adhesion_bend_full` を上回り、`adhesion_axial_only` の初速ゼロ成体推進は平均 `0.00021`（連続変位 `0.050〜0.154` は発生期の重心ドリフト）に留まった。`adhesion_bend_full` の王者 4 体中 3 体は 1D `chain` へ回帰し、唯一 2D 三角形トラスを維持した `s1 (g9:i15, 11c, 2 adh, 2 tri, 8h)` でも `adult_on=0.0509 < dev_tree_only_adult_on=0.1482 < adult_tree_rehinged=0.2056` であった。
    - **注意点 1（全結合 RFT 抗力）：** 現行の `bond_normal_drag` は外皮だけでなく内部・対角の接着結合を含む**すべての `PhysicalBond`** に一様作用するため、密な 2D 接着体は内部結合分の追加抗力と剛性拘束を受け、単一目的の開放水面遊泳では細長い 1D 鎖に不利となりやすい（外皮限定流体抗力は将来の物理純度向上候補）。
@@ -3144,14 +3144,14 @@ python -m experiments.body_observation.neat_adhesion_evolution --execute --worke
 
 ## 戦略 D 孤立アリーナ先行検証トラック スライス 7: 局所 FieldChannel センシング＋結合隣接 State シグナリングによる多方向走性・操舵遊泳
 
-**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 7（ユーザー決定により、2D 局所接着の `SharedLifecycleWorld` 還流を **Slice 8+** へ繰り下げ、孤立アリーナでの多様な行動創発検証を先行実施）
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 7（ユーザー決定により、2D 局所接着の `SharedLifecycleWorld` 還流を **Slice 9+** へ繰り下げ、孤立アリーナでの多様な行動創発検証を先行実施）
 
 **状態:** 承認済み・実装済み・Part A（6 決定論的チェック全通過＋4 パネル操舵 GIF 確認）＋Stage-0 パイロット（全 6/6 ゲート通過）＋Part B 12 試行（`6,240` 候補 rollout）＋全 12 王者の独立決定論リプレイ検証済み（外部選択の孤立アリーナ検証であり、自律生殖や共有生態系・OEE の証拠ではない）
 
 ### 設計判断・実装契約・不変条件（opt-in・既定 18 入力完全後方互換）
 
 - **決定事項と不採用案:**
-  - **2D 接着生態系還流の Slice 8+ 繰り下げ:** Slice 6 の接着基盤を直ちに `SharedLifecycleWorld` へ還流する案は見送り、孤立アリーナ上で明確に視覚化できる多方向走性・操舵遊泳（局所場知覚＋細胞間シグナル伝達）の創発可否を先に検証する方針を採用した。
+  - **2D 接着生態系還流の Slice 9+ 繰り下げ:** Slice 6 の接着基盤を直ちに `SharedLifecycleWorld` へ還流する案は見送り、孤立アリーナ上で明確に視覚化できる多方向走性・操舵遊泳（局所場知覚＋細胞間シグナル伝達）と続く移動ビーコン軌道追従（Slice 8）の創発可否を先に検証する方針を採用した。
   - **均質木構造（`homogeneous_mode=True, adhesion_config=None`）＋`InterpreterGenome` 進化（`slot_mutation_prob=0.05`）:** 3 組織分化や 2D 接着と走性・操舵の要因が交絡しない最小構成とした（`homogeneous_mode=True` 下で Profile 0 の 8 添字座位のうち `bud(3)・contraction(1)・bend(1)` の 5 座位が有効、`child_profile_logits(3)` は中立）。
   - **3 条件 25 入力完全揃い（`initial_edge_count=84`, `min_edges_per_output=7`, `structural.max_connections=120`）:** `field_plus_signaling`（場 ON・信号 ON）、`field_only`（場 ON・信号ゼロ固定 `zero_bond_signals=True`）、`blind_control`（場ゼロ固定 `zero_field_inputs=True`・信号 ON）の 3 条件で Gen-0 初期集団・接続予算を完全一致させた。出力 ID `25..36` の活性化則は相対添字 `(out_id - input_size) < 4 -> "tanh"`、それ以外 `"identity"`。
   - **選択指標と事前宣言分類（$\theta=0.25$）:** `t=0..35` 成長（`growth_until_interval=35`）、`t=35..55` 場 OFF 自由整定（`field_source=None`）の後、`t=55` で初速ゼロ成体クローンを正三角 3 方向ビーコン（`0°, 120°, 240°`, `R=8.0, sigma=8.0`, `t=55..175` = 120 区間 = `12.0s`）へ分岐し、`taxis_score = mean_k (d_k(55) - d_k(175))`（距離の厳密凸性により `blind_control` の任意移動個体で $\le 0$）で親選択する。事前宣言分類：`train_3dir (0/120/240)` 全 3 角度 `> 0.25` かつ `heldout_3dir (60/180/300)` 全 3 角度 `> 0.25` かつ `gradient_inverted < train_mean` かつ 12 腕バッテリー物理失敗 `0` で **`multi_direction_taxis`**、それ以外で `train_mean > 0.10` なら **`partial_or_gated_taxis`**、さもなくば **`non_tactic`**。
@@ -3215,6 +3215,88 @@ python -m experiments.body_observation.neat_taxis_evolution --execute --workers 
    - 事前宣言した厳格基準 **`multi_direction_taxis`（訓練 3 角度・ホールドアウト 3 角度の全 6 角度 `> 0.25` かつ無失敗）は 0/8** であり、全 7 件は `partial_or_gated_taxis`（有利方向へ `+1.0〜+3.0` 遊泳し不利方向で停止・減速するゲート走性／二峰性軸走性）に留まった。
    - **仮説（未検証）：** `mean_k` 報酬では 1〜2 方向ゲート走性が少ない変異ステップで高い平均得点（`+0.35〜+1.03`）を得るため、Part A のような全方向滑らか外積操舵（`r × g`）へ到達する前に 25 世代内で局所最適へ収束しやすい可能性がある。また、本結果は外部選択下の孤立アリーナ検証であり、共有生態系での自律採餌・自律生殖・OEE を実証したものではない。
 - **成果物と検証:** パイロット `outputs\neat_taxis_slice7_pilot_s0`（`pilot_gate.json`, `part_a\`, `runs\`, `analysis\`）、本番 `outputs\neat_taxis_slice7_v1`（`part_a\part_a_summary.json`, `part_a_taxis_mechanism.png`, `part_a_steering.gif`, `part_a_steering_keyframe.png`, `runs\`, `analysis\summary.json`, `summary.csv`, `paired.csv`, `taxis_evolution_comparison.png`, `best_taxis_3dir.gif`, `best_taxis_3dir_keyframe.png`）。新規テスト `tests\test_field_taxis_world.py`（8 件）および `tests\test_neat_taxis_evolution.py`（7 件）を追加（全スイート **954 passed**、回帰 0 件）。
+
+## 戦略 D 孤立アリーナ先行検証トラック スライス 8: 全方位連続操舵と移動ビーコン軌道追従の同質・3 組織比較
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 8（孤立アリーナ優先順 **`Option C（Slice 8）→ Option B（2 チャネル誘引/忌避デツアー）→ Option A（触覚 F_rep 物体押し/包囲）→ Option D（触覚×場 障害物迂回）`** の第 1 段；生態系トラック 2D 接着還流は **Slice 9+** へ繰り下げ）
+
+**状態:** 承認済み・実装済み・Early Part A Gate 検証およびユーザー承認済み 2 件の修正適用後に Part A（8 項目全通過＋4 象限軌道追従 GIF 確認）＋Stage-0 パイロット（7/7 全ゲート通過）＋Part B 15 試行（`7,800` 候補 rollout）＋全 15 王者独立決定論リプレイ＋Slice 7 3/3 ビット完全パリティ検証済み（外部選択下の孤立アリーナ検証であり、自律生殖・共有生態系・OEE の証拠ではない）
+
+### 設計契約・実装境界・不変条件（コア `simulation\`・既存ハーネス無変更）
+
+- **変更範囲の隔離:** コア `simulation\` および既存ランナー（`neat_taxis_evolution.py`, `neat_adhesion_evolution.py`, `neat_interpreter_evolution.py` 等）・既存テストを一切変更せず、新規 `experiments\body_observation\neat_omnidirectional_taxis.py` と `tests\test_neat_omnidirectional_taxis.py` のみで実装した。
+- **宣言的 5 条件 `ARM_SPECS` と統一 `R=8.0, sigma=8.0`:** すべて `condition="field_plus_signaling"`（25 入力・12 出力・`initial_edge_count=84`・`max_connections=120`・`slot_mutation_prob=0.05`・`pop=20, gen=25, selected_parents=6`・`R=8.0, sigma=8.0`）を固定し、`OmniTaxisArenaConfig.__post_init__` で `condition != "field_plus_signaling"` を `ValueError` で拒否して `arm` を唯一の真実源とした。
+  - `homo_balanced_3dir`: `(homogeneous_mode=True, static_3dir, endpoint, 0.5*mean + 0.5*min)`
+  - `homo_orbit_chase`: `(homogeneous_mode=True, orbit_4quad, time_avg, 0.5*mean + 0.5*min)`
+  - `diff_balanced_3dir`: `(homogeneous_mode=False, static_3dir, endpoint, 0.5*mean + 0.5*min)`
+  - `diff_orbit_chase`: `(homogeneous_mode=False, orbit_4quad, time_avg, 0.5*mean + 0.5*min)`
+  - `homo_mean_only_control`: `(homogeneous_mode=True, static_3dir, endpoint, mean_only)`（Slice 7 `field_plus_signaling` とのビット完全パリティ対照）
+- **Profile 保存クローンと誠実な組織ラベル:** Slice 7 の `nt._clone_taxis_adult_at_rest`（`homogeneous_mode=True, profile=0` 固定）は一切呼ばず、独自の `_clone_omni_adult_at_rest(..., homogeneous_mode=...)` で各 Cell の `profile`（`0:stem / 1:muscle / 2:skeleton`）を復元し、`diff_*` 腕では `nt._profile0_active_differing_loci` を呼ばず全座位 `differing_slot_loci` および `stem_cells / muscle_cells / skeleton_cells` を記録する。単一 Profile の `diff_*` 王者は必ず **`"monomorphic_stem"`** と記録し、決して「分化（differentiated）」と表記しない。
+- **0 始まり統一エピソード実行器（`sense_at(step_idx)` / `score_at(step_idx)`）:** 4 象限移動ビーコン軌道は 4 対蹠エピソード `ep0=(0°,+1), ep1=(180°,+1), ep2=(0°,-1), ep3=(180°,-1)` が `T=120` 区間で `90°`（`0.75°/step`, `step_idx=59` で `±45°`, `step_idx=119` で `±90°`）を掃引し、時間平均接近度 `s_k = (1/T) sum_{i=0..T-1} (R - ||COM(56+i) - score_at(i)||)` で評価する。反事実対照 `orbit_4quad_fixed_start`（開始角固定知覚）および `orbit_4quad_fixed_mid`（中間 `±45°` 固定知覚）は**固定ビーコンを知覚しつつ移動するライブ軌道 `p_k(i)` に対して採点**する。
+- **統一王者バッテリー（12/13 静的腕＋7 移動腕）と事前宣言分類（異タスク間訓練スコア比較の禁止）：**
+  - **`multi_direction_taxis`:** 静的 6 方向（訓練 `0/120/240°`＋ホールドアウト `60/180/300°`, `R=8`）すべて `> 0.25` かつ `static_gradient_inverted < static_train_mean` かつ**共通静的 5 腕**（`static_train_3dir`, `static_heldout_3dir`, `static_gradient_inverted`, `static_field_ablated`, `static_adult_iso`；`diff_*` のみの `static_adult_homogenized` で非対称に減点しない）の物理失敗 `0`。
+  - **`active_orbit_tracker`:** `orbit_4quad_min > 0.10` かつ `tracking_gain_over_fixed_start > 0.02` かつ `orbit_4quad_gradient_inverted < 0.0` かつ**共通軌道 5 腕**（`orbit_4quad_live`, `orbit_4quad_fixed_start`, `orbit_4quad_fixed_mid`, `orbit_4quad_gradient_inverted`, `orbit_4quad_field_ablated`）の物理失敗 `0`。
+
+### Early Part A Gate での重要発見と承認済み修正・最終 Part A 結果（`outputs\neat_omni_taxis_slice8_v1\part_a`）
+
+- **初回 Early Part A Gate での停止と 2 件の根本原因（透明記録）：** Pilot/Part B 起動前に Slice 7 の `nt._part_a_steering_cppn()` をそのまま評価したところ、`static_3dir`（`+0.5548 / +0.4956`）・`4Q inv`（`-0.1200`）・`4Q abl`（`-2.08e-13`）・`iso`（`5.84e-15`）は通過した一方、**`orbit_4quad_live`（`mean=+0.0994 < 0.12`, `min=-0.0249 < 0.08`, `gain=-0.0026 < 0.01`）**および **`orbit_360_antipodal`（`time_avg_closeness = -0.2043 < 0.05`, `inv = +0.2227`）**が未達となったため即座に停止し、2 件の独立した根本原因を特定した：
+  1. **`nt._part_a_steering_cppn()` の tail-first（`+x`）操舵符号反転：** 方向ゲート `node 55`（`-x` で `+1`, `+x` で `-1`）を `node 73` で外積操舵 `node 65` に掛けたため、同一 U 字湾曲に沿う `+x` 移動（`ep0: 0°->+90°`, `ep2: 0°->-90°`）で曲率符号が逆転してビーコンから逸れた（`ep0=-0.0223, ep2=-0.0249` vs `-x` 側 `ep1=+0.2152, ep3=+0.2296`）。
+  2. **360° 全周 `time_avg_closeness` の位相遅れ打消し（`v << R*w`）：** 1 周 `480` 区間（`R=8, 0.75°/step, R*w=0.105/step`）では一次項 `(v/w) sin(wt)` が `[0, 2π]` で厳密に 0 へ相殺されるため、**慣性ゼロの理想点質点（`v=0.006/step`）ですら `+0.0227 < 0.05`** に留まり、有限の反転遅れを持つ物理スイマーでは逃避（`inv=+0.1538/+0.2227`）が正値・追従（`-0.0966/-0.2043`）が負値へ逆転する（対して 90° 4 象限 `[0, π/2]` は `sin(wt) >= 0` のため打消しが起きない）。
+- **ユーザー承認済みの 2 点の修正：** (1) `neat_taxis_evolution.py` は一切変更せず、`neat_omnidirectional_taxis.py` 内にローカル `_part_a_omni_steering_cppn()`（`node 65 -> 36/66/67` で符号反転を除去し、無減衰 `adult_iso` 安定化のため `68 -> 32` を `0.95 -> 0.65` に補償）を定義；(2) `orbit_360_antipodal_4ep`（Part A＋統一バッテリー）を**累積瞬時方向進捗 `sum_{i=0..479} (COM(56+i) - COM(55+i)) · unit(p_k(i) - COM(55))`**（任意の盲目移動軌道で厳密対蹠相殺 `abs <= 1e-12`、移動盲目個体 `disp=9.01 -> 3.05e-16` を単体テスト固定；副次診断 `time_avg_closeness` も併記）で採点し、4 象限 90° `time_avg_closeness` は無変更維持した。
+
+| Part A チェック項目（`_part_a_omni_steering_cppn()`, `R=8, sigma=8`） | 合格基準 | 実測結果（`part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| `static_3dir`（`0/120/240°`, endpoint） | `mean >= 0.30, min >= 0.15` | **`mean=+0.5449, min=+0.4060`**（`+0.7874 / +0.4414 / +0.4060`） | 通過 |
+| `orbit_4quad_live`（4 象限 `90°`, `time_avg`） | `mean >= 0.12, min >= 0.08, gain >= 0.01` | **`mean=+0.1373, min=+0.1176`**（`+0.1291/+0.1590/+0.1176/+0.1434`）、**`gain_vs_start=+0.0489`**（`gain_vs_mid=+0.0099`, `align=+0.1444`） | 通過 |
+| `orbit_4quad_gradient_inverted` | `mean <= -0.05` | **`mean=-0.1568`** | 通過 |
+| `orbit_4quad_field_ablated` | `mean <= 1e-12` かつ 4 軌道ビット一致 | **`mean=-2.08e-13`**, `trajectories_bit_identical=True` | 通過 |
+| `orbit_4quad_adult_iso`（`bond_normal_drag=0.0`） | `max \|\|dCOM\|\| <= 1e-12` | **`max \|\|dCOM\|\| = 9.27e-15`** | 通過 |
+| `orbit_360_antipodal`（`4 × 480`, `cum_dir_progress`） | `mean >= 0.50` | **`mean=+2.2533, min=+2.0310`**（副次 `time_avg_closeness=-0.0849`） | 通過 |
+| `orbit_360_gradient_inverted` | `mean <= -0.50` | **`mean=-2.4129`** | 通過 |
+| `orbit_360_field_ablated` | `abs(mean) <= 1e-12` かつ 4 軌道ビット一致 | **`mean=-4.90e-22`**, `trajectories_bit_identical=True` | 通過 |
+
+### Stage-0 パイロット（`outputs\neat_omni_taxis_slice8_pilot_s0`）
+
+- Part A＋seed 0 × 5 条件 × 2 反復（`first` 全 5 条件先頭・`repeat` 後続の replicate-outer 順＝10 試行、`--workers 6`）を実行し、**全 7/7 ゲート通過（`passed=True`）**を確認した：`part_a_all_passed=True`、`10/10` 完走・`5/5 first == repeat` ビット一致・`initial_populations_match=True`・`5/5` 独立リプレイ一致、Slice 7 seed 0 パリティ厳密一致（`g17:i19 = 0.35746082836770593`）、全 5 王者 `static_adult_iso <= 5.40e-15`、`max_pilot_trial_seconds=1696.35s`（`3× = 5089.05s <= 7200s`）、本番 15 試行予測 **`84.82 分 <= 120 分`**、`pilot_compare_elapsed=180.21s`（`6× = 1081.26s <= 1800s`）。
+
+### Part B：5 条件 × 3 seed（`0, 1, 2`）本番 15 試行＋15 王者独立リプレイ（`outputs\neat_omni_taxis_slice8_v1`）
+
+- **再現コマンド（新規出力先を指定）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_omnidirectional_taxis --execute --workers 6 --run-root outputs\neat_omni_taxis_slice8_new
+```
+
+- **実行・完全性・Slice 7 パリティ：** 全 **15/15** 試行が **`2,419.91s`（40.33 分、`compare_elapsed=463.41s`）**で完走し、全 **`7,800` 候補 rollout で訓練時非適格 `0` 件・タイムアウト `0` 件**、`initial_populations_match=True`、**全 15/15 王者独立リプレイがビット完全一致（`matched=True`）**、さらに `homo_mean_only_control` 全 3 seed が Slice 7 `field_plus_signaling` とビット完全一致した（s0 `g17:i19 = 0.35746082836770593`, s1 `g25:i6 = 0.9470820670000922`, s2 `g22:i3 = 0.39318045973700677`）。事後バッテリーの `static_adult_iso`（`bond_normal_drag=0.0`）は 14/15 王者が $\le 5.40\times 10^{-15}$ を満たした一方、`homo_balanced_3dir` s1（`g21:i6`）のみ無減衰等方の `240°` で `overlap_limit` 1 件となった（透明記録；他 19 腕は失敗 0）。
+
+| 条件（3 seed 統一バッテリー平均；訓練スコア比較は行わない） | 静的 `6dir min` / `mean` | 静的 `train` / `heldout` / `inv` | 軌道 `4Q bal` / `min` | `track_gain` (`vs start` / `vs mid`) | `360 dir_prog` (`close`) | 静的分類 (`multi/part/non`) | 軌道分類 (`active/part/non`) | 王者組織内訳 |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| `homo_balanced_3dir` | `-0.1470` / `+0.2131` | `+0.2551` / `+0.1711` / `-0.1366` | `+0.0521` / `-0.0048` | `+0.0687` / `-0.0354` | `+0.4629` (`+0.0966`) | `0 / 2 / 1` | `0 / 2 / 1` | `homogeneous: 3` |
+| `homo_orbit_chase` | **`-0.0839`** / `+0.3922` | `+0.3709` / **`+0.4136`** / **`-0.4597`** | **`+0.2608`** / **`+0.2157`** | **`+0.2603`** / `-0.0461` | **`+1.4480`** (**`+0.3763`**) | `0 / 3 / 0` | **`2 / 1 / 0`** | `homogeneous: 3` |
+| `diff_balanced_3dir` | `-0.0128` / `+0.0218` | `+0.0221` / `+0.0214` / `-0.0121` | `+0.0102` / `+0.0021` | `+0.0121` / `-0.0024` | `+0.0461` (`+0.0203`) | `0 / 0 / 3` | `0 / 0 / 3` | `monomorphic_stem: 2, three_tissue: 1` |
+| `diff_orbit_chase` | **`+0.0053`** / `+0.0384` | `+0.0384` / `+0.0384` / `-0.0392` | `+0.0294` / `+0.0246` | `+0.0120` / `+0.0032` | `+0.0688` (`+0.0338`) | `0 / 0 / 3` | `0 / 0 / 3` | `stem_plus_muscle: 2, three_tissue: 1` |
+| `homo_mean_only_control` | `-0.1815` / **`+0.4123`** | **`+0.5659`** / `+0.2587` / `-0.4154` | `+0.0932` / `+0.0030` | `+0.1829` / `-0.1327` | `+1.2735` (`+0.0947`) | `0 / 3 / 0` | `0 / 3 / 0` | `homogeneous: 3` |
+
+| seed | `homo_orbit_chase` 王者（7c 5h） | `homo_balanced_3dir` 王者 | `homo_mean_only_control`（Slice 7 一致） | `diff_orbit_chase` 王者 | `diff_balanced_3dir` 王者 |
+|---:|---|---|---|---|---|
+| 0 | **`g25:i18` (`active_orbit_tracker`)**: `4Q bal=+0.253 (min=+0.225), gain_s=+0.279, gain_m=-0.085, 360=+1.408, st6=[-0.028..+0.886]` | `g14:i14` (`non`, 7c 5h): `st6_mean=+0.094, 4Q bal=-0.002` | `g17:i19`: `tr=+0.3575, 4Q bal=+0.074, 360=+1.360` | `g9:i3` (8c `three_tissue` S3/M3/K2, 8h): `st6_min=+0.001, 4Q bal=+0.010` | `g16:i16` (3c `monomorphic_stem`, 1h): `st6_mean=+0.015, 4Q bal=+0.006` |
+| 1 | **`g21:i5` (`active_orbit_tracker`)**: `4Q bal=+0.402 (min=+0.361), gain_s=+0.507, gain_m=-0.056, 360=+1.408 (close=+0.586), st6=[-0.278..+1.083]` | `g21:i6` (`partial`, 7c 5h, `iso=overlap_limit@240°`): `st6_mean=+0.206, 4Q bal=+0.095` | `g25:i6`: `tr=+0.9471, 4Q bal=+0.166, 360=+1.825` | `g24:i10` (3c `stem_plus_muscle` S2/M1, 1h): `st6_mean=+0.052, 4Q bal=+0.041` | `g17:i8` (5c `monomorphic_stem`, 3h): `st6_mean=+0.046, 4Q bal=+0.024` |
+| 2 | `g20:i16` (`partial`, **全 6 方向正値**): `st6=[+0.400,+0.370,+0.092,+0.664,+0.103,+0.055]` (**`6dir min=+0.055`**), `4Q bal=+0.128, 360=+1.528` | `g24:i4` (`partial`, 6c 4h): `st6_mean=+0.339, 4Q bal=+0.064` | `g22:i3`: `tr=+0.3932, 4Q bal=+0.040, 360=+0.636` | `g19:i1` (4c `stem_plus_muscle` S1/M3, 3h): **全 6 方向正値** `st6_min=+0.016, 4Q bal=+0.037, 360=+0.122` | `g14:i5` (6c `three_tissue` S2/M2/K2, 5h): `st6_mean=+0.004, 4Q bal=+0.001` |
+
+### 観察・解釈の分離と重要な注意点（Caveats）
+
+1. **確証された観察事実：**
+   - **移動ビーコン訓練による `active_orbit_tracker` の自発獲得（`2/3`）と静的汎化：** `homo_orbit_chase` は全 5 条件で唯一、事前宣言基準 **`active_orbit_tracker`** を 2/3 seed（s0 `g25:i18`, s1 `g21:i5`）で達成し、統一軌道バッテリー全指標（`4Q bal=+0.2608`, `min=+0.2157`, `gain_vs_start=+0.2603`, `4Q inv=-0.3329`, `360 dir_prog=+1.4480`）で他 4 条件を大きく上回った。さらに静的ビーコンを一度も訓練に見ていないにもかかわらず、静的ホールドアウト平均（`+0.4136` vs `homo_mean_only_control +0.2587`）・静的勾配反転（`-0.4597` vs `-0.4154`）で対照を上回り、s2（`g20:i16`）は全 15 王者中最高の `static_6dir_min = +0.0550`（全 6 方向正値）を示した。
+   - **因果遮断による身体・Interpreter 依存性の確認：** 全 `homo_*` 王者で `static_axial_only`（平均 `-0.0001〜+0.0013`）・`static_frozen_drive`（`-0.0002〜0`）・`static_field_ablated`（$\le 10^{-12}$, ビット一致）・`static_dev_default_interpreter`（`0.0000〜+0.0801`）が崩壊し、純 RFT 屈曲＋`InterpreterGenome` 再配線＋局所場知覚の因果寄与が確認された。一方 `homo_orbit_chase` の `static_signaling_ablated` は `+0.3704 vs +0.3709` とほぼ無低下であり（`homo_mean_only_control` は `-38.5%`）、進化した軌道追従個体は主に各 Cell 局所勾配 `gy` を直接使っていた。
+   - **`homo_balanced_3dir` の低迷：** 静的 3 方向で `0.5*mean + 0.5*min` を課すと、初期の 1 方向・両方向スイマーが最悪角度の負値で強く罰せられ、25 世代内では小振幅の局所最適に停滞しやすかった（`static_train_mean=+0.2551` < `homo_mean_only_control +0.5659`・`homo_orbit_chase +0.3709`）。
+2. **重要な注意点（Caveats — 過剰主張の防止）：**
+   - **注意点 1（GIF 目視確認＋`fixed_mid` 反事実による `active_orbit_tracker` の実態分離）：** 厳格基準 **`multi_direction_taxis`（全 6 方向 `> 0.25`）は全 15 試行で `0/15`** であった。`best_orbit_chase_keyframe.png`（s1 `g21:i5`）および s0（`g25:i18`）の目視確認と `orbit_4quad_fixed_mid` 反事実（s1 `gain_vs_mid=-0.056`, s0 `-0.085`, 平均 `-0.046`）から、両 `active_orbit_tracker` は等方 360° 旋回ではなく**縦向き 7 細胞鎖による強力な双方向 `±y` 勾配反転遊泳**（`60/120/240/300°` で `+0.44〜+1.08`、`0/180°` はほぼ 0〜微負）であることが確定した。開始位置 `0°/180°`（`gy=0`）から `±90°`（`|gy|` 増大）へ掃引するライブ軌道に対して即座に `±y` 反転追従するため `gain_vs_start` は極めて高い（`+0.28 / +0.51`）一方、`±45°` 固定（`fixed_mid`）は上回っていない。全 6 方向正値は `homo_orbit_chase` s2（`+0.055..+0.664`）および `diff_orbit_chase` s0/s2 に限られ、等方 360° 全方向 `> 0.25` の獲得は依然未達である。
+   - **注意点 2（インサンプル評価と評価区間数の非対称）：** `orbit_4quad_live` は `homo_orbit_chase` / `diff_orbit_chase` の訓練対象そのもの（インサンプル）であり、訓練予算も `4 × 120 = 480` 移動区間 vs 静的腕 `3 × 120 = 360` 区間と `1.33×` の差がある（ただし静的 6 方向および 360° `4 × 480` 区間は完全アウトオブサンプル汎化である）。
+   - **注意点 3（`diff_*` vs `homo_*` の基底プリセット差と探索空間交絡）：** `diff_*` の全 6 王者は `non_tactic / non_tracker`（`static_6dir_mean = +0.0218 / +0.0384`, `static_adult_homogenized = +0.0192 / +0.0397`）に留まり、`diff_balanced_3dir` 2/3 は `monomorphic_stem`、`diff_orbit_chase` 3/3 は実分化体（`three_tissue` 1、`stem_plus_muscle` 2）だった。両群の差には、(a) 基底プリセット物理差（`stem`: `max_strain=0.15, bend_k=5.0, max_bend_angle=0.50` vs `homogeneous`: `0.20, 7.0, 0.65`）、(b) 筋肉の `can_bud=False` による鎖長短縮（`3〜6` 細胞 vs `homo_*` `7` 細胞）、(c) 24 有効座位 vs 5 有効座位の `InterpreterGenome` 探索次元差、が交絡している。
+   - **注意点 4（GIF 目視確認によるステップ数・ターゲット速度比の限界）：** 生成動画（`best_orbit_chase.gif`・`best_omni_6dir.gif`・`part_a_orbit_chase.gif`）の目視確認において、訓練 120 区間（`12.0s`）・`R=8.0`・`90°` 掃引のターゲット速度は **`1.05 細胞/秒`**（12 秒で `12.6` 細胞移動）に達し、生物の現実的な遊泳速度（`0.08〜0.25 細胞/秒`）の **4〜10 倍速** で逃げ切る設定となっていた。これにより、ターゲットを追い掛け回す連続旋回行動が発現する前にエピソードが終了しており、有意な連続追尾・全方向旋回の検証には、コア物理の高速化と合わせて **長ステップ化（例 `240〜360` 区間）および低速移動または時間経過での段階ワープ設計** が必要である。
+- **成果物と検証:** パイロット `outputs\neat_omni_taxis_slice8_pilot_s0`（`pilot_gate.json`, `part_a\`, `runs\`, `analysis\`）、本番 `outputs\neat_omni_taxis_slice8_v1`（`part_a\part_a_summary.json`, `part_a_omni_mechanism.png`, `part_a_orbit_chase.gif`, `part_a_orbit_chase_keyframe.png`, `runs\`, `analysis\summary.json`, `summary.csv`, `paired.csv`, `omni_taxis_comparison.png`, `best_omni_6dir.gif`, `best_omni_6dir_keyframe.png`, `best_orbit_chase.gif`, `best_orbit_chase_keyframe.png`）。新規テスト `tests\test_neat_omnidirectional_taxis.py`（7 件）を追加（全体 pytest 960/961 通過＋Windows 2.5s 起動競合の既存テスト `tests\test_physics_fastpath_and_parallel.py` 単体 11/11 通過＝実質 **961 passed**、回帰 0 件）。
+
 
 
 
