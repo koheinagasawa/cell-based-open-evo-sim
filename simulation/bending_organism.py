@@ -486,7 +486,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             for c in self.cells
         }
 
-    def _step_physics(self):
+    def _prepare_bend_interval(self) -> None:
         if not self._commands_ready:
             self._applied_bend_commands = self._bend_commands()
             self._cached_stiff_map, self._cached_strain_map = (
@@ -502,19 +502,47 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             else:
                 self._cached_bend_k_map = None
                 self._cached_bend_ang_map = None
+
+    def _physics_step_kwargs(self) -> dict[str, object]:
+        has_hinges = bool(self.physics_solver.hinges)
+        return {
+            "external_forces": self._external_forces or None,
+            "cell_stiffness": self._cached_stiff_map,
+            "cell_max_strain": self._cached_strain_map,
+            "bend_commands": self._applied_bend_commands if has_hinges else None,
+            "cell_bend_stiffness": self._cached_bend_k_map if has_hinges else None,
+            "cell_max_bend_angle": self._cached_bend_ang_map if has_hinges else None,
+        }
+
+    def _step_physics(self):
+        self._prepare_bend_interval()
         super()._step_physics()
 
     def _step_solver(self):
-        has_hinges = bool(self.physics_solver.hinges)
         return self.physics_solver.step(
             self.cells,
             self._applied_commands,
-            external_forces=self._external_forces or None,
-            cell_stiffness=self._cached_stiff_map,
-            cell_max_strain=self._cached_strain_map,
-            bend_commands=self._applied_bend_commands if has_hinges else None,
-            cell_bend_stiffness=self._cached_bend_k_map if has_hinges else None,
-            cell_max_bend_angle=self._cached_bend_ang_map if has_hinges else None,
+            **self._physics_step_kwargs(),
+        )
+
+    def _step_physics_interval(self) -> None:
+        if not self._can_batch_physics():
+            for _ in range(self.physics_substeps):
+                self._step_physics()
+            return
+        self._fast_physics_intervals += 1
+        # Preserve HEAD substep-0 order: bend preparation runs before deadline check.
+        self._prepare_bend_interval()
+        self._phase = "physics"
+        self._check_deadline()
+        self._prepare_physics_interval()
+        self.physics_solver.step_many(
+            self.cells,
+            self._applied_commands,
+            substeps=self.physics_substeps,
+            on_substep_check=self._check_deadline,
+            on_substep_done=self._record_physics_substep,
+            **self._physics_step_kwargs(),
         )
 
     def snapshot(self) -> dict:
@@ -551,3 +579,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             snap["bond_signaling"] = self.bond_signaling
             snap["zero_bond_signals"] = self.zero_bond_signals
         return snap
+
+
+BendingOrganismWorld._batchable_step_physics = BendingOrganismWorld._step_physics
+BendingOrganismWorld._batchable_step_solver = BendingOrganismWorld._step_solver

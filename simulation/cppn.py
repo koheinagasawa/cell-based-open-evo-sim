@@ -11,12 +11,16 @@ from typing import Literal
 import numpy as np
 
 
+def _identity(value: float) -> float:
+    return value
+
+
 def _gaussian(value: float) -> float:
     return math.exp(-(value * value))
 
 
 _ACTIVATIONS: dict[str, Callable[[float], float]] = {
-    "identity": lambda value: value,
+    "identity": _identity,
     "tanh": math.tanh,
     "sin": math.sin,
     "gaussian": _gaussian,
@@ -167,6 +171,11 @@ class CPPNGenome:
     _incoming: tuple[tuple[ConnectionGene, ...], ...] = field(
         init=False, repr=False, compare=False
     )
+    _compiled_plan: tuple[
+        tuple[int, int, float, Callable[[float], float], tuple[tuple[int, float], ...]],
+        ...,
+    ] = field(init=False, repr=False, compare=False)
+    _output_indices: tuple[int, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for name in ("input_size", "output_size"):
@@ -256,6 +265,25 @@ class CPPNGenome:
         if len(order) != len(nodes):
             raise ValueError("CPPN graph contains a cycle")
 
+        sorted_incoming = tuple(
+            tuple(sorted(incoming[node.id], key=lambda edge: edge.source))
+            for node in order
+        )
+        slot_map = {i: i for i in range(self.input_size)}
+        for slot_idx, node in enumerate(order, start=self.input_size):
+            slot_map[node.id] = slot_idx
+        compiled_plan = tuple(
+            (
+                slot_map[node.id],
+                node.id,
+                node.bias,
+                _ACTIVATIONS[node.activation],
+                tuple((slot_map[edge.source], edge.weight) for edge in inc),
+            )
+            for node, inc in zip(order, sorted_incoming)
+        )
+        output_indices = tuple(slot_map[node_id] for node_id in output_ids)
+
         object.__setattr__(
             self, "nodes", tuple(nodes[node_id] for node_id in sorted(nodes))
         )
@@ -264,14 +292,9 @@ class CPPNGenome:
         )
         object.__setattr__(self, "output_ids", tuple(output_ids))
         object.__setattr__(self, "_order", tuple(order))
-        object.__setattr__(
-            self,
-            "_incoming",
-            tuple(
-                tuple(sorted(incoming[node.id], key=lambda edge: edge.source))
-                for node in order
-            ),
-        )
+        object.__setattr__(self, "_incoming", sorted_incoming)
+        object.__setattr__(self, "_compiled_plan", compiled_plan)
+        object.__setattr__(self, "_output_indices", output_indices)
 
     def to_dict(self) -> dict[str, object]:
         """Export fresh JSON-compatible genotype data, excluding derived caches."""
@@ -580,32 +603,46 @@ class CPPNGenome:
         FloatingPointError before an activation can hide it by saturation.
         All execution values are local to this call.
         """
-        raw = np.asarray(inputs)
-        if raw.shape != (self.input_size,) or raw.dtype.kind not in "iuf":
-            raise ValueError(
-                f"inputs must be a one-dimensional vector of {self.input_size} real numbers"
-            )
-        try:
-            with np.errstate(over="raise", invalid="raise"):
-                array = np.array(raw, dtype=np.float64, copy=True)
-        except (OverflowError, FloatingPointError) as exc:
-            raise ValueError("inputs must be finite float64 values") from exc
-        if not np.isfinite(array).all():
-            raise ValueError("inputs must be finite float64 values")
+        n_in = self.input_size
+        if (
+            type(inputs) is np.ndarray
+            and inputs.dtype == np.float64
+            and inputs.shape == (n_in,)
+        ):
+            in_list = inputs.tolist()
+            for v in in_list:
+                if not math.isfinite(v):
+                    raise ValueError("inputs must be finite float64 values")
+        else:
+            raw = np.asarray(inputs)
+            if raw.shape != (n_in,) or raw.dtype.kind not in "iuf":
+                raise ValueError(
+                    f"inputs must be a one-dimensional vector of {n_in} real numbers"
+                )
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    array = np.array(raw, dtype=np.float64, copy=True)
+            except (OverflowError, FloatingPointError) as exc:
+                raise ValueError("inputs must be finite float64 values") from exc
+            if not np.isfinite(array).all():
+                raise ValueError("inputs must be finite float64 values")
+            in_list = array.tolist()
 
-        values = {i: float(value) for i, value in enumerate(array)}
-        for node, incoming in zip(self._order, self._incoming):
-            total = node.bias
-            for edge in incoming:
-                total += edge.weight * values[edge.source]
-            if not math.isfinite(total):
-                raise FloatingPointError(f"non-finite weighted sum at node {node.id}")
-            value = _ACTIVATIONS[node.activation](total)
-            if not math.isfinite(value):
-                raise FloatingPointError(f"non-finite activation at node {node.id}")
-            values[node.id] = value
+        values = [0.0] * (n_in + len(self._compiled_plan))
+        values[:n_in] = in_list
+        isfinite = math.isfinite
+        for dst_slot, node_id, bias, act_fn, edges in self._compiled_plan:
+            total = bias
+            for src_slot, weight in edges:
+                total += weight * values[src_slot]
+            if not isfinite(total):
+                raise FloatingPointError(f"non-finite weighted sum at node {node_id}")
+            value = act_fn(total)
+            if not isfinite(value):
+                raise FloatingPointError(f"non-finite activation at node {node_id}")
+            values[dst_slot] = value
         return np.array(
-            [values[node_id] for node_id in self.output_ids], dtype=np.float64
+            [values[idx] for idx in self._output_indices], dtype=np.float64
         )
 
 

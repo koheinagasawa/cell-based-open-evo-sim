@@ -215,19 +215,27 @@ class DifferentiatedOrganismWorld(MinimalOrganismWorld):
         strain_map = {c.id: self.preset_for(c).max_strain for c in self.cells}
         return stiffness_map, strain_map
 
-    def _step_solver(self):
+    def _physics_step_kwargs(self) -> dict[str, object]:
         stiff_map, strain_map = self.physics_property_maps()
+        kwargs: dict[str, object] = {
+            "cell_stiffness": stiff_map,
+            "cell_max_strain": strain_map,
+        }
         if self._external_forces:
-            return self.physics_solver.step(
-                self.cells,
-                self._applied_commands,
-                external_forces=self._external_forces,
-                cell_stiffness=stiff_map,
-                cell_max_strain=strain_map,
-            )
+            kwargs["external_forces"] = self._external_forces
+        return kwargs
+
+    def _step_solver(self):
         return self.physics_solver.step(
             self.cells,
             self._applied_commands,
-            cell_stiffness=stiff_map,
-            cell_max_strain=strain_map,
+            **self._physics_step_kwargs(),
         )
+
+
+DifferentiatedOrganismWorld._batchable_step_physics = (
+    MinimalOrganismWorld._batchable_step_physics
+)
+DifferentiatedOrganismWorld._batchable_step_solver = (
+    DifferentiatedOrganismWorld._step_solver
+)

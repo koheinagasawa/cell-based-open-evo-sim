@@ -2153,6 +2153,7 @@ class SharedLifecycleWorld(World):
             self._cumulative_totals["bend_cost_paid"] = 0.0
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
+        self._fast_physics_intervals = 0
         self.failed = False
         self.failure: dict | None = None
         self._next_birth_order = len(genomes)
@@ -3456,107 +3457,131 @@ class SharedLifecycleWorld(World):
             for c in self.cells
         }
 
-    def _step_physics(self):
-        self._phase = "physics"
-        self._check_deadline()
+    def _prepare_physics_interval(self) -> None:
+        if self._commands_ready:
+            return
         if not self.tissue_bending:
-            if not self._commands_ready:
-                self._applied_commands = self._control_commands()
-                self._commands_ready = True
-                self._interval_diagnostics = dict.fromkeys(
-                    self._interval_diagnostics, 0.0
-                )
-            if self._external_forces:
-                diagnostic = self.physics_solver.step(
-                    self.cells,
-                    self._applied_commands,
-                    external_forces=self._external_forces,
-                )
-            else:
-                diagnostic = self.physics_solver.step(
-                    self.cells, self._applied_commands
-                )
-        else:
-            if not self._commands_ready:
-                hinges = self.physics_solver.hinges
-                hinged_cell_ids = {
-                    cid
-                    for h in hinges
-                    for cid in (h.first, h.pivot, h.second)
-                }
-                applied_c: dict[str, float] = {}
-                applied_b: dict[str, float] = {}
-                stiff_map: dict[str, float] = {}
-                strain_map: dict[str, float] = {}
-                bend_k_map: dict[str, float] | None = {} if hinges else None
-                bend_ang_map: dict[str, float] | None = {} if hinges else None
-                cell_agent_map: dict[str, str] = {}
-                for cell in self.cells:
-                    preset = self.preset_for(cell)
-                    stiff_map[cell.id] = preset.stiffness
-                    strain_map[cell.id] = preset.max_strain
-                    if bend_k_map is not None and bend_ang_map is not None:
-                        bend_k_map[cell.id] = preset.bend_stiffness
-                        bend_ang_map[cell.id] = preset.max_bend_angle
-                    applied_c[cell.id] = (
-                        0.0
-                        if (self.drive_off or not preset.can_contract)
-                        else float(cell.output_slots["contraction"])
-                    )
-                    applied_b[cell.id] = (
-                        0.0
-                        if (
-                            self.drive_off
-                            or self.axial_only
-                            or not preset.can_contract
-                            or cell.id not in hinged_cell_ids
-                        )
-                        else float(cell.output_slots["bend"])
-                    )
-                    cell_agent_map[cell.id] = cell.agent_id
-                self._applied_commands = applied_c
-                self._applied_bend_commands = applied_b
-                self._cached_stiff_map = stiff_map
-                self._cached_strain_map = strain_map
-                self._cached_bend_k_map = bend_k_map
-                self._cached_bend_ang_map = bend_ang_map
-                self._last_physics_hinge_count = len(hinges)
-                self._last_physics_hinge_agents = len(
-                    {cell_agent_map[h.pivot] for h in hinges}
-                )
-                self._last_physics_mean_abs_bend = (
-                    float(
-                        np.mean(
-                            [
-                                abs(applied_b[cid])
-                                for cid in sorted(hinged_cell_ids)
-                            ]
-                        )
-                    )
-                    if hinged_cell_ids
-                    else 0.0
-                )
-                self._commands_ready = True
-                self._interval_diagnostics = dict.fromkeys(
-                    self._interval_diagnostics, 0.0
-                )
-            diagnostic = self.physics_solver.step(
-                self.cells,
-                self._applied_commands,
-                cell_stiffness=self._cached_stiff_map,
-                cell_max_strain=self._cached_strain_map,
-                cell_bend_stiffness=self._cached_bend_k_map,
-                cell_max_bend_angle=self._cached_bend_ang_map,
-                bend_commands=self._applied_bend_commands,
-                external_forces=self._external_forces
-                if self._external_forces
-                else None,
+            self._applied_commands = self._control_commands()
+            self._commands_ready = True
+            self._interval_diagnostics = dict.fromkeys(
+                self._interval_diagnostics, 0.0
             )
+            return
+        hinges = self.physics_solver.hinges
+        hinged_cell_ids = {
+            cid for h in hinges for cid in (h.first, h.pivot, h.second)
+        }
+        applied_c: dict[str, float] = {}
+        applied_b: dict[str, float] = {}
+        stiff_map: dict[str, float] = {}
+        strain_map: dict[str, float] = {}
+        bend_k_map: dict[str, float] | None = {} if hinges else None
+        bend_ang_map: dict[str, float] | None = {} if hinges else None
+        cell_agent_map: dict[str, str] = {}
+        for cell in self.cells:
+            preset = self.preset_for(cell)
+            stiff_map[cell.id] = preset.stiffness
+            strain_map[cell.id] = preset.max_strain
+            if bend_k_map is not None and bend_ang_map is not None:
+                bend_k_map[cell.id] = preset.bend_stiffness
+                bend_ang_map[cell.id] = preset.max_bend_angle
+            applied_c[cell.id] = (
+                0.0
+                if (self.drive_off or not preset.can_contract)
+                else float(cell.output_slots["contraction"])
+            )
+            applied_b[cell.id] = (
+                0.0
+                if (
+                    self.drive_off
+                    or self.axial_only
+                    or not preset.can_contract
+                    or cell.id not in hinged_cell_ids
+                )
+                else float(cell.output_slots["bend"])
+            )
+            cell_agent_map[cell.id] = cell.agent_id
+        self._applied_commands = applied_c
+        self._applied_bend_commands = applied_b
+        self._cached_stiff_map = stiff_map
+        self._cached_strain_map = strain_map
+        self._cached_bend_k_map = bend_k_map
+        self._cached_bend_ang_map = bend_ang_map
+        self._last_physics_hinge_count = len(hinges)
+        self._last_physics_hinge_agents = len(
+            {cell_agent_map[h.pivot] for h in hinges}
+        )
+        self._last_physics_mean_abs_bend = (
+            float(
+                np.mean([abs(applied_b[cid]) for cid in sorted(hinged_cell_ids)])
+            )
+            if hinged_cell_ids
+            else 0.0
+        )
+        self._commands_ready = True
+        self._interval_diagnostics = dict.fromkeys(
+            self._interval_diagnostics, 0.0
+        )
+
+    def _physics_step_kwargs(self) -> dict[str, object]:
+        if not self.tissue_bending:
+            if self._external_forces:
+                return {"external_forces": self._external_forces}
+            return {}
+        return {
+            "cell_stiffness": self._cached_stiff_map,
+            "cell_max_strain": self._cached_strain_map,
+            "cell_bend_stiffness": self._cached_bend_k_map,
+            "cell_max_bend_angle": self._cached_bend_ang_map,
+            "bend_commands": self._applied_bend_commands,
+            "external_forces": self._external_forces
+            if self._external_forces
+            else None,
+        }
+
+    def _record_physics_substep(self, diagnostic) -> None:
         for name in self._interval_diagnostics:
             self._interval_diagnostics[name] = max(
                 self._interval_diagnostics[name], getattr(diagnostic, name)
             )
         self.physics_steps += 1
+
+    def _step_physics(self):
+        self._phase = "physics"
+        self._check_deadline()
+        self._prepare_physics_interval()
+        diagnostic = self.physics_solver.step(
+            self.cells,
+            self._applied_commands,
+            **self._physics_step_kwargs(),
+        )
+        self._record_physics_substep(diagnostic)
+
+    def _can_batch_physics(self) -> bool:
+        return (
+            type(self)._step_physics is _ORIGINAL_SHARED_LIFECYCLE_STEP_PHYSICS
+            and "_step_physics" not in self.__dict__
+            and callable(getattr(self.physics_solver, "can_batch", None))
+            and self.physics_solver.can_batch()
+        )
+
+    def _step_physics_interval(self) -> None:
+        if not self._can_batch_physics():
+            for _ in range(self.physics_substeps):
+                self._step_physics()
+            return
+        self._fast_physics_intervals += 1
+        self._phase = "physics"
+        self._check_deadline()
+        self._prepare_physics_interval()
+        self.physics_solver.step_many(
+            self.cells,
+            self._applied_commands,
+            substeps=self.physics_substeps,
+            on_substep_check=self._check_deadline,
+            on_substep_done=self._record_physics_substep,
+            **self._physics_step_kwargs(),
+        )
 
     def _check_deadline(self):
         if self._deadline is not None and time.monotonic() > self._deadline:
@@ -3917,3 +3942,6 @@ class SharedLifecycleWorld(World):
                 "next_innovation": self.innovation_tracker.next_innovation,
             }
         return snap
+
+
+_ORIGINAL_SHARED_LIFECYCLE_STEP_PHYSICS = SharedLifecycleWorld._step_physics

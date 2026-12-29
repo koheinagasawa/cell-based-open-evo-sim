@@ -243,6 +243,7 @@ class MinimalOrganismWorld(World):
         self.events: list[dict] = []
         self.pending_births: list[_BirthReservation] = []
         self.physics_steps = 0
+        self._fast_physics_intervals = 0
         self.failed = False
         self.failure: dict | None = None
         self._next_birth_order = 1
@@ -550,28 +551,66 @@ class MinimalOrganismWorld(World):
             for c in self.cells
         }
 
-    def _step_solver(self):
-        if self._external_forces:
-            return self.physics_solver.step(
-                self.cells,
-                self._applied_commands,
-                external_forces=self._external_forces,
-            )
-        return self.physics_solver.step(self.cells, self._applied_commands)
-
-    def _step_physics(self):
-        self._phase = "physics"
-        self._check_deadline()
+    def _prepare_physics_interval(self) -> None:
         if not self._commands_ready:
             self._applied_commands = self._control_commands()
             self._commands_ready = True
             self._interval_diagnostics = dict.fromkeys(self._interval_diagnostics, 0.0)
-        diagnostic = self._step_solver()
+
+    def _physics_step_kwargs(self) -> dict[str, object]:
+        if self._external_forces:
+            return {"external_forces": self._external_forces}
+        return {}
+
+    def _record_physics_substep(self, diagnostic) -> None:
         for name in self._interval_diagnostics:
             self._interval_diagnostics[name] = max(
                 self._interval_diagnostics[name], getattr(diagnostic, name)
             )
         self.physics_steps += 1
+
+    def _step_solver(self):
+        return self.physics_solver.step(
+            self.cells,
+            self._applied_commands,
+            **self._physics_step_kwargs(),
+        )
+
+    def _step_physics(self):
+        self._phase = "physics"
+        self._check_deadline()
+        self._prepare_physics_interval()
+        self._record_physics_substep(self._step_solver())
+
+    def _can_batch_physics(self) -> bool:
+        cls = type(self)
+        return (
+            cls._step_physics is cls._batchable_step_physics
+            and cls._step_solver is cls._batchable_step_solver
+            and MinimalOrganismWorld._step_physics is _ORIGINAL_MINIMAL_STEP_PHYSICS
+            and "_step_physics" not in self.__dict__
+            and "_step_solver" not in self.__dict__
+            and callable(getattr(self.physics_solver, "can_batch", None))
+            and self.physics_solver.can_batch()
+        )
+
+    def _step_physics_interval(self) -> None:
+        if not self._can_batch_physics():
+            for _ in range(self.physics_substeps):
+                self._step_physics()
+            return
+        self._fast_physics_intervals += 1
+        self._phase = "physics"
+        self._check_deadline()
+        self._prepare_physics_interval()
+        self.physics_solver.step_many(
+            self.cells,
+            self._applied_commands,
+            substeps=self.physics_substeps,
+            on_substep_check=self._check_deadline,
+            on_substep_done=self._record_physics_substep,
+            **self._physics_step_kwargs(),
+        )
 
     def _check_deadline(self):
         if self._deadline is not None and time.monotonic() > self._deadline:
@@ -708,3 +747,9 @@ class MinimalOrganismWorld(World):
                 )
             ],
         }
+
+
+_ORIGINAL_MINIMAL_STEP_PHYSICS = MinimalOrganismWorld._step_physics
+_ORIGINAL_MINIMAL_STEP_SOLVER = MinimalOrganismWorld._step_solver
+MinimalOrganismWorld._batchable_step_physics = _ORIGINAL_MINIMAL_STEP_PHYSICS
+MinimalOrganismWorld._batchable_step_solver = _ORIGINAL_MINIMAL_STEP_SOLVER

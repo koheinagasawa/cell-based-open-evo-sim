@@ -305,8 +305,7 @@ class World:
         # --------  Phase 3.5: physics forces (optional) --------
         if self.physics_solver is not None:
             t_physics_start = time.perf_counter()
-            for _ in range(self.physics_substeps):
-                self._step_physics()
+            self._step_physics_interval()
             self.perf_stats["time_phase3_5_physics"] = (
                 time.perf_counter() - t_physics_start
             )
@@ -359,6 +358,10 @@ class World:
         )
 
         self.time += 1
+
+    def _step_physics_interval(self) -> None:
+        for _ in range(self.physics_substeps):
+            self._step_physics()
 
     def _step_physics(self):
         self.physics_solver.step(self.cells)
