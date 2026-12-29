@@ -12,6 +12,9 @@ import pytest
 from experiments.body_observation.neat_adhesion_evolution import (
     _part_a_check2_hybrid_cppn,
 )
+from experiments.body_observation.neat_taxis_evolution import (
+    _part_a_steering_cppn,
+)
 from simulation.bending_organism import AdhesionConfig, BendingOrganismWorld
 from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
 from simulation.physics.inertial import InertialPhysicsSolver, PhysicalBond
@@ -22,6 +25,13 @@ _PRE_EDIT_GOLDEN_TREE_SHA256 = (
 )
 _PRE_EDIT_GOLDEN_ADHESION_SHA256 = (
     "cc4642fe05ae1f72da2227f1931778c4c3c07d6901bba1bd89dd8c5c95bda9ac"
+)
+# Captured on unmodified HEAD df76a88 BEFORE any Slice 10 field_frame edits.
+_PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_SHA256 = (
+    "932822fff003542e2cd79461df3b06b034438b7bb69ae2957a5dc5c6c4468a73"
+)
+_PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_INV_SHA256 = (
+    "3c4e2380f0944d6fae180aa7a67805d04d1ba5a0044538a25d4143753d85c5de"
 )
 
 
@@ -349,3 +359,259 @@ def test_bond_signaling_one_step_lag_and_three_cell_chain_ordering():
         config=w3_zero.physics_solver.config,
     )
     assert np.array_equal(w3_zero.inputs_for("cell-000000")[18:22], np.zeros(4))
+
+
+def _active_field_25_golden_digest(*, invert_field_gradient: bool) -> tuple[str, dict]:
+    cppn = _part_a_steering_cppn()
+    world = BendingOrganismWorld(
+        cppn,
+        seed=0,
+        max_cells=16,
+        field_sensing=True,
+        bond_signaling=True,
+        field_source=(8.0, 0.0),
+        invert_field_gradient=invert_field_gradient,
+    )
+    for _ in range(40):
+        world.step()
+    snap = world.snapshot()
+    inps = {
+        c.id: world.inputs_for(c.id).tolist()
+        for c in sorted(world.cells, key=lambda c: c.birth_order)
+    }
+    payload = {"snapshot": snap, "events": world.events, "inputs": inps}
+    raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), snap
+
+
+def test_pre_edit_head_active_field_25_golden_sha256():
+    norm_hash, norm_snap = _active_field_25_golden_digest(invert_field_gradient=False)
+    assert len(norm_snap["cells"]) == 5
+    assert "field_frame" not in norm_snap
+    assert norm_hash == _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_SHA256
+
+    inv_hash, inv_snap = _active_field_25_golden_digest(invert_field_gradient=True)
+    assert len(inv_snap["cells"]) == 5
+    assert "field_frame" not in inv_snap
+    assert inv_hash == _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_INV_SHA256
+
+
+def test_field_frame_validation_and_snapshot_contract():
+    # Invalid field_frame values are rejected explicitly.
+    for bad_frame in ("local", "BODY_LOCAL", "", None, 0, True):
+        with pytest.raises(ValueError, match="field_frame"):
+            BendingOrganismWorld(
+                _neutral_cppn(21),
+                field_sensing=True,
+                field_frame=bad_frame,  # type: ignore[arg-type]
+            )
+
+    # body_local requires field_sensing=True.
+    with pytest.raises(ValueError, match="field_frame"):
+        BendingOrganismWorld(
+            _neutral_cppn(18),
+            field_sensing=False,
+            field_frame="body_local",
+        )
+
+    # Default and explicit world mode MUST omit "field_frame" from snapshot().
+    w_default = BendingOrganismWorld(
+        _neutral_cppn(25),
+        field_sensing=True,
+        bond_signaling=True,
+        field_source=(8.0, 0.0),
+    )
+    assert w_default.field_frame == "world"
+    assert "field_frame" not in w_default.snapshot()
+
+    w_world = BendingOrganismWorld(
+        _neutral_cppn(25),
+        field_sensing=True,
+        bond_signaling=True,
+        field_source=(8.0, 0.0),
+        field_frame="world",
+    )
+    assert w_world.field_frame == "world"
+    assert "field_frame" not in w_world.snapshot()
+
+    # body_local records "field_frame": "body_local" in snapshot().
+    w_local = BendingOrganismWorld(
+        _neutral_cppn(25),
+        field_sensing=True,
+        bond_signaling=True,
+        field_source=(8.0, 0.0),
+        field_frame="body_local",
+    )
+    assert w_local.field_frame == "body_local"
+    assert w_local.snapshot()["field_frame"] == "body_local"
+
+
+def test_body_local_single_cell_and_degenerate_bond():
+    # Single cell (0 neighbors) has no bond polarity -> (val, 0.0, 0.0), zero IndexError.
+    w_single = BendingOrganismWorld(
+        _neutral_cppn(21),
+        field_sensing=True,
+        field_sigma=8.0,
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+    )
+    inp_single = w_single.inputs_for("cell-000000")[18:21]
+    assert np.allclose(inp_single, [math.exp(-0.5), 0.0, 0.0], atol=1e-12)
+
+    # Degenerate overlapping bond (length <= 1e-12) -> (val, 0.0, 0.0), zero ZeroDivisionError.
+    w_deg = BendingOrganismWorld(
+        _neutral_cppn(21),
+        field_sensing=True,
+        field_sigma=8.0,
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+    )
+    c1 = w_deg._new_cell(1, (0.0, 0.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    w_deg.cells.append(c1)
+    w_deg.agent.cells.append(c1)
+    w_deg._next_birth_order = 2
+    w_deg.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_deg.physics_solver.config,
+    )
+    assert np.allclose(
+        w_deg.inputs_for("cell-000000")[18:21], [math.exp(-0.5), 0.0, 0.0], atol=1e-12
+    )
+    assert np.allclose(
+        w_deg.inputs_for("cell-000001")[18:21], [math.exp(-0.5), 0.0, 0.0], atol=1e-12
+    )
+
+
+def _build_manual_multicell_world(
+    positions: list[tuple[float, float]],
+    bonds: list[tuple[int, int]],
+    *,
+    field_source: tuple[float, float],
+    field_frame: str,
+    invert_field_gradient: bool = False,
+) -> BendingOrganismWorld:
+    w = BendingOrganismWorld(
+        _neutral_cppn(21),
+        field_sensing=True,
+        field_sigma=8.0,
+        field_source=field_source,
+        field_frame=field_frame,  # type: ignore[arg-type]
+        invert_field_gradient=invert_field_gradient,
+    )
+    w.cells[0].position = np.array(positions[0], dtype=float)
+    for idx in range(1, len(positions)):
+        c = w._new_cell(
+            idx, positions[idx], (float(idx), 0.0), 30.0, (0.0, 0.0), profile=0
+        )
+        w.cells.append(c)
+        w.agent.cells.append(c)
+    w._next_birth_order = len(positions)
+    w.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond(f"cell-{u:06d}", f"cell-{v:06d}") for u, v in bonds],
+        config=w.physics_solver.config,
+    )
+    return w
+
+
+def test_body_local_exact_numeric_table_rotation_lshape_chain_and_inversion():
+    # Closed-form expected values for sigma=8.0, amp=1.0, source (0, 8):
+    k0 = math.exp(-0.5)
+    k1 = math.exp(-65.0 / 128.0)
+    exp_c0_grad = np.array([0.0, k0], dtype=float)
+    exp_c1_grad = np.array([k1 / 8.0, -k1], dtype=float)
+
+    # 1. 2-cell (0,0),(1,0), source (0,8): root c0 faces +x (tail-ward), c1 faces -x (head-ward).
+    w2 = _build_manual_multicell_world(
+        [(0.0, 0.0), (1.0, 0.0)],
+        [(0, 1)],
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+    )
+    c0_f = w2.inputs_for("cell-000000")[18:21]
+    c1_f = w2.inputs_for("cell-000001")[18:21]
+    assert np.allclose(c0_f, [k0, 0.0, k0], atol=1e-12)
+    assert np.allclose(c0_f[1:], [0.0, +0.606531], atol=1e-6)
+    assert np.allclose(c1_f, [k1, k1 / 8.0, -k1], atol=1e-12)
+    assert np.allclose(c1_f[1:], [+0.075226, -0.601811], atol=1e-6)
+
+    # 2. Rotate BOTH cells AND source +90 deg: (0,0),(0,1), source (-8,0).
+    # body_local MUST match exact values above; world MUST differ!
+    w2_rot_local = _build_manual_multicell_world(
+        [(0.0, 0.0), (0.0, 1.0)],
+        [(0, 1)],
+        field_source=(-8.0, 0.0),
+        field_frame="body_local",
+    )
+    assert np.allclose(
+        w2_rot_local.inputs_for("cell-000000")[19:21], exp_c0_grad, atol=1e-12
+    )
+    assert np.allclose(
+        w2_rot_local.inputs_for("cell-000001")[19:21], exp_c1_grad, atol=1e-12
+    )
+
+    w2_orig_world = _build_manual_multicell_world(
+        [(0.0, 0.0), (1.0, 0.0)],
+        [(0, 1)],
+        field_source=(0.0, 8.0),
+        field_frame="world",
+    )
+    w2_rot_world = _build_manual_multicell_world(
+        [(0.0, 0.0), (0.0, 1.0)],
+        [(0, 1)],
+        field_source=(-8.0, 0.0),
+        field_frame="world",
+    )
+    assert not np.allclose(
+        w2_orig_world.inputs_for("cell-000000")[19:21],
+        w2_rot_world.inputs_for("cell-000000")[19:21],
+        atol=1e-2,
+    )
+    assert not np.allclose(
+        w2_orig_world.inputs_for("cell-000001")[19:21],
+        w2_rot_world.inputs_for("cell-000001")[19:21],
+        atol=1e-2,
+    )
+
+    # 3. 3-cell L-shape (0,0),(1,0),(1,1), source (0,8):
+    # cell1's slot-0 is parent cell0 (NOT child cell2!), so cell1 gets (+0.075226, -0.601811).
+    w3_l = _build_manual_multicell_world(
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+        [(0, 1), (1, 2)],
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+    )
+    c1_l_grad = w3_l.inputs_for("cell-000001")[19:21]
+    assert np.allclose(c1_l_grad, exp_c1_grad, atol=1e-12)
+    assert np.allclose(c1_l_grad, [+0.075226, -0.601811], atol=1e-6)
+    assert not np.allclose(c1_l_grad, [+0.601811, +0.075226], atol=1e-2)
+
+    # 4. 3-cell straight chain (0,0),(1,0),(2,0), source (0,8):
+    # root c0 faces +x (g_perp > 0), while c1 and c2 both face -x (g_perp < 0, g_par > 0).
+    w3_chain = _build_manual_multicell_world(
+        [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
+        [(0, 1), (1, 2)],
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+    )
+    g0 = w3_chain.inputs_for("cell-000000")[19:21]
+    g1 = w3_chain.inputs_for("cell-000001")[19:21]
+    g2 = w3_chain.inputs_for("cell-000002")[19:21]
+    assert g0[1] > 0.0
+    assert g1[0] > 0.0 and g1[1] < 0.0
+    assert g2[0] > 0.0 and g2[1] < 0.0
+    k2 = math.exp(-68.0 / 128.0)
+    assert np.allclose(g2, [2.0 * k2 / 8.0, -k2], atol=1e-12)
+
+    # 5. invert_field_gradient=True flips BOTH (g_par, g_perp) while preserving val.
+    w3_inv = _build_manual_multicell_world(
+        [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
+        [(0, 1), (1, 2)],
+        field_source=(0.0, 8.0),
+        field_frame="body_local",
+        invert_field_gradient=True,
+    )
+    for cid in ("cell-000000", "cell-000001", "cell-000002"):
+        orig = w3_chain.inputs_for(cid)[18:21]
+        inv = w3_inv.inputs_for(cid)[18:21]
+        assert inv[0] == pytest.approx(orig[0], abs=1e-12)
+        assert np.allclose(inv[1:3], -orig[1:3], atol=1e-12)

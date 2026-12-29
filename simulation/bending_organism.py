@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import math
 from numbers import Integral, Real
+from typing import Literal
 
 import numpy as np
 
@@ -238,6 +239,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         field_source: Sequence[float] | None = None,
         zero_field_inputs: bool = False,
         invert_field_gradient: bool = False,
+        field_frame: Literal["world", "body_local"] = "world",
         bond_signaling: bool = False,
         zero_bond_signals: bool = False,
     ) -> None:
@@ -252,6 +254,13 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         ):
             if not isinstance(flag_val, bool):
                 raise ValueError(f"{flag_name} must be a boolean")
+        if not isinstance(field_frame, str) or field_frame not in (
+            "world",
+            "body_local",
+        ):
+            raise ValueError("field_frame must be 'world' or 'body_local'")
+        if field_frame != "world" and not field_sensing:
+            raise ValueError("field_frame='body_local' requires field_sensing=True")
         if not isinstance(field_sigma, Real) or isinstance(field_sigma, bool):
             raise ValueError("field_sigma must be a finite positive real number")
         resolved_field_sigma = float(field_sigma)
@@ -287,6 +296,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self.field_sigma = resolved_field_sigma
         self.zero_field_inputs = zero_field_inputs
         self.invert_field_gradient = invert_field_gradient
+        self.field_frame = field_frame
         self.bond_signaling = bond_signaling
         self.zero_bond_signals = zero_bond_signals
         self._field_source: tuple[float, float] | None = None
@@ -377,6 +387,20 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                 gy = float(self.field_sigma * grad[1])
                 if self.invert_field_gradient:
                     gx, gy = -gx, -gy
+                if self.field_frame == "body_local":
+                    if not ordered_neighbors:
+                        gx, gy = 0.0, 0.0
+                    else:
+                        other0 = ordered_neighbors[0]
+                        dx = float(other0.position[0] - cell.position[0])
+                        dy = float(other0.position[1] - cell.position[1])
+                        length = math.hypot(dx, dy)
+                        if length <= 1e-12:
+                            gx, gy = 0.0, 0.0
+                        else:
+                            ex = dx / length
+                            ey = dy / length
+                            gx, gy = gx * ex + gy * ey, -gx * ey + gy * ex
                 parts.append(np.array([float(val), gx, gy], dtype=float))
         if self.bond_signaling:
             signals = np.zeros(_MAX_NEIGHBOR_INPUT_SLOTS, dtype=float)
@@ -576,6 +600,8 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             )
             snap["zero_field_inputs"] = self.zero_field_inputs
             snap["invert_field_gradient"] = self.invert_field_gradient
+            if self.field_frame != "world":
+                snap["field_frame"] = self.field_frame
             snap["bond_signaling"] = self.bond_signaling
             snap["zero_bond_signals"] = self.zero_bond_signals
         return snap

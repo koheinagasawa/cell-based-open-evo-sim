@@ -3381,6 +3381,91 @@ python -m experiments.body_observation.neat_long_horizon_chase --analyze-only --
    - **訓練区間・選択圧の解釈境界：** 3 条件は総制御区間数 `775` で完全に揃えた一方、`stage_warp_3leg`・`slow_orbit_chase` は 6 セグメント最小値、`static_long_control` は 3 セグメント最小値を課しており、探索難易度の差を含む。また 25 世代・`pop=20` の固定予算での負結果は「長期追尾が原理的に不可能」ではなく「手組 Part A スイマー（`+0.43 / +0.85`, 接近 `38.8%`）が物理的に成立する同一空間において、厳格な 6 セグメント均等選択だけでは 25 世代内に 2D 連続旋回へ到達しなかった」ことを示す。
 - **成果物と承認済みテスト範囲例外:** `outputs\neat_long_chase_slice9_v1`（`part_a\`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, long_chase_comparison.png, best_stage_warp.gif, best_stage_warp_keyframe.png, best_slow_orbit.gif, best_slow_orbit_keyframe.png}`；全 3 本の GIF が 121 フレーム・`fps=6`・全 PNG/キーフレーム目視確認済み）。**承認済みテスト範囲例外（ゼロコア変更スライス）：** 本スライスは `simulation\`・既存ハーネス・既存テストを一切変更していないため、ユーザー承認のもと全体 1,029 テストの代わりに新規＋関連＋Step 3-C／Slice 7／W1–W3 ゴールデンの 6 ファイル（`tests\test_neat_long_horizon_chase.py`, `tests\test_neat_omnidirectional_taxis.py`, `tests\test_neat_taxis_evolution.py`, `tests\test_field_taxis_world.py`, `tests\test_interpreter_ecology.py`, `tests\test_physics_fastpath_and_parallel.py`）を実行し、**114 passed, 0 failed, 0 skipped（297.91s）**を確認した。
 
+## 戦略 D 孤立アリーナ先行検証トラック スライス 10: 細胞別 slot-0 身体局所場勾配知覚と mean 適応度による長期追跡比較
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 10（Slice 9 で顕在化した世界座標勾配の非回転不変性および 6 セグメント均等 `min` ペナルティ抑圧を切り分けるため、**Slice 10 = 身体局所場勾配知覚 `field_frame="body_local"`＋`mean` 適応度長期追跡因果比較**として先行実施し、後続順を **`Option B（Slice 11）→ Option A（Slice 12）→ Option D（Slice 13）→ 生態系トラック 2D 接着還流（Slice 14+）`** へ再配列）
+
+**状態:** 承認済み・実装済み・Early Part A Gate 透明検証（初回線形 → Option 1 → Option A → 最終承認済み **Option A1** 19/19 全通過＋90° 回転不変性＋fast-path 証明）＋全並列スイート 1,044/1,044 通過＆W1 ゴールデン一致確認＋`v1` パイロット部分共振の記録・整合修正後、新規 `outputs\neat_local_frame_slice10_v2` にて運用専用 Pilot 8/8 全通過＋本番残余 6 試行（計 9/9 完走・`4,680` rollout・9/9 王者独立リプレイ完全一致・全 PNG/GIF キーフレーム目視確認済み）（外部選択下の孤立アリーナ検証であり、自律生殖・共有生態系・OEE の証拠ではない）
+
+### 設計契約・実装境界・純 slot-0 根細胞符号契約
+
+- **最小コア変更（`simulation\bending_organism.py` のみ）：** 他の `simulation\` ファイル・既存実験スクリプト（`neat_taxis_evolution.py`, `neat_omnidirectional_taxis.py`, `neat_long_horizon_chase.py` 等）・`requirements-dev.txt`・`doc\ProjectReevaluation_2026-09-06_ja.md` は一切変更せず、`BendingOrganismWorld.__init__` へ opt-in の `field_frame: Literal["world", "body_local"] = "world"` のみを追加した。
+  - **入力検証と `snapshot()` 完全後方互換：** `"world"` / `"body_local"` 以外および `field_sensing=False` での `field_frame="body_local"` を `super().__init__` 前に明示拒否する。`snapshot()` は `field_frame == "world"` のとき新キーを一切出力せず、`field_frame == "body_local"` のときのみ `"field_frame": "body_local"` を出力する。編集前 clean HEAD `df76a88` で採取した 25 入力アクティブ場ゴールデン（`field_sensing=True, bond_signaling=True, field_source=(8.0, 0.0)`, 5 細胞 40 ステップ、`invert=False`: `932822fff003542e...` / `invert=True`: `3c4e2380f0944d6f...`）および既存 Slice 7 木／接着ゴールデン・W1 ベンチマークゴールデン（`EXACT_MATCH`, `2.55x`, `_fast_physics_intervals=[200]`）との 100% ビット完全一致を検証した。
+  - **局所化の対象と純 slot-0 根細胞符号契約（承認済み・明示開示）：** `inputs_for()` の非ゼロ場知覚分岐内で、既存の基底 18 入力（`dev_pos`, `state`, 世界座標相対位置 `inputs 6..13`, `mask`）と場強度 `input 18 (val)` を無変更のまま維持し、**2 成分の場勾配 `(gx, gy)`（`invert_field_gradient` 適用後）のみ** を各 Cell の物理結合 `ordered_neighbors[0]` 方向単位ベクトル $\hat{\mathbf{e}} = (\mathbf{x}_{\text{slot0}} - \mathbf{x}_{\text{cell}})/L$ に射影して `(g_parallel, g_perp) = (gx*ex + gy*ey, -gx*ey + gy*ex)` として出力する（キャッシュ姿勢状態ゼロ；単細胞 0 近傍および縮退結合 `L <= 1e-12` は `IndexError` / ゼロ除算なしで `(val, 0.0, 0.0)`）。純 slot-0 規則により、**非根細胞 `c1..cN` の slot-0 は系統親（頭方向）を指す一方、根細胞 `c0` の slot-0 は最初の子（尾方向）を指すため、`c0` の局所座標系のみ体幹と逆向きになる**（`tests\test_field_taxis_world.py` に Seat 3 数値表 `cell0=(0.0, +0.606531)` vs `cell1=(+0.075226, -0.601811)`、+90° 回転一致、3 細胞 L 字 `cell1` の親参照、3 細胞直鎖符号、勾配反転による両成分反転を固定）。基底 18 入力不変のため、場 OFF（`field_source=None`）の `t=0..55` 成体発生は `world` 対照と 100% ビット一致する。
+- **新規ハーネス（`experiments\body_observation\neat_local_frame_chase.py`）・`mean` 適応度・厳密な因果スコープ：**
+  - 協調 mixin `_LocalFrameArenaWorld(nt._TaxisArenaWorld, _ForwardFieldFrame)` により、既存実験スクリプトを無変更・モンキーパッチゼロのまま `_TaxisArenaWorld` の成長打切り・凍結駆動および `step_many` fast-path（`55 / [360, 360]`）を完全維持した。`SCHEDULE_SPECS`・`BATTERY_ARM_SPECS`・`score_segments_from_com_trace`・`classify_long_chase_champion`・2 パネル GIF 描画器のみを Slice 9 から再利用し、すべての World 生成・クローン・エピソード・バッテリー（`dev_default_interpreter` の `schedule_override="static_long_control"` ＝厳密 `{"0","120","240"} × 240` ステップ＋各王者の `field_frame` 保持を含む）・リプレイは本モジュール内で `field_frame` を全経路伝播し、実行時 `world.field_frame` を `config.json` / `status.json` / `candidates.jsonl` / `champion_battery.json` / `summary.json` へ記録・照合した。
+  - **3 条件 × 3 seed (`0, 1, 2`) = 9 試行（`775` 区間、`R=4.5, sigma=5.0`, `pop=20, gen=25, selected_parents=6`、`training_score = mean(segment_scores)`［`min` ペナルティなし］）：**
+    1. `local_stage_warp`: `(stage_warp_3leg, body_local)`
+    2. `local_slow_orbit`: `(slow_orbit_chase, body_local)`
+    3. `world_stage_warp_control`: `(stage_warp_3leg, world)`
+  - **厳密な因果境界と回転不変性スコープ：** 座標系の因果比較は **厳密に `local_stage_warp` vs `world_stage_warp_control` のみ** とし、`local_slow_orbit` は同一 `mean` 予算下の観察アームとして明示分離した。90° 回転不変性は **`inputs 6..13` からの辺を 0 本に制約した Part A 手組スイマーにのみ厳密限定** し、`inputs 6..13` が世界座標のまま残る Part B 進化チャンピオンには一切主張しない（実際、全 9 進化チャンピオンが `inputs 6..13` から `24〜31` 本の有効辺を使用していた）。Part B の 20 腕統一バッテリーおよび厳格 2D 分類器（`min > 0.15`, `warp_gain > 0.25`, `min_hex_align >= 0.51`, `gain_over_fixed_mid > 0.03`, `align_0/90 >= 0.80` 等）は Slice 9 から **100% 無変更** とした。
+
+### Early Part A Gate 検証履歴（透明記録）と最終 Option A1 実測結果（`outputs\neat_local_frame_slice10_v2\part_a`）
+
+- **Early Part A Gate の段階的停止・診断・承認履歴（無断調整ゼロ）：**
+  1. **初回固定線形直結配線**（`inputs 6..13` 辺 `0`、外積/内積 gaussian 節点 `0`、`19->55=25.0, 60->36=2.0, 20->36=-1.4, 20->66/67=-1.1, 68->32=0.65`）：20 項目中 18 項目通過・2 項目未達（`stage_warp_adult_iso ep1`: `bond_limit@240`、`slow_orbit_gain_over_fixed_mid = +0.0073 < 0.05`）で即時停止。読み取り専用比較により、Slice 9 本体の `_part_a_long_chase_cppn` でも `ep0 (-45°→+45°)` は `live(0.903) < fixed_mid(0.964)` であり、`gain_fm=+0.1364` は Slice 9 側の `180° fixed_mid` 鈍化（`0.466/seg`, `st8[180]=1.013`）に起因していたこと、および `body_local` で端点単位長化により `180°` 直進が `+55%` 高速化（`1.571`）してその非対称が解消されたことを特定した。
+  2. **承認済み Option 1**（単一飽和ノード `NodeGene(65, "tanh", 0.0)` のみ追加：`20->65=-4.0, 65->36=0.75, 65->66/67=0.65, 60->36=1.9`、全 20 閾値無変更）：17/20 通過・3/20 未達（`stage_warp_adult_iso ep1`: `bond_limit@204`、`slow_orbit_adult_iso ep0`: `bond_limit@351`、`gain_fm = -0.0878`）で即時停止（正対照は `"active_stage_warper"` 達成）。`body_local` の単一結合 `slot-0` は直進遊泳中も波動で毎周期 `±15–30°` 首振りするため（Slice 9 の 2 結合弦平均 `0.5*(rel0-rel1)` は平滑化）、高小角傾き（`4.0×0.75=3.0`）が `g_perp` を通じて正帰還（自己励起）を生み、`0° fixed_mid` 速度を `+24%` 急増させつつ無減衰 `adult_iso` 共振も悪化させた原因を確定した。
+  3. **承認済み Option A**（`node 65` 撤回、`60->36=1.80, 20->36=-1.20, 20->66/67=-0.90, 68->32=0.55`、Part A のみ `slow_orbit_gain_over_fixed_mid` を記述指標化・Part B 分類器 100% 不変）：18/19 通過、`stage_warp_adult_iso ep1` のみ `overlap_limit@314` で停止。ステップ追跡により `tanh(1.80)=0.947` 飽和が無減衰 `bond_normal_drag=0` 下で 5 細胞鎖を約 `110°` の深い U 字へ折り、左半身（`c1,c2: g_par=+0.12`）と右半身（`c3,c4: g_par=-0.16,-0.53`）で逆向き進行波が中央衝突する機構を特定した。
+  4. **最終承認済み Option A1**（`tanh` 非飽和域 `60->36=1.30, 20->36=-0.85, 20->66/67=-0.90, 68->32=0.45`、Part A の `stage_warp min` のみ `>= 0.10`、Part B 分類器 `> 0.15 / > 0.03` は 100% 不変）：**19/19 全通過**（全 3 種 `adult_iso <= 9.29e-15`・記述 `g_fm = +0.0187 > 0`）。
+
+| Part A チェック項目（Option A1 `_part_a_body_local_swimmer_cppn()`, `inputs 6..13` 辺 `0`） | 合格基準 | 実測結果（`v2/part_a/part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| 形態・配線制約 | 5 細胞発生・`inputs 6..13` 辺 `0`・外積/内積 gaussian `0` | **5 細胞・3 ヒンジ・`relpos_edges = 0`** | 通過 |
+| `stage_warp_3leg`（`2 × 360`, 6 レグ） | `mean >= 0.30, min >= 0.10, gain_nw >= 0.30` | **`mean=+0.3881, min=+0.1049, gain_nw=+0.4814`** | 通過 |
+| `stage_warp` 対照（`inv / abl / iso`） | `inv <= -0.20`, `abs(abl) <= 1e-12`＆一致, `iso <= 1e-12` | **`inv=-0.6263`**, **`abl=+4.74e-22`（一致）**, **`iso=4.45e-15`** | 通過 |
+| `slow_orbit_chase`（`2 × 360`, 6 チャンク） | `mean >= 0.60, min >= 0.45, g_fs >= 0.10, red >= 0.25`（`g_fm` 記述） | **`mean=+0.7269, min=+0.5175, g_fs=+0.1145, ep_red=34.4%`**（記述 `g_fm=+0.0187`） | 通過 |
+| `slow_orbit` 対照（`inv / abl / iso`） | `inv <= -0.40`, `abs(abl) <= 1e-12`＆一致, `iso <= 1e-12` | **`inv=-0.8040`**, **`abl=-1.54e-22`（一致）**, **`iso=8.84e-15`** | 通過 |
+| `static_long_control`（`3 × 240`）＋`abl` | `mean >= 0.70, min >= 0.30`, `abs(abl) <= 1e-12`＆一致 | **`mean=+0.8638, min=+0.5000`**, **`abl=-3.18e-22`（一致）** | 通過 |
+| **90° 物理回転不変性（Part A 厳密限定）** | `body_local <= 1e-6`, 同一 CPPN `world >= 0.15` | **`body_local max |diff| = 0.0`**, **`world max |diff| = 3.4655`** | 通過 |
+| fast-path 証明＆両座標系単一候補計測 | 両座標系 `prefix==55`, `episodes==[360, 360]` | **`body_local: 55/[360,360] (0.8816s)`**, **`world: 55/[360,360] (0.8679s)`**（`1.016×`） | 通過 |
+| 正対照統一バッテリー分類 | 参考記録 | `axis_restricted_responder`（`shared_fails=0`, `total_fails=0`, `static_iso=9.29e-15`, `min_hex_align=+0.5271`, `vis25=True [34.4%]`） | 記録済 |
+
+### Stage-0 パイロット履歴（`v1` 保全 → `v2` 8/8 通過）と Part B 9 試行結果（`outputs\neat_local_frame_slice10_v2`）
+
+- **`v1` パイロットでの運用ゲート停止と承認済み整合修正（プロベナンス完全保全）：** 初回 `--pilot --workers 6`（`outputs\neat_local_frame_slice10_v1`、証跡として無変更保全）では Part A 19/19 通過・seed 0 × 3 条件全完走（`848〜884s`, 訓練非適格 `0/1,560`, 3/3 `shared_battery_failures=0`, 3/3 リプレイ一致）だった一方、`local_slow_orbit` seed 0 進化王者（7 細胞 5 ヒンジ `g20:i17`）の無減衰 `static_adult_iso`（`bond_normal_drag=0.0`）が `0°` のみステップ `125/240` で `bond_limit` 共振を起こし（`120°=3.33e-15`, `240°=1.20e-15`；他 2 条件の 6/6 エピソードも `<= 6.57e-15`）、全エピソード `status=="eligible"` を要求していた `run_pilot_suite` の `all_iso_ok` で停止した。ユーザー承認（Option 1）のもと、`_pilot_seed0_adult_iso_ok` を既存の `SHARED_NON_ISO_BATTERY_ARMS`／`_load_and_verify_trial` 契約に整合修正（全適格 `static_adult_iso` エピソード `<= 1e-12` かつ各王者 `>= 1` 適格エピソードかつ `shared_battery_failures == 0`、単体テスト追加）し、プロベナンス完全一致のため新規 **`outputs\neat_local_frame_slice10_v2`** で clean `--pilot`（8/8 運用ゲート通過、`max_pilot=877.23s`, 悲観 1-wave `21.93 分 <= 30 分`、seed 0 王者 3 件は `v1` とビット完全一致）→ 無編集・無コミットのまま `--production` を完走した。
+- **再現コマンド（新規出力先を指定、`--pilot` と `--production` 間で無編集・無コミット）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_local_frame_chase --pilot --workers 6 --run-root outputs\neat_local_frame_slice10_new
+python -m experiments.body_observation.neat_local_frame_chase --production --workers 6 --run-root outputs\neat_local_frame_slice10_new
+```
+
+- **本番 `v2` 実行完全性：** 全 **9/9** 試行（`4,680` 候補 rollout、`pilot 878.82s`＋`prod 1,190.51s`＝計 **`2,069.33s`［34.49 分］**、単一統一解析＋9 リプレイ＋PNG/GIF `248.57s`）が完走し、訓練非適格わずか **`1/4,680`**（`world_stage_warp_control` s1 のみ 1 件、`local_*` は `0/3,120`）・タイムアウト `0`・共通 19 バッテリー腕の物理失敗 `0`（`static_adult_iso` は全 9 王者計 26/27 適格エピソードすべて $\le 8.48\times 10^{-15}$）・**全 9/9 独立リプレイ完全一致**・全 9 試行の実行時 `observed_field_frame` 照合一致を確認した。
+
+| 条件（3 seed 統一バッテリー平均；`mean` 適応度訓練） | `warp` CCW `mean/min` (`CW min`) | `warp gain_nw` / `inv` | `orbit` CCW `mean/min` (`CW min`) | `orbit g_mid` / `inv` / `ep_red` | 静的 `6dir min/mean` (`tr/ho`) | `align 0°/90°/hex_min` | 厳格 2D (`w/o/m`)・`vis25`・`over` | 要約ラベル |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `local_stage_warp`（因果処理：`body_local`） | **`+0.6794`** / `-0.2720` (`-0.6879`) | **`+0.5883`** / **`-0.4095`** | `+0.2976` / `-0.1570` (`-0.3684`) | `+0.0932` / `-0.0690` / `16.0%` | **`-0.1712`** / **`+0.4484`** (`+0.365/+0.532`) | `+0.152 / +0.741` / **`+0.048`** | `0/0/0`・`1/3`・`0/3` | `axis_restricted: 3` |
+| `world_stage_warp_control`（因果対照：`world`） | `+0.6487` / **`+0.0044`** (`+0.1557`) | `+0.5009` / `-0.1661` | `+0.1840` / `-0.1204` (`-0.0534`) | `+0.1254` / `-0.0401` / `14.1%` | `-0.1916` / `+0.4026` (`+0.458/+0.347`) | `+0.854 / +0.611 / -0.440` | `0/0/0`・`1/3`・`0/3` | `axis_restricted: 3` |
+| `local_slow_orbit`（観察アーム：`body_local`） | `+0.4772` / `-0.1746` (`-0.2146`) | `+0.4391` / `-0.4668` | **`+0.5725`** / `-0.3526` (`-0.5728`) | **`+0.5514`** / **`-0.2453`** / **`31.1%`** | `-0.2211` / `+0.2738` (`+0.007/+0.540`) | `-0.896 / +0.474 / -0.951` | `0/0/0`・`1/3`・`0/3` | `axis_restricted: 3` |
+
+| seed 対照（厳密因果比較：`local_stage_warp − world_stage_warp_control`） | `Δ warp CCW mean` | `Δ warp CCW min` | `Δ warp gain_nw` | `Δ orbit CCW mean` | `Δ static 6dir min` | `Δ min_hex_align` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | **`+0.2608`** | `-0.5450` | **`+0.3827`** | **`+0.1863`** | `-0.5473` | `-0.0650` |
+| 1 | `-0.5012` | `-0.2853` | `-0.5750` | **`+0.0432`** | **`+0.0223`** | **`+0.6087`** |
+| 2 | **`+0.3324`** | **`+0.0010`** | **`+0.4545`** | **`+0.1112`** | **`+0.5859`** | **`+0.9202`** |
+| **3 seed 平均** | **`+0.0307`** (2/3) | `-0.2764` (1/3) | **`+0.0874`** (2/3) | **`+0.1136`** (**3/3**) | **`+0.0203`** (2/3) | **`+0.4880`** (2/3) |
+
+| seed | `local_stage_warp` 王者 | `world_stage_warp_control` 王者 | `local_slow_orbit` 王者（観察） |
+|---:|---|---|---|
+| 0 | `g22:i15` (7c 5h, `rel=31`): `w_m=+0.746 (min=-0.553), gnw=+0.867, w_inv=-0.512, o_m=+0.292 (gfm=+0.295)` | `g22:i4` (7c 5h, `rel=30`): `w_m=+0.485 (min=-0.008), gnw=+0.485, w_inv=-0.502, o_m=+0.106` | **`g20:i17` (7c 5h, `rel=30`, 両 GIF 最優秀)**: `o_m=+0.852, gfm=+0.712, ep_red=50.0% (41.9%/58.1%, 標的到達), クロス w_m=+1.043, gnw=+0.876, w_inv=-0.740` |
+| 1 | **`g22:i9` (7c 5h, `rel=24`, 1D 上限突破)**: **`min_hex_align=+0.686 (>=0.51)`**, `st6=[+1.84,+0.85,+0.33,+1.75,+0.05,+0.03]`（全 6 方向正・整合 `0.69..1.00`）, `w_m=+0.596, o_red=30.0%` | `g18:i18` (7c 5h, `rel=25`): `w_m=+1.097 (min=+0.006, cw_min=+0.556), gnw=+0.782`（ただし **`w_inv=+0.192 > 0`** で勾配反転せず）, `st_tr=+0.918, o_red=28.2%` | `g25:i0` (7c 5h, `rel=24`): `o_m=+0.535 (min=+0.212), gfm=+0.583, w_inv=-0.709, red=21.1%` |
+| 2 | `g23:i15` (7c 5h, `rel=27`): `w_m=+0.696 (min=+0.017), gnw=+0.691, w_inv=-0.608, st6_min=+0.011, al90=+0.94` | `g25:i3` (12c 10h, `rel=28`): `w_m=+0.364 (min=+0.016), gnw=+0.236, w_inv=-0.188, o_m=+0.034` | `g25:i19` (7c 5h, `rel=27`): `o_m=+0.330 (min=-0.503), gfm=+0.359, red=22.1%` |
+
+### 観察・解釈の分離と限界（Caveats）
+
+1. **確証された観察事実：**
+   - **厳格 2D 基準は依然 `0/9` である一方、`mean` 適応度化で平均進捗と到達距離が劇的に上昇：** 全 9 王者が `axis_restricted_responder` であり、`is_active_stage_warper=0/9`・`is_active_2d_slow_tracker=0/9`・`is_multi_direction_taxis_240=0/9` であった。しかし Slice 9（`0.5*mean + 0.5*min`、`stage_warp` 平均 `+0.159`・最大接近 `20.0%`）と対照的に、Slice 10（`mean` のみ）では両座標系で平均進捗が **4 倍超** に急伸し（`local_stage_warp +0.679`, `world_stage_warp_control +0.649`, `local_slow_orbit +0.572`）、`visual_approach_25pct` が `3/9`（各条件 1 件）へ到達した。特に `local_slow_orbit` s0（`g20:i17`）は `best_local_orbit_keyframe.png` 目視でも 7 細胞屈曲体が移動ビーコンへ直接接触到達する挙動（`dist_red = 41.9% / 58.1%`, `min_d = 1.89`）と、未訓練 `stage_warp` への強い汎化（`mean = +1.043, gain_nw = +0.876, grad_inv = -0.740`）を示した。
+   - **進化的 1D 幾何上限の初突破（`local_stage_warp` s1 `g22:i9`）：** `local_stage_warp` s1 王者は静的 6 角全方向で正進捗（`+0.03〜+1.84`）かつ **最小方向整合 `min_hex_align = +0.686`（`>= 0.51`、各角 `0.69〜1.00`）** を達成し、任意の 1D 直線往復スイマーでは幾何学的に到達不能な `cos 60° = 0.50` の壁を、進化個体として初めて明確に突破した（厳格ラベル未達は `static_hex_6dir_min = +0.031 < 0.40` と `stage_warp_ccw_min = -0.280 < 0.15` による）。
+   - **厳密因果比較（`local_stage_warp` vs `world_stage_warp_control`, `n=3`）：** `body_local` 単独で厳格 2D ラベル（`0/3 vs 0/3`）や最弱レグ `stage_warp_ccw_min`（`-0.272 vs +0.004`）を押し上げるには至らなかった一方、`local_stage_warp` は **3/3 全 seed で負の勾配反転**（平均 `-0.409` vs `world` `-0.166`；`world s1` は `+0.192 > 0` と非反転）、**3/3 全 seed で高い `slow_orbit` クロス課題転移**（平均 `+0.298 vs +0.184`, `Δ=+0.114`）、より高い 6 方向整合（`min_hex_align +0.048 vs -0.440`, `Δ=+0.488`）、および `2/3` seed で高い `stage_warp` 平均・`warp_gain`（`+0.679 vs +0.649`, `+0.588 vs +0.501`）を示した。
+   - **因果遮断：** 全 9 王者で `static_frozen_drive`（$\le 4.5\times 10^{-17}$）・`static_axial_only`（`[-0.010, +0.020]`）・`static_field_ablated`（`abs <= 1e-12`, ビット一致）・`static_adult_iso`（適格 26/27 エピソードすべて $\le 8.48\times 10^{-15}$）が再現され、`dev_default_interpreter` でも過半の王者（5/9 件）が大きく崩壊し、`AngularHinge` 屈曲・`InterpreterGenome` 再配線（有効 P0 座位 `1〜5`）・局所場知覚の因果依存を確認した。
+2. **限界と注意点：**
+   - **`mean` 適応度と最弱レグ放棄のトレードオフ：** `min` ペナルティ除去は強い遊泳・到達探索を解放した一方、4〜5 方向で大きく稼いで 1〜2 方向を犠牲にする（負レグを残す）戦略を許した。厳格 2D 追尾を達成するには、次期課題として `mean` で推進を獲得した後に最弱方向を引き上げる段階選択（カリキュラム）や穏やかなソフト下限の検証が示唆される。
+   - **進化王者の非回転不変性：** 全 9 進化王者が世界座標の物理結合相対位置 `inputs 6..13` から `24〜31` 本の有効辺を保持しており、90° 回転不変性は Part A（`0` 本）のみの実証である。
+   - **小標本（`n=3`）と因果スコープ：** `local_slow_orbit` の高い到達性能（`s0 50.0%`）は `world_slow_orbit` 対照を持たない観察結果であり、座標系の因果主張は `local_stage_warp` vs `world_stage_warp_control`（`n=3`、統計的有意差主張なし）に限定する。
+- **成果物と検証:** 証跡保全 `outputs\neat_local_frame_slice10_v1`、本番 `outputs\neat_local_frame_slice10_v2`（`part_a\`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, local_vs_world_comparison.png, best_local_warp.gif, best_local_warp_keyframe.png, best_local_orbit.gif, best_local_orbit_keyframe.png}`；全 PNG・121 フレーム GIF キーフレーム目視確認済み）。テスト検証：W1 ゴールデン `EXACT_MATCH`（`2.55x`）、全並列スイート `python scripts\run_pytest_parallel.py` **1,044/1,044 passed（0 failed, 0 skipped）**、および `all_iso_ok` 整合修正・追加テスト後の `tests\test_field_taxis_world.py`＋`tests\test_neat_local_frame_chase.py` **18/18 passed**（`simulation\` 無変更）。
+
+
 
 
 

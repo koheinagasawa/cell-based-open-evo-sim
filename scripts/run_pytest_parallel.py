@@ -49,6 +49,8 @@ FILE_SLOT_WEIGHTS: dict[str, int] = {
     "test_neat_adhesion_evolution.py": 2,
     "test_neat_taxis_evolution.py": 2,
     "test_neat_omnidirectional_taxis.py": 2,
+    "test_neat_long_horizon_chase.py": 2,
+    "test_neat_local_frame_chase.py": 2,
     "test_neat_interpreter_evolution.py": 2,
     "test_neat_bending_locomotion.py": 2,
 }
