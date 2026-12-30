@@ -29,18 +29,31 @@ def _triu_pairs(n: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def compute_repulsion_forces_arrays(
-    positions: np.ndarray, radii: np.ndarray, *, stiffness: float = 1.0
+    positions: np.ndarray,
+    radii: np.ndarray,
+    *,
+    stiffness: float = 1.0,
+    bonded_pairs: frozenset[tuple[int, int]] | None = None,
+    unbonded_out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return (N, D) soft-repulsion forces from pre-extracted position/radius arrays.
 
     Pairwise distances are scanned in vectorized upper-triangular order and
     accumulated in exact ascending (i, j) order so results are IEEE-754
-    bit-identical to the scalar reference loop.
+    bit-identical to the scalar reference loop. When ``unbonded_out`` is
+    provided, repulsion from pairs absent from ``bonded_pairs`` is accumulated
+    into ``unbonded_out`` in the same single pass without altering ``forces``.
     """
     n = int(positions.shape[0])
     if n == 0:
+        if unbonded_out is not None and unbonded_out.shape[0] != 0:
+            raise ValueError("unbonded_out row count must match positions")
         return np.empty((0, 0), dtype=float)
     dim = int(positions.shape[1])
+    if unbonded_out is not None and unbonded_out.shape != (n, dim):
+        raise ValueError(
+            f"unbonded_out shape {unbonded_out.shape} does not match ({n}, {dim})"
+        )
     forces = np.zeros((n, dim), dtype=float)
     if n < 2:
         return forces
@@ -72,6 +85,11 @@ def compute_repulsion_forces_arrays(
         f = (stiffness * overlap) * direction
         forces[i] += f
         forces[j] -= f
+        if unbonded_out is not None and (
+            bonded_pairs is None or (i, j) not in bonded_pairs
+        ):
+            unbonded_out[i] += f
+            unbonded_out[j] -= f
 
     return forces
 

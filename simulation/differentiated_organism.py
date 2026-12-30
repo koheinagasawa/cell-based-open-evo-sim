@@ -227,7 +227,7 @@ class DifferentiatedOrganismWorld(MinimalOrganismWorld):
 
     def _step_solver(self):
         return self.physics_solver.step(
-            self.cells,
+            self._physics_particles(),
             self._applied_commands,
             **self._physics_step_kwargs(),
         )

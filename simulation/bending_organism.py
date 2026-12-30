@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 from numbers import Integral, Real
 from typing import Literal
@@ -27,8 +27,70 @@ from simulation.physics.inertial import (
     AngularHinge,
     InertialPhysicsConfig,
     InertialPhysicsSolver,
+    Particle,
     PhysicalBond,
 )
+
+
+@dataclass
+class PassiveParticle:
+    """Non-living physical particle simulated alongside cells by InertialPhysicsSolver."""
+
+    id: str
+    position: np.ndarray
+    velocity: np.ndarray
+    radius: float = 0.45
+    mass: float = 1.0
+    stiffness: float = 30.0
+    max_strain: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id:
+            raise ValueError("PassiveParticle id must be a nonempty string")
+        for vec_name in ("position", "velocity"):
+            raw = getattr(self, vec_name)
+            if isinstance(raw, (str, bytes)):
+                raise ValueError(
+                    f"PassiveParticle {vec_name} must be a finite 2D real vector"
+                )
+            arr = np.asarray(raw)
+            if arr.shape != (2,) or arr.dtype.kind not in "iuf":
+                raise ValueError(
+                    f"PassiveParticle {vec_name} must be a finite 2D real vector"
+                )
+            if (
+                not isinstance(raw, np.ndarray)
+                and isinstance(raw, Sequence)
+                and any(isinstance(x, (bool, np.bool_)) for x in raw)
+            ):
+                raise ValueError(
+                    f"PassiveParticle {vec_name} must not contain boolean entries"
+                )
+            vec = np.array(arr, dtype=float, copy=True)
+            if not np.isfinite(vec).all():
+                raise ValueError(f"PassiveParticle {vec_name} must be finite")
+            setattr(self, vec_name, vec)
+        for scalar_name in ("radius", "mass", "stiffness"):
+            val = getattr(self, scalar_name)
+            if not isinstance(val, Real) or isinstance(val, (bool, np.bool_)):
+                raise ValueError(
+                    f"PassiveParticle {scalar_name} must be a finite positive real"
+                )
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise ValueError(
+                    f"PassiveParticle {scalar_name} must be a finite positive real"
+                )
+            setattr(self, scalar_name, fval)
+        ms = self.max_strain
+        if not isinstance(ms, Real) or isinstance(ms, (bool, np.bool_)):
+            raise ValueError(
+                "PassiveParticle max_strain must be a finite real in [0, 1)"
+            )
+        fms = float(ms)
+        if not math.isfinite(fms) or not (0.0 <= fms < 1.0):
+            raise ValueError("PassiveParticle max_strain must be in [0, 1)")
+        self.max_strain = fms
 
 
 @dataclass(frozen=True)
@@ -244,7 +306,7 @@ def _validate_2d_field_source(
 
 
 class BendingOrganismWorld(DifferentiatedOrganismWorld):
-    """18/21/22/24/25/28-input, 12-output organism world with conservative 3-cell AngularHinge actuation."""
+    """18..31-input, 12-output organism world with conservative 3-cell AngularHinge actuation."""
 
     _expected_io_shape = (18, 12)
 
@@ -275,6 +337,11 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         secondary_field_source: Sequence[float] | None = None,
         zero_secondary_field_inputs: bool = False,
         invert_secondary_field_gradient: bool = False,
+        tactile_sensing: bool = False,
+        tactile_force_scale: float = 2.0,
+        tactile_frame: Literal["world", "body_local"] = "world",
+        zero_tactile_inputs: bool = False,
+        invert_tactile_force: bool = False,
     ) -> None:
         if not isinstance(axial_only, bool):
             raise ValueError("axial_only must be a boolean")
@@ -287,6 +354,9 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             ("secondary_field_sensing", secondary_field_sensing),
             ("zero_secondary_field_inputs", zero_secondary_field_inputs),
             ("invert_secondary_field_gradient", invert_secondary_field_gradient),
+            ("tactile_sensing", tactile_sensing),
+            ("zero_tactile_inputs", zero_tactile_inputs),
+            ("invert_tactile_force", invert_tactile_force),
         ):
             if not isinstance(flag_val, bool):
                 raise ValueError(f"{flag_name} must be a boolean")
@@ -297,6 +367,28 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             raise ValueError("field_frame must be 'world' or 'body_local'")
         if field_frame != "world" and not field_sensing:
             raise ValueError("field_frame='body_local' requires field_sensing=True")
+        if not isinstance(tactile_frame, str) or tactile_frame not in (
+            "world",
+            "body_local",
+        ):
+            raise ValueError("tactile_frame must be 'world' or 'body_local'")
+        if tactile_frame != "world" and not tactile_sensing:
+            raise ValueError("tactile_frame='body_local' requires tactile_sensing=True")
+        if not isinstance(tactile_force_scale, Real) or isinstance(
+            tactile_force_scale, (bool, np.bool_)
+        ):
+            raise ValueError(
+                "tactile_force_scale must be a finite positive real number"
+            )
+        resolved_tactile_scale = float(tactile_force_scale)
+        if not math.isfinite(resolved_tactile_scale) or resolved_tactile_scale <= 0.0:
+            raise ValueError(
+                "tactile_force_scale must be a finite positive real number"
+            )
+        if zero_tactile_inputs and not tactile_sensing:
+            raise ValueError("zero_tactile_inputs requires tactile_sensing=True")
+        if invert_tactile_force and not tactile_sensing:
+            raise ValueError("invert_tactile_force requires tactile_sensing=True")
         if not isinstance(field_sigma, Real) or isinstance(field_sigma, bool):
             raise ValueError("field_sigma must be a finite positive real number")
         resolved_field_sigma = float(field_sigma)
@@ -363,10 +455,19 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self.secondary_field_sigma = resolved_secondary_sigma
         self.zero_secondary_field_inputs = zero_secondary_field_inputs
         self.invert_secondary_field_gradient = invert_secondary_field_gradient
+        self.tactile_sensing = tactile_sensing
+        self.tactile_force_scale = resolved_tactile_scale
+        self.tactile_frame = tactile_frame
+        self.zero_tactile_inputs = zero_tactile_inputs
+        self.invert_tactile_force = invert_tactile_force
         self._field_source: tuple[float, float] | None = None
         self._field_channel: FieldChannel | None = None
         self._secondary_field_source: tuple[float, float] | None = None
         self._secondary_field_channel: FieldChannel | None = None
+        self._passive_particles: list[PassiveParticle] = []
+        self._passive_bonds: frozenset[PhysicalBond] = frozenset()
+        self._last_unbonded_repulsion: dict[str, np.ndarray] = {}
+        self._interval_unbonded_sum: dict[str, np.ndarray] = {}
         if field_sensing or field_source is not None:
             self.set_field_source(field_source)
         if secondary_field_sensing or secondary_field_source is not None:
@@ -375,7 +476,8 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             18
             + (3 if field_sensing else 0)
             + (4 if bond_signaling else 0)
-            + (3 if secondary_field_sensing else 0),
+            + (3 if secondary_field_sensing else 0)
+            + (3 if tactile_sensing else 0),
             12,
         )
         self._adhesion_bonds: frozenset[PhysicalBond] = frozenset()
@@ -399,6 +501,88 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             homogeneous_mode=homogeneous_mode,
             physics_substeps_override=physics_substeps_override,
         )
+
+    def _physics_particles(self) -> Sequence[Particle]:
+        if not self._passive_particles:
+            return self.cells
+        return [*self.cells, *self._passive_particles]
+
+    def set_passive_objects(
+        self,
+        particles: Sequence[PassiveParticle],
+        bonds: Sequence[PhysicalBond] = (),
+    ) -> None:
+        """Atomically replace passive non-living particles and their internal bonds."""
+        if isinstance(particles, (str, bytes)) or not isinstance(particles, Sequence):
+            raise ValueError("particles must be a sequence of PassiveParticle")
+        if isinstance(bonds, (str, bytes)) or not isinstance(bonds, Sequence):
+            raise ValueError("bonds must be a sequence of PhysicalBond")
+        copied: list[PassiveParticle] = []
+        passive_ids: set[str] = set()
+        cell_ids = {c.id for c in self.cells}
+        for p in particles:
+            if not isinstance(p, PassiveParticle):
+                raise ValueError("particles must contain only PassiveParticle values")
+            if p.id in passive_ids:
+                raise ValueError(f"duplicate passive particle id: {p.id}")
+            if p.id in cell_ids:
+                raise ValueError(
+                    f"passive particle id collides with living cell id: {p.id}"
+                )
+            passive_ids.add(p.id)
+            copied.append(
+                replace(
+                    p,
+                    position=np.array(p.position, dtype=float, copy=True),
+                    velocity=np.array(p.velocity, dtype=float, copy=True),
+                )
+            )
+        if len(self.cells) + len(copied) > self.physics_solver.config.max_cells:
+            raise ValueError(
+                f"total particles ({len(self.cells) + len(copied)}) exceeds "
+                f"physics_solver.config.max_cells ({self.physics_solver.config.max_cells})"
+            )
+        passive_bonds_list: list[PhysicalBond] = []
+        seen_bonds: set[PhysicalBond] = set()
+        for b in bonds:
+            if not isinstance(b, PhysicalBond):
+                raise ValueError("bonds must contain only PhysicalBond values")
+            if b in seen_bonds:
+                raise ValueError(f"duplicate passive bond: {b}")
+            if b.first not in passive_ids or b.second not in passive_ids:
+                raise ValueError(
+                    f"passive bond must connect two passive particles: {b}"
+                )
+            seen_bonds.add(b)
+            passive_bonds_list.append(b)
+
+        cell_bonds = tuple(
+            b for b in self.physics_solver.bonds if b not in self._passive_bonds
+        )
+        new_solver = self._build_physics_solver(
+            (*cell_bonds, *passive_bonds_list),
+            hinges=self.physics_solver.hinges,
+        )
+        # Validate full particle/bond state atomically before mutating world attributes.
+        new_solver.inspect([*self.cells, *copied])
+        self._passive_particles = copied
+        self._passive_bonds = frozenset(passive_bonds_list)
+        self.physics_solver = new_solver
+        self._last_unbonded_repulsion = {}
+        self._interval_unbonded_sum = {}
+
+    def physics_property_maps(
+        self,
+    ) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+        stiff_map, strain_map = super().physics_property_maps()
+        if not self._passive_particles:
+            return stiff_map, strain_map
+        out_stiff = {} if stiff_map is None else dict(stiff_map)
+        out_strain = {} if strain_map is None else dict(strain_map)
+        for p in self._passive_particles:
+            out_stiff[p.id] = p.stiffness
+            out_strain[p.id] = p.max_strain
+        return out_stiff, out_strain
 
     def set_field_source(self, position: Sequence[float] | None) -> None:
         if not self.field_sensing:
@@ -435,6 +619,25 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self._secondary_field_source = coords
         self._secondary_field_channel = channel
 
+    @staticmethod
+    def _project_body_local(
+        cell: Cell,
+        ordered_neighbors: Sequence[Cell],
+        vx: float,
+        vy: float,
+    ) -> tuple[float, float]:
+        if not ordered_neighbors:
+            return 0.0, 0.0
+        other0 = ordered_neighbors[0]
+        dx = float(other0.position[0] - cell.position[0])
+        dy = float(other0.position[1] - cell.position[1])
+        length = math.hypot(dx, dy)
+        if length <= 1e-12:
+            return 0.0, 0.0
+        ex = dx / length
+        ey = dy / length
+        return vx * ex + vy * ey, -vx * ey + vy * ex
+
     def _sample_field_vector(
         self,
         cell: Cell,
@@ -453,29 +656,50 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         if invert_gradient:
             gx, gy = -gx, -gy
         if self.field_frame == "body_local":
-            if not ordered_neighbors:
-                gx, gy = 0.0, 0.0
-            else:
-                other0 = ordered_neighbors[0]
-                dx = float(other0.position[0] - cell.position[0])
-                dy = float(other0.position[1] - cell.position[1])
-                length = math.hypot(dx, dy)
-                if length <= 1e-12:
-                    gx, gy = 0.0, 0.0
-                else:
-                    ex = dx / length
-                    ey = dy / length
-                    gx, gy = gx * ex + gy * ey, -gx * ey + gy * ex
+            gx, gy = self._project_body_local(cell, ordered_neighbors, gx, gy)
         return np.array([float(val), gx, gy], dtype=float)
 
+    def _sample_tactile_vector(
+        self,
+        cell: Cell,
+        ordered_neighbors: Sequence[Cell],
+    ) -> np.ndarray:
+        if self.zero_tactile_inputs:
+            return np.zeros(3, dtype=float)
+        vec = self._last_unbonded_repulsion.get(cell.id)
+        if vec is None:
+            return np.zeros(3, dtype=float)
+        fx = float(vec[0])
+        fy = float(vec[1])
+        mag = math.hypot(fx, fy)
+        if self.tactile_frame == "body_local":
+            f0, f1 = self._project_body_local(cell, ordered_neighbors, fx, fy)
+        else:
+            f0, f1 = fx, fy
+        if self.invert_tactile_force:
+            f0, f1 = -f0, -f1
+        scale = self.tactile_force_scale
+        return np.array(
+            [math.tanh(mag / scale), math.tanh(f0 / scale), math.tanh(f1 / scale)],
+            dtype=float,
+        )
+
     def inputs_for(self, cell_id: str) -> np.ndarray:
-        if not self.field_sensing and not self.bond_signaling:
+        if (
+            not self.field_sensing
+            and not self.bond_signaling
+            and not self.tactile_sensing
+        ):
             return super().inputs_for(cell_id)
         base, ordered_neighbors = self._base_inputs_and_neighbors(cell_id)
         parts: list[np.ndarray] = [base]
         cell = (
             next(c for c in self.cells if c.id == cell_id)
-            if (self.field_sensing or self.secondary_field_sensing)
+            if (
+                self.field_sensing
+                or self.secondary_field_sensing
+                or self.tactile_sensing
+            )
             else None
         )
         if self.field_sensing:
@@ -509,6 +733,9 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                     invert_gradient=self.invert_secondary_field_gradient,
                 )
             )
+        if self.tactile_sensing:
+            assert cell is not None
+            parts.append(self._sample_tactile_vector(cell, ordered_neighbors))
         return np.concatenate(parts)
 
     def _is_adhesion_bond(self, bond: PhysicalBond) -> bool:
@@ -627,9 +854,14 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                 self._cached_bend_k_map = None
                 self._cached_bend_ang_map = None
 
+    def _prepare_physics_interval(self) -> None:
+        if not self._commands_ready:
+            self._interval_unbonded_sum = {}
+        super()._prepare_physics_interval()
+
     def _physics_step_kwargs(self) -> dict[str, object]:
         has_hinges = bool(self.physics_solver.hinges)
-        return {
+        kwargs: dict[str, object] = {
             "external_forces": self._external_forces or None,
             "cell_stiffness": self._cached_stiff_map,
             "cell_max_strain": self._cached_strain_map,
@@ -637,6 +869,19 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             "cell_bend_stiffness": self._cached_bend_k_map if has_hinges else None,
             "cell_max_bend_angle": self._cached_bend_ang_map if has_hinges else None,
         }
+        if self.tactile_sensing:
+            kwargs["unbonded_force_sum"] = self._interval_unbonded_sum
+        return kwargs
+
+    def _commit_interval_tactile(self) -> None:
+        if self.tactile_sensing:
+            inv_sub = float(self.physics_substeps)
+            self._last_unbonded_repulsion = {
+                cid: (vec / inv_sub).copy()
+                for cid, vec in self._interval_unbonded_sum.items()
+            }
+        else:
+            self._last_unbonded_repulsion = {}
 
     def _step_physics(self):
         self._prepare_bend_interval()
@@ -644,7 +889,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
 
     def _step_solver(self):
         return self.physics_solver.step(
-            self.cells,
+            self._physics_particles(),
             self._applied_commands,
             **self._physics_step_kwargs(),
         )
@@ -653,6 +898,7 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         if not self._can_batch_physics():
             for _ in range(self.physics_substeps):
                 self._step_physics()
+            self._commit_interval_tactile()
             return
         self._fast_physics_intervals += 1
         # Preserve HEAD substep-0 order: bend preparation runs before deadline check.
@@ -661,22 +907,36 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self._check_deadline()
         self._prepare_physics_interval()
         self.physics_solver.step_many(
-            self.cells,
+            self._physics_particles(),
             self._applied_commands,
             substeps=self.physics_substeps,
             on_substep_check=self._check_deadline,
             on_substep_done=self._record_physics_substep,
             **self._physics_step_kwargs(),
         )
+        self._commit_interval_tactile()
 
     def snapshot(self) -> dict:
         snap = super().snapshot()
+        if self._passive_bonds:
+            snap["bonds"] = [
+                [b.first, b.second]
+                for b in sorted(
+                    self.physics_solver.bonds, key=lambda b: (b.first, b.second)
+                )
+                if b not in self._passive_bonds
+            ]
         by_id = {c.id: c for c in self.cells}
         for cell_rec in snap["cells"]:
             cid = str(cell_rec["id"])
             c_obj = by_id[cid]
             cell_rec["requested_bend"] = float(c_obj.output_slots.get("bend", 0.0))
             cell_rec["applied_bend"] = float(self._applied_bend_commands.get(cid, 0.0))
+            if self.tactile_sensing:
+                f_vec = self._last_unbonded_repulsion.get(cid)
+                cell_rec["unbonded_repulsion_force"] = (
+                    [0.0, 0.0] if f_vec is None else f_vec.tolist()
+                )
         snap["hinges"] = [
             [h.first, h.pivot, h.second, float(h.rest_angle)]
             for h in self.physics_solver.hinges
@@ -716,6 +976,29 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                 snap["invert_secondary_field_gradient"] = (
                     self.invert_secondary_field_gradient
                 )
+        if self.tactile_sensing:
+            snap["tactile_sensing"] = True
+            snap["tactile_force_scale"] = self.tactile_force_scale
+            snap["tactile_frame"] = self.tactile_frame
+            snap["zero_tactile_inputs"] = self.zero_tactile_inputs
+            snap["invert_tactile_force"] = self.invert_tactile_force
+        if self._passive_particles:
+            snap["passive_particles"] = [
+                {
+                    "id": p.id,
+                    "position": p.position.tolist(),
+                    "velocity": p.velocity.tolist(),
+                    "radius": float(p.radius),
+                    "mass": float(p.mass),
+                    "stiffness": float(p.stiffness),
+                    "max_strain": float(p.max_strain),
+                }
+                for p in sorted(self._passive_particles, key=lambda p: p.id)
+            ]
+            snap["passive_bonds"] = [
+                [b.first, b.second]
+                for b in sorted(self._passive_bonds, key=lambda b: (b.first, b.second))
+            ]
         return snap
 
 

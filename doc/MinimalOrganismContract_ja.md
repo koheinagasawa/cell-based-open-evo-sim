@@ -1606,7 +1606,7 @@ python -m experiments.body_observation.disturbance --command-replay --out output
 
 **承認済みの課題:** 最初の評価・選択は、引張外乱に対する変形の小ささを対象とする。
 既存の外力・観測・保存処理を再利用できるため、受動物体を押して動かす課題より先に扱う。
-受動物体との接触課題は今回へ追加せず、別の環境結果が必要になった段階で再検討する。
+受動物体との接触課題は今回へ追加せず、別の環境結果が必要になった段階で再検討する（注：この P3-02 初回契約での先送り判断は、後の戦略 D 孤立アリーナ先行検証トラック **スライス 12** にて opt-in の `PassiveParticle` および局所触覚反発力センシングとして正式導入・検証され、後段の[スライス 12 契約](#戦略-d-孤立アリーナ先行検証トラック-スライス-12-局所触覚反発力センシングと-2d-出生時接着による受動物体捕獲運搬)へ置き換えられた。P3-02 自体の引張外乱契約はそのまま維持する）。
 
 これは外部 evaluator に与える選択圧であり、自律的な生存・生殖や暗黙の選択ではない。
 変形が小さい結果は、基礎収縮や身体配置によっても生じうるため、
@@ -3551,6 +3551,93 @@ python -m experiments.body_observation.neat_dual_field_detour --production --wor
    - **1D 対蹠訓練における `world` vs `body_local` 差と回転不変性スコープ：** 本実験の訓練方向は `0°/180°` の 1 軸対蹠のみであったため、世界座標 `gx` の符号を直接利用できる `dual_field_world_control` が 3/3 seed で高い訓練得点（`+0.800 vs +0.418`）を出した一方、`dual_field_local` は全 3 seed で高い逃避応答（`+0.544 vs +0.355`）と高い直交 Food 汎化（`+0.248 vs +0.037`）を示した。また全 9 進化王者が `inputs 6..13` から `23〜29` 辺を保持しており、90° 回転不変性の証明は Part A（`0` 辺）のみに厳密限定される。
    - **可視化メモ：** `part_a_dual_field_mechanism.png` の左パネル（訓練 4 エピソード）は全 4 軌道が `y ≈ 0` 上に重なるため等倍アスペクトで縦幅が圧縮表示されている（実挙動の視認は 4 パネル `part_a_detour_keyframe.png` / `part_a_detour.gif` を参照）。
 - **成果物と検証:** `outputs\neat_dual_field_slice11_v1`（`part_a\{part_a_summary.json, part_a_dual_field_mechanism.png, part_a_detour.gif, part_a_detour_keyframe.png}`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, dual_field_comparison.png, best_dual_field.gif, best_dual_field_keyframe.png}`；全 PNG・101 フレーム 4 パネル GIF キーフレーム目視確認済み）。テスト検証：W1 ゴールデン `EXACT_MATCH`、全並列スイート `python scripts\run_pytest_parallel.py` **1,053/1,053 passed（0 failed, 0 skipped, `test_neat_dual_field_detour.py` `174.97s << 600s`）**。
+
+## 戦略 D 孤立アリーナ先行検証トラック スライス 12: 局所触覚反発力センシングと 2D 出生時接着による受動物体捕獲・運搬
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 12（**Option A：局所非結合ソフト反発力 $\mathbf{F}_{\text{rep}}$ 触覚センシング＋2D 出生時局所接着による受動 3 粒子物体捕獲・運搬**；P3-02 での受動物体接触課題の先送りを正式更新；後続順は **`Slice 13 = Option D（触覚×場 障害物迂回）→ Slice 14+ = 生態系トラック 2D 接着還流`**）
+
+**状態:** 承認済み（Slice 12 Plan v2.1）・実装済み・W1 ホットパス編集前後ダイジェスト `EXACT_MATCH`（`320.22ms -> 322.60ms`, `2.56x`, `_fast_physics_intervals=[200]`）・全並列スイート **1,069/1,069 passed（0 failed, 0 skipped）**・Early Part A Gate **12/12 全項目通過**（60 ゲノム Gen-0 分布＋16 細胞接着体壁時計 3× 余裕検証込み）・`outputs\neat_tactile_carry_slice12_v1` にて運用専用 Pilot **7/7 全通過** → 無編集・無コミットで本番残余 6 試行（計 **9/9 完走**・`4,680` 候補 rollout・訓練非適格 `1/4,680`・9/9 王者独立リプレイ完全一致・全 PNG / 4 パネル GIF キーフレーム目視確認済み）（外部選択下の孤立アリーナ検証であり、自律生殖・共有生態系・OEE の証拠ではない）
+
+### 設計契約・コア変更・28 入力配置と単一所有契約
+
+- **完全 opt-in の最小コア拡張（既定 OFF 時 W1–W4 および既存 1,053 テスト IEEE-754 ビット一致）：**
+  - `simulation\physics\repulsion.py`: `compute_repulsion_forces_arrays(..., bonded_pairs=None, unbonded_out=None)` を単一走査のまま拡張し、`unbonded_out` 指定時は非結合ペアのみの反発力を別配列へ蓄積する（`forces` の浮動小数点加算順を一切変更せず、`bonded_pairs` のみの重複では `unbonded_out` が厳密 `0.0` を保つ）。
+  - `simulation\physics\inertial.py`: ソルバー自体は `last_*` 状態を持たず（World 単一所有）、`step()` / `step_many()` へ opt-in `unbonded_force_sum: dict[str, np.ndarray] | None = None` を追加。各 substep ごとに新規 `sub_unbonded` バッファへ集計して検証完了（`_inspect_fast("after")` 成功）後にのみ `unbonded_acc += sub_unbonded` することで、2 点以上の同時接触下でも `step_many` と非バッチ `step()` の IEEE-754 ビット一致および失敗時の原子性を保証する。
+  - `simulation\minimal_organism.py`・`simulation\differentiated_organism.py`: `_physics_particles()` を導入し、`_validate_body` 末尾の `physics_solver.inspect`・`_step_solver`・`_step_physics_interval`・`_finish_birth`（`birth_overlap` 判定と候補検証）・`PhysicsFailure` の `physics_state_ids` で使用（Cell 固有検証ループは `self.cells` のまま維持）。`reserve_birth()` では従来の `world.max_cells` 制限に加えて `len(self._physics_particles()) + len(self.pending_births) >= self.physics_solver.config.max_cells` のソルバー容量ガードを追加した。
+  - `simulation\bending_organism.py`:
+    - `PassiveParticle`（`id, position, velocity, radius=0.45, mass=1.0, stiffness=30.0, max_strain=0.0`、厳格検証＋配列ディープコピー）と原子的 `set_passive_objects(particles, bonds=())`（`AngularHinge`・`_adhesion_bonds`・`max_bond_degree` を保持し、無効・重複・Cell 結合は例外で原子的拒否）を追加。
+    - `physics_property_maps()` は受動粒子不在時に親の `(None, None)` をそのまま返し、受動粒子存在時は受動粒子のみをマップへ追記することで、Cell 側結合が常に `config.spring_stiffness` / `config.max_strain` を維持するようにした。
+    - opt-in 触覚引数（`tactile_sensing=False`, `tactile_force_scale=2.0`, `tactile_frame="world"|"body_local"`, `zero_tactile_inputs=False`, `invert_tactile_force=False`）を追加し、入力レイアウトは常に末尾配置（Slice 12 構成 `field=True, signaling=True, secondary=False, tactile=True` では **`base[0..17] -> field_A[18..20] -> bond_signals[21..24] -> tactile[25..27]`** の 28 入力；対象 ID や種別タグは一切露出せず、純粋な局所非結合反発力 `[tanh(|F|/s), tanh(f0/s), tanh(f1/s)]` のみ）。`_project_body_local` を場・触覚で共有し、0 近傍／縮退結合の `body_local` は方向のみ `(0, 0)`・大きさ `tanh(|F|/s)` を保持、`invert_tactile_force` は方向 `(f0, f1)` のみ反転する。
+    - `_step_physics_interval()` のバッチ／非バッチ両経路末尾で `_finish_birth` より前に `_commit_interval_tactile()` を実行するため、同一区間で接触と出芽が同時発生しても親細胞の触覚力が保持され、新生細胞は `[0, 0, 0]` を既定値とする。
+    - `snapshot()` は `snap["bonds"]` から受動結合を除外し、`tactile_sensing=False` かつ受動粒子なし時は編集前 HEAD `18df643`（25 入力 `body_local`: `e58d1ae1...`、28 入力 `secondary_field`: `e5db61c9...`、2D `AdhesionConfig(1.25, 4)`: `cc4642fe...`）と 100% ビット一致する。
+- **訓練契約（`935` 制御区間/候補 = `55 + 4×220`）と 3 条件：**
+  - `_TactileCarryArenaWorld(BendingOrganismWorld)` は物理フックを上書きせず `_can_batch_physics() == True` を維持し、発生・成体クローン双方で `world.max_cells=16` と `physics_config.max_cells=32` を明示分離した。形態指標は受動物体配置前の `snap55["bonds"]` / `snap55["adhesion_bonds"]` のみから算出する。
+  - `t=0..35` 成長・`35..55` 整定後、4 訓練エピソード（`ep0_east_left [0°, +0.80]`, `ep1_east_right [0°, -0.80]`, `ep2_west_left [180°, +0.80]`, `ep3_west_right [180°, -0.80]`、`T=220`、Goal Field A `R_goal=12.0, σ_A=10.0`）で 3 粒子正三角形受動物体（`r=0.45, m=1.0, k=30.0, max_strain=0.0, d_side=0.90, R_tri≈0.9696`, 前方 `clearance=0.25`・側方 `±0.80` で全形態 `g_0 >= 0.25` を保証）を配置する。
+  - 適応度（純粋環境結果のみ、形態・接着・接触数ボーナスなし）：`carry_progress = Σ_t (I[g_min(t+1) <= 0.60] * max(ds_t, 0) + min(ds_t, 0))`、`approach_term = 0.15 * max(0, 1 - max(min_t g_min(t), 0) / g_0)`、`ep_score = approach_term + carry_progress`、訓練得点＝4 エピソード平均（`carry_progress` と `approach_term` を分離記録し、Part A/B 全分類閾値は `approach_term` を除いた純 `carry_progress` のみで判定）。
+  - **3 条件 × 3 seed（`0, 1, 2`）＝9 試行（`pop=20, gen=25, selected_parents=6, homogeneous_mode=True, field_frame="body_local", tactile_frame="body_local"`、seed 別の初期集団 100% 共有）：**
+    1. `tactile_adhesion`（`AdhesionConfig(1.25, 4)`, `zero_tactile_inputs=False`）
+    2. `no_tactile_adhesion`（`AdhesionConfig(1.25, 4)`, `zero_tactile_inputs=True`；触覚因果対照）
+    3. `tactile_tree`（`adhesion_config=None`, `zero_tactile_inputs=False`；2D 接着因果対照）
+- **15 腕統一王者バッテリーと厳格分類器（純 `carry_progress` 基準）：**
+  - (1) `train_carry_4ep`, (2) `heldout_ortho_carry_4ep` (`90/270° ±0.80`), (3) `heldout_wide_offset_4ep` (`0/180° ±1.00`), (4) `heldout_heavy_obj_2ep` (`0/180° +0.80, m=1.5`), (5) `tactile_ablated`, (6) `tactile_inverted`, (7) `field_ablated`, (8) `both_senses_ablated`, (9) `signaling_ablated`, (10) `no_object_free_swim`, (11) `adult_frozen_drive`, (12) `adult_axial_only`, (13) `adult_adhesion_removed`（接着結合 0 本時は `skipped_no_adhesion`）, (14) `dev_default_interpreter`, (15) `train_adult_iso`（全系重心変位 $\le 10^{-12}$）。
+  - 分類ラベル：`tactile_guided_carrier`（`train_carry_mean >= 0.40`, `min >= 0.15`, `live - tac_abl >= 0.15` かつ `>= +20%`, `live - tac_inv >= 0.15`, `heldout_ortho >= 0.15`, `frozen_drive <= 1e-9`, `train_adult_iso` 適格＆$\le 10^{-12}$）> `tactile_responsive_pusher`（`mean >= 0.30` かつ [`live - abl >= 0.10` または `live - inv >= 0.15`]）> `blind_or_field_only_pusher`（`mean >= 0.25`、触覚因果利得なし）> `non_carrier`。
+
+### Early Part A Gate 実測結果（12/12 全項目通過、`outputs\neat_tactile_carry_slice12_v1\part_a`）
+
+| Part A チェック項目（純 28 入力 `_part_a_tactile_carry_cppn()`, `inputs 6..13` 辺 `0`） | 合格基準 | 実測結果（`part_a\part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| 形態・配線制約 | `inputs 6..13` 辺 `0` | **対称 11 細胞・9 ヒンジ・`relpos_edges = 0`** | 通過 |
+| 純 `carry_progress`（4 訓練エピソード） | `mean >= 0.65`, `min >= 0.50`, 全 4 ep 接触 `> 0` | **`mean = +0.7619`, `min = +0.7253`**（`+0.807, +0.725, +0.775, +0.740`、接触 `68/55/52/56`） | 通過 |
+| 触覚因果分離（`ablated / inverted`） | `live - abl >= 0.25`, `live - inv >= 0.40` | **`abl = +0.3542 (Δ = +0.4077, +115%)`**, **`inv = +0.1012 (Δ = +0.6607)`** | 通過 |
+| **90° 物理回転不変性（Part A 厳密限定）** | `tactile_frame="body_local" <= 1e-6`, `world >= 0.15` | **`body_local max |diff| = 9.95e-10`**, **`world max |diff| = 0.5313`** | 通過 |
+| 等方粘性全系運動量保存（通常・強制接触） | 適格＆全系 COM 変位 $\le 10^{-12}$ | **通常 `6.12e-15`（接触 7 回）**, **強制接触 `6.96e-15`（接触 4 回）** | 通過 |
+| 2D 接着 Part A 体（`AdhesionConfig(1.25, 4)`） | 接着・閉路あり、触覚記録 `> 0`、正の運搬 | **11 細胞・3 接着結合・3 三角形（`triangulated_truss`）、`carry = +0.1813`（全 4 ep `+0.131..+0.264`）、`tac_nz = 86`** | 通過 |
+| 16 細胞接着体＋3 受動粒子ベンチマーク＆fast-path | `prefix==55, eps==[220]*4`、`pess_3x <= 7200s` | **`16c/10adh`, `55/[220]*4`, `2.437s/cand` → `pess_3x = 5,702.3s <= 7,200.0s`** | 通過 |
+| Gen-0 60 ゲノム分布（`clr=0.25, off=±0.80`） | 記述記録 | **60/60 適格・非適格 0・物体接触 `0/60`・正の `approach_term` `18/60`（平均 `0.0045` / 最大 `0.0591`）・正の `carry` `0/60`** | 記録済 |
+
+### Stage-0 パイロット（7/7 通過）と Part B 9 試行結果（`outputs\neat_tactile_carry_slice12_v1`）
+
+- **再現コマンド（新規出力先を指定、`--part-a` → `--pilot` → `--production` 間で無編集・無コミット）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_tactile_carry --part-a --run-root outputs\neat_tactile_carry_slice12_new
+python -m experiments.body_observation.neat_tactile_carry --pilot --workers 3 --run-root outputs\neat_tactile_carry_slice12_new
+python -m experiments.body_observation.neat_tactile_carry --production --workers 3 --run-root outputs\neat_tactile_carry_slice12_new
+```
+
+- **運用専用 Pilot および本番完全性：** Pilot（`pilot_gate.json`, 3 試行 `1,178.6〜1,205.2s`, 悲観 3× `5,423.4s <= 7,200.0s`, `pilot_compare=65.56s`, 34 ファイル SHA-256 記録）が 7/7 運用ゲート全通過後、無編集・無コミットのまま `--production --workers 3` を完走した。全 **9/9 試行**（`pilot 1,206.45s`＋`prod 2,573.71s`＝計 **`3,780.16s`［63.00 分］**、単一統一解析＋9 リプレイ＋PNG/4 パネル GIF `426.51s`、`4,680` rollout 中訓練非適格わずか **`1` 件**、タイムアウト `0`、共通非等方 14 バッテリー腕物理失敗 **`0`**、`train_adult_iso` 適格 31/36 エピソードすべて $\le 7.67\times 10^{-15}$［7/9 王者 4/4 適格、残り 2 件は `tactile_adhesion s1` 3/4 適格・`tactile_tree s1` 0/4 無減衰共振］、**全 9/9 王者独立リプレイ完全一致**）を確認した。
+
+| 条件（3 seed 平均；28 入力統一） | 訓練 `carry` (`mean / min`) | `approach` (`<=0.15`) | 触覚因果（`abl / inv / d_abl / d_inv`） | ホールドアウト (`ortho / wide / heavy`) | 把持・形態（`grip / encl / cells / adh`） | 要約ラベル内訳 |
+|---|---:|---:|---:|---:|---:|---|
+| `tactile_adhesion`（2D 接着＋触覚） | `+0.1897` / `-0.0130` | `0.1266` | `+0.1885 / +0.1923` (`+0.001 / -0.003`) | `0.000 / +0.159 /` **`+0.367`** | **`0.166 / 18.4°`** / `11.7c` / `0.33 adh` | `non_carrier: 3` |
+| `no_tactile_adhesion`（2D 接着・触覚遮断） | `+0.1092` / **`+0.0230`** | `0.1276` | `+0.1092 / +0.1092` (`0.000 / 0.000`) | `0.000 / +0.085 / +0.134` | `0.099 / 6.5°` / `12.0c` / **`2.00 adh`** | `non_carrier: 3` |
+| `tactile_tree`（木構造＋触覚） | **`+0.2194`** / `+0.0061` | **`0.1424`** | `+0.2173 / +0.2139` (`+0.002 / +0.005`) | `0.000 /` **`+0.194`** `/ +0.307` | `0.145 / 15.2°` / `9.7c` / `0.00 adh` | **`blind_or_field_only_pusher: 1`**, `non_carrier: 2` |
+
+| seed 対照（2 つの 1 因子比較） | `tactile_adhesion − no_tactile_adhesion` (`Δcarry / Δgrip / Δencl`) | `tactile_adhesion − tactile_tree` (`Δcarry / Δgrip / Δencl`) |
+|---:|---|---|
+| 0 | **`+0.0119`** / `+0.058` / `+17.2°` | **`+0.1250`** / `+0.225` / `+18.8°` |
+| 1 | **`+0.1713`** / `+0.232` / `+20.0°` | `-0.2447` / `-0.101` / `-10.3°` |
+| 2 | **`+0.0584`** / `-0.089` / `-1.3°` | **`+0.0305`** / `-0.059` / `+1.0°` |
+| **3 seed 平均** | **`+0.0805` (3/3)** / `+0.067` / `+11.9°` | `-0.0297` (2/3) / `+0.022` / `+3.2°` |
+
+| seed | `tactile_adhesion` 王者 | `no_tactile_adhesion` 王者 | `tactile_tree` 王者 |
+|---:|---|---|---|
+| 0 | `g24:i16` (12c 0adh 10h, `rel=28, tac=10`): `carry=+0.223 [+0.825,+0.067,0,0]`, `d_abl=+0.001`, `f_abl=0.0`, `heavy=+0.411`, `froz=0.0`, `iso=7.7e-15` | `g24:i11` (10c **1adh** 7h, `rel=31`): `carry=+0.211 [+0.563,+0.129,+0.082,+0.069]`（全 4 ep 正）, `adh_rm=+0.207`, `f_abl=0.0`, `froz=0.0`, `iso=4.4e-15` | `g25:i7` (7c 0adh 5h, `rel=30, tac=10`): `carry=+0.098 [+0.101,+0.108,0,+0.183]`, `d_abl=-0.002`, `f_abl=0.0`, `froz=0.0`, `iso=4.8e-15` |
+| 1 | **`g23:i18` (12c 1adh 9h, 接着 GIF 選出)**: `carry=+0.229 [+0.954,-0.039,0,0]`, `d_abl=-0.001`, `f_abl=0.0`, `adh_rm=+0.217`, `heavy=+0.482`, `grip=0.23`, `froz=0.0`, `iso=3/4 (4.5e-15)` | `g2:i18` (14c **5adh** 12h): `carry=+0.058 [+0.019,+0.211,0,0]`, `adh_rm=+0.132`（5 接着除去で向上）, `froz=0.0`, `iso=5.6e-15` | **`g24:i16` (12c 0adh 10h, 総合 GIF 選出, `blind_or_field_only_pusher`)**: **`carry=+0.474 [+1.368,+0.018,+0.072,+0.435]`**, `d_abl=+0.008`, `d_inv=+0.017`, `heavy=+0.719`, `f_abl=+0.401`, **`froz=+0.260`**（弾性戻し検出）, `iso=0/4` |
+| 2 | `g17:i0` (11c 0adh 9h, `rel=26, tac=14`): `carry=+0.117 [+0.285,0,+0.116,+0.068]`, `d_abl=+0.003`, `f_abl=+0.010`, `froz=0.0`, `iso=2.6e-15` | `g18:i18` (12c 0adh 10h): `carry=+0.059 [0,0,+0.133,+0.102]`, `froz=0.0`, `iso=3.7e-15` | `g24:i4` (10c 0adh 8h, `rel=24, tac=14`): `carry=+0.087 [+0.128,0,+0.179,+0.040]`, `d_abl=0.0`, `f_abl=0.0`, `froz=0.0`, `iso=2.8e-15` |
+
+### 観察・解釈の分離と限界（Caveats）
+
+1. **確証された観察事実：**
+   - **機構実証（Part A）と 25 世代進化（Part B）の明確な分離：** Part A では純 28 入力 `body_local` CPPN（`inputs 6..13` 辺 `0`）が 4 訓練エピソードすべてで安定した触覚誘導運搬（`live=+0.762 [min +0.725]` vs `abl=+0.354 [Δ=+0.408]` vs `inv=+0.101 [Δ=+0.661]`、90° 回転不変性 `9.95e-10` vs `world 0.5313`、全系運動量保存 `6.12e-15`）および 2D 接着体（3 接着三角形、`carry=+0.181`）を実証した。一方、Part B（25 世代・集団 20・3 seed）の進化王者 9 件は **`tactile_guided_carrier` 0/9・`tactile_responsive_pusher` 0/9・`blind_or_field_only_pusher` 1/9・`non_carrier` 8/9** となり、全 9 王者で個体内の触覚遮断・反転による因果利得はほぼゼロ（`d_abl ∈ [-0.002, +0.008]`, `d_inv ∈ [-0.008, +0.017]`）だった。
+   - **単一エピソードでの強力な物体押しと、遮断バッテリーによる厳密な機序切り分け：** `tactile_adhesion s1 g23:i18`（オレンジ破線の 1 接着三角形を基部に持つ 12 細胞屈曲体）および `tactile_adhesion s0 g24:i16` は、凍結駆動 `0.0`・場遮断 `0.000` の純粋な場駆動アクチュエーションで East `+0.80` の 3 粒子三角形をそれぞれ **`+0.954`・`+0.825` 細胞径** 押し運び、高質量ホールドアウト（`m=1.5`）にも `+0.482`・`+0.411` で転移した。一方、総合最大運搬の `tactile_tree s1 g24:i16`（`+0.474`, `ep0=+1.368`）は `field_ablated=+0.401`・`adult_frozen_drive=+0.260` を示し、15 腕バッテリーにより「`t=55` 時点の残留曲げ歪みによる受動弾性戻し＋盲目振動スイング」であることが定量分離された。
+   - **条件間平均差と個体内因果遮断の乖離（重要教訓）：** `tactile_adhesion` は `no_tactile_adhesion` を 3/3 全 seed で上回った（平均 `+0.190 vs +0.109`, `Δ=+0.0805`）が、個体内 `tactile_ablated`・`tactile_inverted` により評価時の閉ループ触覚制御は 0 であることが証明された（探索初期の接触摂動による系統分岐・小標本 `n=3` 分散に留まる）。また 2D 接着結合は `3/6` 接着条件王者で自発形成された（`1, 1, 5` 本）が、単一接着結合除去の影響は小さく（`-0.012 / -0.004`）、5 本過剰接着（`no_tactile_adhesion s1`）はむしろ除去で運搬が `+0.058 -> +0.132` へ改善した。
+2. **解釈・仮説と限界（次期設計への示唆）：**
+   - **なぜ 25 世代で閉ループ触覚誘導が定着しなかったか（仮説）：** (1) Gen-0 60 ゲノムで物体接触が `0/60`（`approach_term > 0` が `18/60`）であり、25 世代の大半がまず Goal Field A による接近・一方向スイング獲得に費やされた、(2) `mean(4 eps)` 適応度では片側 1 エピソードだけを大きく押す（`+0.83〜+1.37`）盲目・場単独戦略が局所最適になりやすい、(3) 受動三角形の内部 3 結合にも `bond_normal_drag=6.0` が掛かり実効等方並進抗力 `~9.6` が高いため、小さな接触からの即時報酬勾配が急峻でない、(4) 進化的 90° 回転汎化は全 9 王者 `0.000` かつ `inputs 6..13` から `24〜31` 辺を保持している（90° 回転不変性は Part A 限定）。
+   - **次段（Slice 13 = Option D 触覚×場 障害物迂回）での教訓：** 既に場走性で前進する個体が**必然的に接触する正面障害物**（避けなければ進めない配置）は、Gen-0〜初期世代から高頻度で非ゼロ $\mathbf{F}_{\text{rep}}$ を生むため、触覚フィードバックの直接選択圧を検証する次段課題として本スライスの知見と整合する。
+- **成果物と検証:** `outputs\neat_tactile_carry_slice12_v1`（`pre_edit_w1_baseline.json`, `post_edit_w1.json`, `part_a\{part_a_summary.json, part_a_tactile_carry_mechanism.png, part_a_tactile_carry.gif, part_a_tactile_carry_keyframe.png}`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, status.json, tactile_carry_comparison.png, best_tactile_carry.gif, best_tactile_carry_keyframe.png, best_adhesion_carry.gif, best_adhesion_carry_keyframe.png}`；全 PNG・4 パネル GIF キーフレーム目視確認済み）。テスト検証：変更前後 W1 ダイジェスト `EXACT_MATCH`、全並列スイート `python scripts\run_pytest_parallel.py` **1,069/1,069 passed（0 failed, 0 skipped, `test_neat_tactile_carry.py` `127.46s << 600s`）**。
+
 
 
 

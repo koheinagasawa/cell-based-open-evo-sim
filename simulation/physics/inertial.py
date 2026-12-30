@@ -526,6 +526,7 @@ class InertialPhysicsSolver:
         bend_commands: Mapping[str, float] | None = None,
         cell_bend_stiffness: Mapping[str, float] | None = None,
         cell_max_bend_angle: Mapping[str, float] | None = None,
+        unbonded_force_sum: dict[str, np.ndarray] | None = None,
     ) -> PhysicsDiagnostics:
         return self.step_many(
             particles,
@@ -537,6 +538,7 @@ class InertialPhysicsSolver:
             bend_commands=bend_commands,
             cell_bend_stiffness=cell_bend_stiffness,
             cell_max_bend_angle=cell_max_bend_angle,
+            unbonded_force_sum=unbonded_force_sum,
         )
 
     def step_many(
@@ -553,6 +555,7 @@ class InertialPhysicsSolver:
         cell_max_bend_angle: Mapping[str, float] | None = None,
         on_substep_check: Callable[[], None] | None = None,
         on_substep_done: Callable[[PhysicsDiagnostics], None] | None = None,
+        unbonded_force_sum: dict[str, np.ndarray] | None = None,
     ) -> PhysicsDiagnostics:
         if (
             not isinstance(substeps, Integral)
@@ -560,6 +563,8 @@ class InertialPhysicsSolver:
             or int(substeps) < 1
         ):
             raise ValueError("substeps must be a positive integer")
+        if unbonded_force_sum is not None and not isinstance(unbonded_force_sum, dict):
+            raise ValueError("unbonded_force_sum must be a dict or None")
         n_substeps = int(substeps)
 
         ordered, ids, positions, velocities, radii, masses, topo = self._read_state(
@@ -792,15 +797,35 @@ class InertialPhysicsSolver:
         cos = math.cos
         isfinite = math.isfinite
 
+        bonded_index_pairs: frozenset[tuple[int, int]] | None = None
+        unbonded_acc: np.ndarray | None = None
+        if unbonded_force_sum is not None:
+            bonded_index_pairs = frozenset(
+                (ia, ib) if ia < ib else (ib, ia) for ia, ib, _ in topo.bond_pairs
+            )
+            unbonded_acc = np.zeros((n, 2), dtype=float)
+
         try:
             for k in range(n_substeps):
                 if k > 0 and on_substep_check is not None:
                     on_substep_check()
+                sub_unbonded: np.ndarray | None = None
                 try:
                     with np.errstate(over="raise", invalid="raise", divide="raise"):
-                        forces = compute_repulsion_forces_arrays(
-                            positions, radii, stiffness=rep_stiff
-                        )
+                        if unbonded_acc is None:
+                            forces = compute_repulsion_forces_arrays(
+                                positions, radii, stiffness=rep_stiff
+                            )
+                        else:
+                            # Fresh per-substep buffer preserves exact accumulation order vs step().
+                            sub_unbonded = np.zeros((n, 2), dtype=float)
+                            forces = compute_repulsion_forces_arrays(
+                                positions,
+                                radii,
+                                stiffness=rep_stiff,
+                                bonded_pairs=bonded_index_pairs,
+                                unbonded_out=sub_unbonded,
+                            )
                         forces -= drag * velocities
                         if has_opt_in_drag:
                             if quad_drag > 0.0:
@@ -1044,6 +1069,8 @@ class InertialPhysicsSolver:
                 )
                 positions = new_position
                 velocities = new_velocity
+                if unbonded_acc is not None and sub_unbonded is not None:
+                    unbonded_acc += sub_unbonded
                 completed = k + 1
                 step_diag = PhysicsDiagnostics(
                     max(prev_diag.max_speed, after.max_speed),
@@ -1064,6 +1091,13 @@ class InertialPhysicsSolver:
                 for i, particle in enumerate(ordered):
                     particle.velocity = velocities[i].copy()
                     particle.position = positions[i].copy()
+                if unbonded_force_sum is not None and unbonded_acc is not None:
+                    for i, cid in enumerate(ids):
+                        existing = unbonded_force_sum.get(cid)
+                        if existing is None:
+                            unbonded_force_sum[cid] = unbonded_acc[i].copy()
+                        else:
+                            existing += unbonded_acc[i]
         return PhysicsDiagnostics(max_speed, max_overlap, max_bond_length)
 
 

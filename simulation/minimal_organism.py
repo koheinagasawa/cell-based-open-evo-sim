@@ -16,6 +16,7 @@ from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.physics.inertial import (
     InertialPhysicsConfig,
     InertialPhysicsSolver,
+    Particle,
     PhysicalBond,
     PhysicsFailure,
     validate_external_forces,
@@ -296,6 +297,9 @@ class MinimalOrganismWorld(World):
             bonds, config=config, hinges=hinges, max_bond_degree=max_deg
         )
 
+    def _physics_particles(self) -> Sequence[Particle]:
+        return self.cells
+
     def _is_adhesion_bond(self, bond: PhysicalBond) -> bool:
         return False
 
@@ -411,6 +415,11 @@ class MinimalOrganismWorld(World):
                 reason = "energy_limit"
             elif len(self.cells) + len(self.pending_births) >= self.max_cells:
                 reason = "cell_limit"
+            elif (
+                len(self._physics_particles()) + len(self.pending_births)
+                >= self.physics_solver.config.max_cells
+            ):
+                reason = "cell_limit"
         scale = float(np.max(np.abs(vector[1:])))
         if reason is None and scale == 0:
             reason = "zero_direction"
@@ -463,7 +472,7 @@ class MinimalOrganismWorld(World):
             return
         offset = np.asarray(reservation.offset)
         position = parent.position + offset
-        for other in self.cells:
+        for other in self._physics_particles():
             if other is parent:
                 continue
             radii = parent.radius + other.radius
@@ -492,8 +501,8 @@ class MinimalOrganismWorld(World):
             profile=reservation.child_profile,
         )
         solver = self._solver_for_birth(parent, child)
-        candidates = [*self.cells, child]
-        self._candidate_ids = tuple(sorted(c.id for c in candidates))
+        candidates = [*self._physics_particles(), child]
+        self._candidate_ids = tuple(sorted(p.id for p in candidates))
         solver.inspect(candidates)
         self._candidate_ids = None
         parent.energy = energy
@@ -543,7 +552,7 @@ class MinimalOrganismWorld(World):
                 or cell.radius != 0.5
             ):
                 raise ValueError(f"invalid minimal-organism cell: {cell.id}")
-        self.physics_solver.inspect(self.cells)
+        self.physics_solver.inspect(self._physics_particles())
 
     def _control_commands(self) -> dict[str, float]:
         return {
@@ -571,7 +580,7 @@ class MinimalOrganismWorld(World):
 
     def _step_solver(self):
         return self.physics_solver.step(
-            self.cells,
+            self._physics_particles(),
             self._applied_commands,
             **self._physics_step_kwargs(),
         )
@@ -604,7 +613,7 @@ class MinimalOrganismWorld(World):
         self._check_deadline()
         self._prepare_physics_interval()
         self.physics_solver.step_many(
-            self.cells,
+            self._physics_particles(),
             self._applied_commands,
             substeps=self.physics_substeps,
             on_substep_check=self._check_deadline,
@@ -693,7 +702,7 @@ class MinimalOrganismWorld(World):
                 self.failure["physics_state_ids"] = list(
                     self._candidate_ids
                     if self._candidate_ids is not None
-                    else sorted(c.id for c in self.cells)
+                    else sorted(p.id for p in self._physics_particles())
                 )
                 self.failure["physics_position"] = exc.positions.tolist()
                 self.failure["physics_velocity"] = exc.velocities.tolist()
