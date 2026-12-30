@@ -3638,6 +3638,88 @@ python -m experiments.body_observation.neat_tactile_carry --production --workers
    - **次段（Slice 13 = Option D 触覚×場 障害物迂回）での教訓：** 既に場走性で前進する個体が**必然的に接触する正面障害物**（避けなければ進めない配置）は、Gen-0〜初期世代から高頻度で非ゼロ $\mathbf{F}_{\text{rep}}$ を生むため、触覚フィードバックの直接選択圧を検証する次段課題として本スライスの知見と整合する。
 - **成果物と検証:** `outputs\neat_tactile_carry_slice12_v1`（`pre_edit_w1_baseline.json`, `post_edit_w1.json`, `part_a\{part_a_summary.json, part_a_tactile_carry_mechanism.png, part_a_tactile_carry.gif, part_a_tactile_carry_keyframe.png}`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, status.json, tactile_carry_comparison.png, best_tactile_carry.gif, best_tactile_carry_keyframe.png, best_adhesion_carry.gif, best_adhesion_carry_keyframe.png}`；全 PNG・4 パネル GIF キーフレーム目視確認済み）。テスト検証：変更前後 W1 ダイジェスト `EXACT_MATCH`、全並列スイート `python scripts\run_pytest_parallel.py` **1,069/1,069 passed（0 failed, 0 skipped, `test_neat_tactile_carry.py` `127.46s << 600s`）**。
 
+## 戦略 D 孤立アリーナ先行検証トラック スライス 12-R: 軽量香り付き単一円盤と Goal 場 B による 31 入力伴走運搬再検証および arena_common 初導入
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 12-R（Slice 12 運搬の再検証：軽量香り付き単一受動円盤＋Goal 場 B＋局所触覚 $\mathbf{F}_{\text{rep}}$ の 31 入力伴走運搬、2 段階カリキュラム対スクラッチ 3 軸比較、および共通アリーナ層 `experiments\body_observation\arena_common.py` の初実戦導入；ネスト `eval_workers` は引き続き延期、次段は **`Slice 13 = Option D（触覚×場 障害物迂回）→ Slice 14+ = 生態系トラック 2D 接着還流`**）
+
+**状態:** 承認済み（Slice 12-R Plan v2.1）・実装済み（`simulation\`・Slice 6–12 既存ハーネス・`requirements-dev.txt`・`ProjectReevaluation_2026-09-06_ja.md` すべて無変更）・軽量回帰テスト 8 ファイル **174/174 passed（0 failed, 0 skipped）**・Early Part A Gate **18/18 全項目通過**（post-warmup 16 細胞接着体＋単一円盤 fast-path・Numba delta 厳密一致・壁時計 3× 余裕通過）・`outputs\neat_tactile_carry_v2_slice12r_v1` にて運用専用 Pilot **7/7 全通過** → 無編集・無コミットで本番残余 6 試行（`--workers 6`, 計 **9/9 完走**・`10,800` 候補 rollout **訓練非適格 `0/10,800`**・19 腕統一バッテリー物理失敗 **`0/171`**・9/9 王者独立リプレイ完全一致・全 PNG / 4 パネル GIF キーフレーム目視確認済み）（外部選択下の孤立アリーナ検証であり、自律生殖・共有生態系・OEE の証拠ではない）
+
+### 設計契約・`arena_common.py` 初導入境界・31 入力配置と 2 段階カリキュラム
+
+- **ゼロコア変更＆共通アリーナ層 `experiments\body_observation\arena_common.py` の初導入：**
+  - `simulation\` および既存 Slice 6–12 ハーネスは無変更のまま、新設 `arena_common.py` に課題非依存の共通基盤のみを抽出（課題固有描画・ハードコード細胞上限・課題固有指標名・重複並列スーパーバイザ・ネスト `eval_workers` を禁止）。
+  - `CONTENTION_FACTOR = 1.7` を Part A・Pilot 双方の共通係数とし、`ArenaWorld(BendingOrganismWorld)`（`_step_physics` / `_step_solver` / `_step_physics_interval` 非上書きで `_can_batch_physics() == True` および Numba Case A を完全保持；`drive_off=True` と凍結指令の併用禁止・凍結マップの欠損 ID は暗黙ゼロ埋めせず `KeyError` 送出・`_bend_commands` の `drive_off / axial_only / no hinges` ガード保持）、容量分離 `clone_adult_at_rest(..., world_max_cells, solver_max_cells, strip_adhesion)`、全 24+1 ソース SHA-256 ＆ 4 キー＋カーネル SHA-256 の `backend_provenance` 厳密照合（`effective_physics_backend`, `effective_cppn_backend`, `numba_version`, `llvmlite_version`, `numba_kernels_sha256`）、`run_neat_curriculum_trial`（単一ソース `stage2_start_gen`、種代表の連続継承、Stage 2 限定王者選出、Stage 1 の Stage-2 専用指標は JSONL=`null`・CSV/NPZ=`float64 NaN`、`cumulative_control_intervals` / `cumulative_stage2_evals` 毎世代記録）、および `parallel_trials.run_suite_trials` 委譲の `run_split_pilot_production`（`require_physics_backend` 任意強制、`pilot_analysis\` / `analysis\` 分離、`pilot_compare_s * 3.0 * 1.5 <= compare_timeout`）を実装した。
+- **31 入力配置・軽量単一受動円盤・ライブ Field A 追従と 3 条件：**
+  - 31 入力（すべて `body_local`、対象 ID・種別タグ非露出）：**`base[0..17] -> Field A 物体香り[18..20] (σ_A=6.0) -> bond_signals[21..24] -> Field B ゴール場[25..27] (σ_B=14.0, R=16.0) -> tactile[28..30] (scale=2.0)`**、12 出力（`31..42`, 初期辺 `100`, 出力あたり最低 `7` 辺）。
+  - 単一受動円盤 `PassiveParticle("obj-0", radius=0.75, mass=1.0, stiffness=30.0)`（内部結合ゼロで Slice 12 の 3 粒子三角形高抗力 `~9.6` を解消）、前方隙間 `gap=1.00`・側方 `±0.50`（全形態で `g_0 >= 1.00` を保証）。毎ステップ `world.step()` 直前に `world.set_field_source(world._passive_particles[0].position)` でライブ物体座標へ Field A を同期する。
+  - `world_max_cells=16, solver_max_cells=32, dt=0.01, drag=0.20, bond_normal_drag=6.0, repulsion_stiffness=100.0, max_overlap=0.35, max_bond_ratio=2.2, AdhesionConfig(1.25, 4), homogeneous_mode=True`、`growth<=35, settle<=75`（40 区間自由整定）、NEAT `pop=24, gen=0..49`（50 世代＝`1,200` 評価/試行、`selected_parents=8`）。
+  - **Stage 1（`stage1_taxis`, 2 ep × `200` 区間 = `475` 区間/評価）：** 受動円盤なし・`Field B=None`・`Field A` `0°/180°`（`R=10.0, σ_A=8.0`）、`score = mean((COM(275) - COM(75)) · u_goal)`。
+  - **Stage 2（`stage2_carry`, 4 ep × `280` 区間 = `1,195` 区間/評価, `0°/180° × ±0.50`）：** `carry_progress = Σ_t (I[g_min(t+1) <= 0.45] * max(ds_t, 0) + min(ds_t, 0))`、`approach_term = 0.15 * max(0, 1 - max(min g_min, 0) / g_0)`、`ep_score = approach_term + carry_progress`（形態・接着・接触数ボーナスなし；`proximity_ratio`・`body_goal_disp`・`second_half_carry`・`net_obj_goal_disp`・`body_span`・`carry_over_body_span`・`object_contact_intervals`・`self_contact_intervals`・`enclosure_angle_deg` を分離記録）。
+  - **3 条件 × 3 seed（`0, 1, 2`）＝9 試行（seed 別 Gen-0 100% 共有、全条件 `AdhesionConfig(1.25, 4)`）：**
+    1. `curr_tactile_adhesion`（`stage2_start_gen=20`, `zero_tactile_inputs=False`）
+    2. `curr_no_tactile_adhesion`（`stage2_start_gen=20`, `zero_tactile_inputs=True`；触覚因果対照）
+    3. `scratch_tactile_adhesion`（`stage2_start_gen=0`, `zero_tactile_inputs=False`；カリキュラム因果対照）
+- **19 腕統一王者バッテリーと Pilot 前固定分類器（純 `carry_progress` 基準＋`target_met = carry >= 2.50` 併記）：**
+  - (1) `train_carry_4ep`, (2) `heldout_ortho_carry_4ep` (`90/270° ±0.50`), (3) `heldout_wide_offset_4ep` (`0/180° ±0.90`), (4) `heldout_heavy_obj_2ep` (`m=2.0`), (5) `heldout_goal_ortho_4ep`（訓練円盤座標で Field B のみ `±90°` 回転）, (6) `heldout_goal_flip_2ep`（診断専用）, (7) `tactile_ablated`, (8) `tactile_inverted`, (9) `field_a_ablated`, (10) `field_b_ablated`, (11) `both_fields_ablated`, (12) `signaling_ablated`, (13) `no_object_free_swim` (`Field A=None, Field B 0/180°`), (14) `adult_frozen_drive`, (15) `adult_near_recoil_check` (`clr=0.15`, 凍結駆動・診断専用), (16) `adult_axial_only`, (17) `adult_adhesion_removed`, (18) `dev_default_interpreter`, (19) `train_adult_iso`（通常 4 ep ＋強制接触 `clr=-0.02, lat=0.0` 全系 COM $\le 10^{-12}$）。必須腕いずれかが `ineligible` なら厳密に `battery_failed`。
+  - ラベル：`goal_directed_tactile_carrier`（`carry>=1.50, min>=0.80, body_dx>=1.50 [>=0.5*carry], h2>0.20, ortho>=0.80, goal_ortho +90°>=0.25 かつ -90°>=0.25, live-tac_abl>=0.25, frozen<=1e-9, iso<=1e-12`）> `active_mobile_carrier`（`carry>=1.50, min>=0.50, body_dx>=1.50 [>=0.5*carry], h2>0.20, prox>=0.30, frozen<=1e-9, iso<=1e-12`）> `partial_carrier`（`carry>=0.75, body_dx>=0.50, frozen<=1e-9`）> `non_carrier`。
+
+### Early Part A Gate 実測結果（18/18 全項目通過、`outputs\neat_tactile_carry_v2_slice12r_v1\part_a`）
+
+| Part A チェック項目（純 31 入力 `_part_a_carry_v2_cppn()`, `inputs 6..13` 辺 `0`） | 合格基準 | 実測結果（`part_a\part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| 形態・配線制約 | `inputs 6..13` 辺 `0` | **対称 11 細胞・9 ヒンジ・`relpos_edges = 0`** | 通過 |
+| 純 `carry_progress`・伴走・後半持続・近接率・接触 | `mean>=2.50, min>=2.00, body_dx>=3.00, h2>=0.80, prox>=0.45`, 全 4 ep 接触 `>0` | **`mean=+3.2123`, `min=+2.2611`**（`+4.26, +2.26, +3.98, +2.35`）、**`body_dx=+6.2725`**, **`h2=+1.5443`**, **`prox=0.6366`**, 全 4 ep 接触 `>0` | 通過 |
+| 凍結駆動＆近接反動制御 | `frozen <= 1e-12`（`near_recoil` 併記） | **`frozen = 0.0`**, **`near_recoil (clr=0.15) = 0.0`** | 通過 |
+| 場 A・場 B・触覚因果分離 | `dA>=0.50, dB>=0.10, dTac_inv>=0.50`（`dTac_abl` 記録） | **`dA = +1.4948`**, **`dB = +0.1687`**, **`dTac_inv = +1.8137`**（参考 `dTac_abl = -0.1706` を誠実記録） | 通過 |
+| **90° 物理回転不変性（Part A 厳密限定）** | `body_local <= 1e-6`, `world >= 0.15` | **`body_local max |diff| = 3.82e-11`**, **`world max |diff| = 2.5714`** | 通過 |
+| 等方粘性全系運動量保存（通常・強制接触） | 適格＆全系 COM 変位 $\le 10^{-12}$ | **通常 `4.82e-15`**, **強制接触 `6.89e-15`（接触 3 回）** | 通過 |
+| 2D 接着 Part A 体（`AdhesionConfig(1.25, 4)`） | 接着・閉路あり、触覚 `>0`、正の伴走運搬 | **11 細胞・3 接着・3 閉路（`triangulated_truss`）、`carry=+0.1521`, `body_dx=+0.8492`, `tac_nz=5`** | 通過 |
+| Post-warmup 16 細胞接着体＋円盤ベンチ＆Numba delta | `fast=75/[280]*4`, `python=0`, `numba==delta`, `1200*cand_s*1.7*3 <= 10800s` | **`16c/10adh`, `75/[280]*4`, `numba=750/[2800]*4 (py=0)`, `1.2228s/cand -> 7,483.8s <= 10,800.0s`（AC 100%, `numba=0.68.1`）** | 通過 |
+
+### Stage-0 パイロット（7/7 通過）と Part B 9 試行結果（`outputs\neat_tactile_carry_v2_slice12r_v1`）
+
+- **再現コマンド（新規出力先、`--part-a` → `--pilot` → `--production` 間で無編集・無コミット）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_tactile_carry_v2 --part-a --run-root outputs\neat_tactile_carry_v2_new
+python -m experiments.body_observation.neat_tactile_carry_v2 --pilot --workers 3 --run-root outputs\neat_tactile_carry_v2_new
+python -m experiments.body_observation.neat_tactile_carry_v2 --production --workers 6 --run-root outputs\neat_tactile_carry_v2_new
+```
+
+- **運用専用 Pilot および本番完全性：** Pilot（`pilot_gate.json`, 3 試行 `756.1〜1,045.1s`, 悲観 3× `5,330.2s <= 10,800.0s`, `pilot_compare=33.40s -> 150.3s <= 1,800.0s`, 37 ファイル SHA-256 記録, `backend_provenance` `numba=0.68.1/llvmlite=0.50.0` シグネチャ `(1,1,1)`）が 7/7 運用ゲート全通過後、無編集のまま `--production --workers 6` を 1-wave で完走した。全 **9/9 試行**（`pilot 1,047.55s`＋`prod 1,525.10s`＝計 **`2,572.65s`［42.88 分］**、単一統一解析＋9 リプレイ＋PNG/GIF `276.54s`、**`10,800` rollout 中訓練非適格 `0` 件**、タイムアウト `0`、全 9 王者 × 19 腕 = **171 腕で物理失敗 `0`**、全 9/9 王者で `train_adult_iso` 通常＋強制接触適格＆$\le 1.18\times 10^{-14}$［強制接触 `1〜7` 区間確認］、**全 9/9 王者独立リプレイ完全一致**）を確認した。
+
+| 条件（3 seed 平均；31 入力・2D 接着有効） | 訓練 `carry` (`mean / min`) | `body_dx / h2 / prox` | 因果利得（`d_tac_abl / d_fa / d_fb`） | ホールドアウト (`ortho / wide / heavy / B±90°`) | 形態（`cells / adh`） | ラベル内訳 (`target_met`) |
+|---|---:|---:|---:|---:|---:|---|
+| `curr_tactile_adhesion`（2 段階＋触覚） | **`+0.9242`** / **`+0.3606`** | `+0.930 / +0.145 / 0.301` | `-0.006 /` **`+0.700`** `/ +0.214` | `0.000 / +0.512 / +0.823 / (-0.198, +0.214)` | `8.7c / 0.0` | **`partial_carrier: 1`**, `non_carrier: 2` (`0/3`) |
+| `curr_no_tactile_adhesion`（2 段階・触覚遮断） | `+0.3467` / `0.0000` | `+0.726 / +0.004 / 0.179` | `0.000 / +0.347 / +0.191` | `0.000 / +0.255 / +0.429 / (-0.147, +0.030)` | `7.3c / 0.0` | `non_carrier: 3` (`0/3`) |
+| `scratch_tactile_adhesion`（スクラッチ＋触覚） | `+0.6973` / `-0.0007` | **`+1.244`** `/ +0.013 / 0.179` | `+0.002 / +0.468 / +0.200` | `0.000 /` **`+0.520`** `/` **`+0.920`** `/ (-0.223, +0.301)` | `7.0c / 0.0` | **`partial_carrier: 2`**, `non_carrier: 1` (`0/3`) |
+
+| 3 軸カリキュラム対スクラッチ比較（`curr_tactile_adhesion` vs `scratch_tactile_adhesion`） | 比較基準 | `curr` 3-seed 平均 | `scratch` 3-seed 平均 | `Δ (curr − scratch)` | seed 別内訳 (`s0 / s1 / s2`)・勝敗 |
+|---|---|---:|---:|---:|---|
+| 軸 1: 同一総評価数 | `1,200` 評価（gen 49 vs gen 49） | **`+0.9242`** | `+0.6973` | **`+0.2269`** | `-0.027 / +0.972 / -0.264`（`curr` `1/3` 勝） |
+| 軸 2: 同一累計制御区間 | `~1.09M` 区間（`1,088,400` vs gen 36 `1,061,160`） | **`+0.9242`** | `+0.6487` | **`+0.2754`** | **`+0.119 / +0.972`** `/ -0.264`（`curr` **`2/3`** 勝） |
+| 軸 3: 同一 Stage-2 運搬評価数 | `720` 運搬評価（gen 20..49 vs gen 0..29） | **`+0.9242`** | `+0.6156` | **`+0.3086`** | **`+0.119 / +1.071`** `/ -0.264`（`curr` **`2/3`** 勝） |
+
+| seed | `curr_tactile_adhesion` 王者 | `curr_no_tactile_adhesion` 王者 | `scratch_tactile_adhesion` 王者 |
+|---:|---|---|---|
+| 0 | `g34:i3` (7c 0adh 5h, `s1=+1.057, rel=25`): `carry=+0.318 [+0.883,+0.388,0,0]`, `bdx=+0.436`, `d_fa=+0.318`, `d_tac=-0.000`, `froz=0.0`, `iso=4.6e-15` (`non_carrier`) | `g49:i10` (7c 0adh 5h, `s1=+0.670, rel=28`): `carry=+0.337 [0,0,+0.960,+0.386]`, `bdx=+1.134`, `d_fa=+0.337`, `d_fb=+0.058`, `froz=0.0`, `iso=6.3e-15` (`non_carrier`) | `g48:i23` (7c 0adh 5h, `rel=27`): `carry=+0.345 [+1.038,+0.341,0,0]`, `bdx=+0.778`, `d_fa=+0.345`, `d_tac=+0.015`, `froz=0.0`, `iso=4.4e-15` (`non_carrier`) |
+| 1 | **`g46:i22` (7c 0adh 5h, `s1=+0.558, rel=28`, GIF 選出, `partial_carrier`)**: **`carry=+1.788 [min +1.082: +1.082,+1.966,+2.434,+1.670]`**, **`bdx=+2.391`**, `h2=+0.011`, `prox=0.309`, **`d_fa=+1.788, d_fb=+0.676`**, `d_tac=-0.018`, `wide=+0.859`, `heavy=+1.402`, `B±90=(+0.050,+0.530)`, `froz=0.0`, `iso=1.2e-14` | `g46:i1` (7c 0adh 5h, `s1=+0.546, rel=28`): `carry=+0.191 [0,0,+0.764,0]`, `bdx=+0.755`, `d_fa=+0.191`, `froz=0.0`, `iso=4.6e-15` (`non_carrier`) | **`g32:i14` (7c 0adh 5h, `rel=28`, `partial_carrier`)**: **`carry=+0.816 [+1.813,+1.451,0,0]`**, `bdx=+1.159`, `free_bdx=+0.731`, **`d_fb=+0.532, d_fa=+0.128`**, `d_tac=-0.009`, `heavy=+0.824`, `B±90=(+0.511,+0.056)`, `froz=0.0`, `iso=7.9e-15` |
+| 2 | `g35:i17` (12c 0adh 10h, `s1=+0.064, rel=25`, `non_carrier`): `carry=+0.667 [+1.229,+1.369,0,+0.070]`, **`bdx=-0.037`**, `h2=+0.367`, **`both_abl=+0.701, froz=+0.621, near_rec=+1.296`**（静止反動スイングを厳密検出・棄却）, `iso=5.3e-15` | `g46:i12` (8c 0adh 6h, `s1=+0.069, rel=23`, GIF 選出, `non_carrier`): `carry=+0.513 [+1.090,+0.961,0,0]`, `bdx=+0.291`, `d_fa=+0.513, d_fb=+0.513`, `froz=0.0`, `iso=4.9e-15` | **`g18:i12` (7c 0adh 5h, `rel=24`, GIF 選出, `partial_carrier`)**: **`carry=+0.931 [+1.157,+0.617,+1.952,-0.002]`**, **`bdx=+1.796`**, `prox=0.376`, **`d_fa=+0.931`**, `d_fb=+0.042`, `d_tac=+0.001`, `wide=+0.790`, **`heavy=+1.431`**, `froz=0.0`, `iso=6.7e-15` |
+
+### 観察・解釈の分離と限界（Caveats）
+
+1. **確証された観察事実：**
+   - **軽量単一円盤＋香り場 A＋ゴール場 B による明確な伴走運搬進化の大幅改善：** Slice 12（3 粒子三角形、場駆動最良 `+0.229`・平均 `+0.190`）から運搬量が大幅に伸び、`curr_tactile_adhesion` 3-seed 平均 `+0.924`（`4.9×`）、特に **`curr_tactile_adhesion s1 g46:i22` は 4/4 全エピソードで全身伴走（`body_dx=+2.391`, `+1.70〜+2.89`）しつつ純 `carry_progress = +1.788`（最小 `+1.082`：`+1.08, +1.97, +2.43, +1.67`）**、`frozen_drive=0.0`、`iso=1.18e-14`、高質量ホールドアウト（`m=2.0`）`+1.402`、広オフセット（`±0.90`）`+0.859` を達成した。19 腕遮断により同個体は **`field_a_ablated = 0.000`（`d_fa=+1.788`）かつ `field_b_ablated = +1.111`（`d_fb=+0.676`）** で香り場 A とゴール場 B の双方を実効利用していることが因果確認された。ただし前半に大きく押し出した後に離間して後半進捗が `h2=+0.011`（基準 `>0.20`）に留まったため厳格分類は `partial_carrier` となった（`active_mobile_carrier` 他の 6 条件はすべて充足）。
+   - **静止反動搾取の自動棄却が正常機能：** `curr_tactile_adhesion s2 g35:i17` は `carry=+0.667, h2=+0.367` を示したものの `body_dx=-0.037, both_fields_ablated=+0.701, adult_frozen_drive=+0.621, near_recoil=+1.296` を示し、事前固定分類器により `non_carrier` として正確に隔離された。
+   - **3 軸比較の誠実な結果：** `curr_tactile_adhesion` は平均値では 3 軸すべてで `scratch_tactile_adhesion` を上回った（同一総評価 `+0.924 vs +0.697`［`+0.227`, 1/3 勝］、同一制御区間 `+0.924 vs +0.649`［`+0.275`, 2/3 勝］、同一 Stage-2 評価 `+0.924 vs +0.616`［`+0.309`, 2/3 勝］）が、小標本 `n=3` であり Stage-1 が伸びなかった s2（`s1_g19=+0.064`）ではスクラッチが上回ったため、カリキュラム優位は Stage-1 で双方向走性が育った seed に依存する条件付き結果に留まる。
+   - **重要陰性結果（誠実記録）：** (1) `goal_directed_tactile_carrier` **`0/9`**・`active_mobile_carrier` **`0/9`**・`target_met (>=2.50)` **`0/9`**（`partial_carrier: 3/9`, `non_carrier: 6/9`）、(2) **個体内閉ループ触覚因果利得は全 9 王者でゼロ（`d_tac_abl ∈ [-0.018, +0.015]`, `d_tac_inv ∈ [-0.015, +0.007]`）**。条件間平均では `curr_tactile_adhesion` が `curr_no_tactile_adhesion` を 2/3 seed で上回った（`+0.924 vs +0.347`）が、Slice 12 と同じく評価時の閉ループ触覚制御ではなく場 A/B 駆動である点が個体内遮断で確定した。(3) **2D 接着結合は 9/9 王者すべて `0` 本**（全件 7–12 細胞の木／鎖体）、(4) **直交 90° ホールドアウト汎化は 9/9 で `0.000`**（全王者が世界座標隣接辺 `inputs 6..13` を `23〜28` 本保持）、(5) 回転ゴール `heldout_goal_ortho_4ep` で `+90°`・`-90°` 双方 `>=0.25` を満たした個体は `0/9`（香り場 A 追尾がゴール場 B より優勢で `goal_flip` が負値）。
+2. **解釈・仮説と次段（Slice 13 = Option D）への示唆：**
+   - **なぜ場駆動伴走は大きく伸びたのに閉ループ触覚と 2D 接着は定着しなかったか（仮説）：** (1) Field A（物体香り）と Field B（ゴール）が非接触の段階から十分強い連続勾配を与えるため、NEAT がまず場 A/B のみで接近・衝突・押し出しを完結でき、瞬間接触（4–24 区間）の触覚 $\mathbf{F}_{\text{rep}}$ を閉ループ制御に組み込む選択圧が相対的に弱い、(2) 開放流体中の軽量単一円盤押しでは流線型の 7 細胞鎖の方が多結合抗力を増やす 2D 接着トラスより高速に接近・推進できる、(3) 後半持続運搬（`h2`）を高めるには単発衝突で円盤が先へ逃げる前の継続追従・減速把持が必要になる。
+   - **Slice 13 = Option D（触覚×場 障害物迂回）への接続：** 場だけでは越えられない**不可視の正面物理障害物**（香り場 A を持たず、接触 $\mathbf{F}_{\text{rep}}$ のみで知覚可能な壁・障害物）を Goal 場経路上に置く設計は、本スライスで浮き彫りになった「場が触覚を代替してしまう問題」を構造的に解消し、閉ループ触覚選択圧を直接検証できる。
+- **成果物と検証:** `outputs\neat_tactile_carry_v2_slice12r_v1`（`part_a\{part_a_summary.json, part_a_carry_v2_mechanism.png, part_a_carry_v2.gif, part_a_carry_v2_keyframe.png}`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, status.json, carry_v2_comparison.png, best_curr_tactile.gif, best_curr_tactile_keyframe.png, best_scratch_tactile.gif, best_scratch_tactile_keyframe.png, best_curr_no_tactile.gif, best_curr_no_tactile_keyframe.png}`；全 PNG・4 パネル GIF キーフレーム目視確認済み）。テスト検証：ゼロコア変更の軽量回帰 8 ファイル（`test_arena_common.py`, `test_neat_tactile_carry_v2.py`, `test_tactile_carry_world.py`, `test_field_taxis_world.py`, `test_numba_speedup.py`, `test_minimal_organism.py`, `test_differentiated_organism.py`, `test_neat_bending_locomotion.py`）**174/174 passed（0 failed, 0 skipped）**、`scripts\run_pytest_parallel.py` へ新テスト 2 本を登録済み。
+
+
 
 
 
