@@ -55,35 +55,40 @@ FILE_SLOT_WEIGHTS: dict[str, int] = {
     "test_neat_tactile_carry.py": 2,
     "test_neat_interpreter_evolution.py": 2,
     "test_neat_bending_locomotion.py": 2,
+    "test_numba_speedup.py": 2,
 }
 
 # Approximate LPT scheduling hints (seconds) for known heavy solo modules so
 # longest-running files start immediately and do not create late tails.
 HEAVY_SOLO_HINTS: dict[str, int] = {
-    "test_body_disturbance.py": 310,
-    "test_body_selection.py": 300,
-    "test_neat_omnidirectional_taxis.py": 205,
-    "test_lowkick_olfaction_evolution.py": 190,
-    "test_body_comparison.py": 170,
-    "test_neat_taxis_evolution.py": 125,
-    "test_local_mating_evolution.py": 120,
-    "test_chemical_plume_evolution.py": 115,
-    "test_capability_cost_evolution.py": 105,
-    "test_neat_differentiation.py": 95,
-    "test_multiniche_longrun.py": 95,
-    "test_four_cell_grazing_evolution.py": 75,
-    "test_interpreter_ecology.py": 55,
-    "test_body_observation.py": 50,
-    "test_body_inheritance.py": 40,
-    "test_neat_adhesion_evolution.py": 40,
-    "test_neat_locomotion.py": 40,
-    "test_neat_interpreter_evolution.py": 30,
-    "test_bending_ecology_evolution.py": 30,
-    "test_structural_evolution.py": 25,
-    "test_neat_bending_locomotion.py": 25,
-    "test_topology_comparison.py": 20,
-    "test_fluctuating_evolution.py": 20,
-    "test_neat_diagnostic.py": 20,
+    "test_neat_omnidirectional_taxis.py": 326,
+    "test_body_disturbance.py": 293,
+    "test_body_selection.py": 206,
+    "test_neat_local_frame_chase.py": 185,
+    "test_chemical_plume_evolution.py": 184,
+    "test_neat_dual_field_detour.py": 176,
+    "test_lowkick_olfaction_evolution.py": 168,
+    "test_neat_long_horizon_chase.py": 144,
+    "test_neat_taxis_evolution.py": 133,
+    "test_body_comparison.py": 123,
+    "test_neat_tactile_carry.py": 119,
+    "test_local_mating_evolution.py": 109,
+    "test_capability_cost_evolution.py": 107,
+    "test_multiniche_longrun.py": 97,
+    "test_neat_differentiation.py": 80,
+    "test_four_cell_grazing_evolution.py": 67,
+    "test_interpreter_ecology.py": 46,
+    "test_body_observation.py": 39,
+    "test_neat_adhesion_evolution.py": 36,
+    "test_neat_locomotion.py": 31,
+    "test_body_inheritance.py": 29,
+    "test_bending_ecology_evolution.py": 23,
+    "test_neat_interpreter_evolution.py": 21,
+    "test_neat_bending_locomotion.py": 19,
+    "test_topology_comparison.py": 18,
+    "test_structural_evolution.py": 18,
+    "test_fluctuating_evolution.py": 16,
+    "test_neat_diagnostic.py": 16,
 }
 
 HEAVY_SOLO_FILES: frozenset[str] = frozenset(
@@ -763,6 +768,43 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(serial_jobs)} exclusive serial job(s)",
         flush=True,
     )
+
+    # Pre-warm optional Numba disk cache once in a short child process (keeping
+    # this runner stdlib-only and avoiding redundant per-worker JIT compiles).
+    # Skip warmup under tight supervision timeouts (<= 10s worker / <= 20s outer)
+    # so synthetic timeout-cleanup tests never lose budget to JIT warmup.
+    if args.worker_timeout > 10.0 and args.outer_timeout > 20.0:
+        _warmup_timeout = min(60.0, max(5.0, outer_deadline - time.monotonic()))
+        _warmup_code = (
+            "import importlib.util, json; "
+            "spec = importlib.util.find_spec('simulation.physics._numba_kernels'); "
+            "print(json.dumps("
+            "__import__('simulation.physics._numba_kernels', fromlist=['warmup_numba_kernels']).warmup_numba_kernels()"
+            " if spec is not None else {'effective_physics_backend': 'python', 'effective_cppn_backend': 'python'}))"
+        )
+        _wp = subprocess.run(
+            [sys.executable, "-c", _warmup_code],
+            cwd=cwd,
+            env=_worker_env(),
+            capture_output=True,
+            text=True,
+            timeout=_warmup_timeout,
+            check=False,
+        )
+        if _wp.returncode != 0:
+            detail = (_wp.stdout + "\n" + _wp.stderr).strip()
+            print(f"ERROR: Numba warmup failed (rc={_wp.returncode}):\n{detail}", file=sys.stderr)
+            return 1
+        try:
+            _w_prov = json.loads(_wp.stdout.strip().splitlines()[-1])
+            print(
+                f"[backend] physics={_w_prov.get('effective_physics_backend')} "
+                f"cppn={_w_prov.get('effective_cppn_backend')} "
+                f"warmup={float(_w_prov.get('warmup_seconds', 0.0)):.2f}s",
+                flush=True,
+            )
+        except Exception:
+            pass
 
     with tempfile.TemporaryDirectory(prefix="pytest_parallel_run_") as td:
         run_tmp = Path(td)

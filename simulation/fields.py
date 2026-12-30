@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
@@ -95,6 +96,37 @@ class FieldChannel:
             grad += a * (-(d / sig2)) * k  # dK/dx
 
         return float(val), grad
+
+    def sample_2d_scalars(self, x: float, y: float) -> tuple[float, float, float]:
+        """Return (value, grad_x, grad_y) for 2D channels without per-call array allocations."""
+        if int(self.dim_space) != 2:
+            raise ValueError("sample_2d_scalars requires dim_space == 2")
+        xf = float(x)
+        yf = float(y)
+        val = 0.0
+        gx = 0.0
+        gy = 0.0
+        sigma = float(self.sigma)
+        sig2 = sigma * sigma if sigma > 0.0 else 1.0
+        r2max = None if self.radius is None else float(self.radius * self.radius)
+
+        for p, a in self.sources:
+            dx = xf - float(p[0])
+            dy = yf - float(p[1])
+            r2 = dx * dx + dy * dy
+            if r2max is not None and r2 > r2max:
+                continue
+            if sigma <= 0.0:
+                k = 0.0 if r2 > 0.0 else 1.0
+            else:
+                k = math.exp(-0.5 * r2 / sig2)
+            if k == 0.0:
+                continue
+            val += a * k
+            gx += (a * (-(dx / sig2))) * k
+            gy += (a * (-(dy / sig2))) * k
+
+        return val, gx, gy
 
     def sample_grid(
         self, X: np.ndarray, Y: np.ndarray

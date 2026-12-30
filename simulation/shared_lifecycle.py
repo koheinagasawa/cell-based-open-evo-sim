@@ -2154,6 +2154,8 @@ class SharedLifecycleWorld(World):
         self.pending_spawns: list[_SpawnReservation] = []
         self.physics_steps = 0
         self._fast_physics_intervals = 0
+        self._numba_physics_substeps = 0
+        self._python_physics_substeps = 0
         self.failed = False
         self.failure: dict | None = None
         self._next_birth_order = len(genomes)
@@ -3546,15 +3548,34 @@ class SharedLifecycleWorld(World):
             )
         self.physics_steps += 1
 
+    def _sync_physics_backend_counters(
+        self,
+        solver: InertialPhysicsSolver,
+        before_numba: int,
+        before_python: int,
+    ) -> None:
+        self._numba_physics_substeps += (
+            int(getattr(solver, "_numba_substeps_executed", 0)) - before_numba
+        )
+        self._python_physics_substeps += (
+            int(getattr(solver, "_python_substeps_executed", 0)) - before_python
+        )
+
     def _step_physics(self):
         self._phase = "physics"
         self._check_deadline()
         self._prepare_physics_interval()
-        diagnostic = self.physics_solver.step(
-            self.cells,
-            self._applied_commands,
-            **self._physics_step_kwargs(),
-        )
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            diagnostic = solver.step(
+                self.cells,
+                self._applied_commands,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
         self._record_physics_substep(diagnostic)
 
     def _can_batch_physics(self) -> bool:
@@ -3574,14 +3595,20 @@ class SharedLifecycleWorld(World):
         self._phase = "physics"
         self._check_deadline()
         self._prepare_physics_interval()
-        self.physics_solver.step_many(
-            self.cells,
-            self._applied_commands,
-            substeps=self.physics_substeps,
-            on_substep_check=self._check_deadline,
-            on_substep_done=self._record_physics_substep,
-            **self._physics_step_kwargs(),
-        )
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            solver.step_many(
+                self.cells,
+                self._applied_commands,
+                substeps=self.physics_substeps,
+                on_substep_check=self._check_deadline,
+                on_substep_done=self._record_physics_substep,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
 
     def _check_deadline(self):
         if self._deadline is not None and time.monotonic() > self._deadline:

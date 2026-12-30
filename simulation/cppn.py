@@ -10,6 +10,12 @@ from typing import Literal
 
 import numpy as np
 
+from simulation.physics._numba_kernels import (
+    EMPTY_F64,
+    EMPTY_I64,
+    get_cppn_kernel,
+)
+
 
 def _identity(value: float) -> float:
     return value
@@ -25,6 +31,16 @@ _ACTIVATIONS: dict[str, Callable[[float], float]] = {
     "sin": math.sin,
     "gaussian": _gaussian,
 }
+
+_ACTIVATION_IDS: dict[str, int] = {
+    "identity": 0,
+    "tanh": 1,
+    "sin": 2,
+    "gaussian": 3,
+}
+
+_numba_eval_count: int = 0
+_python_eval_count: int = 0
 
 
 def _is_id(value: object) -> bool:
@@ -176,6 +192,21 @@ class CPPNGenome:
         ...,
     ] = field(init=False, repr=False, compare=False)
     _output_indices: tuple[int, ...] = field(init=False, repr=False, compare=False)
+    _csr_node_bias: np.ndarray = field(init=False, repr=False, compare=False)
+    _csr_node_act_id: np.ndarray = field(init=False, repr=False, compare=False)
+    _csr_edge_ptr: np.ndarray = field(init=False, repr=False, compare=False)
+    _csr_edge_src: np.ndarray = field(init=False, repr=False, compare=False)
+    _csr_edge_weight: np.ndarray = field(init=False, repr=False, compare=False)
+    _csr_output_indices: np.ndarray = field(init=False, repr=False, compare=False)
+    _eval_counts: list[int] = field(init=False, repr=False, compare=False)
+
+    @property
+    def _numba_eval_count(self) -> int:
+        return self._eval_counts[0]
+
+    @property
+    def _python_eval_count(self) -> int:
+        return self._eval_counts[1]
 
     def __post_init__(self) -> None:
         for name in ("input_size", "output_size"):
@@ -284,6 +315,37 @@ class CPPNGenome:
         )
         output_indices = tuple(slot_map[node_id] for node_id in output_ids)
 
+        n_comp = len(order)
+        csr_bias = np.empty(n_comp, dtype=np.float64)
+        csr_act = np.empty(n_comp, dtype=np.int8)
+        csr_ptr = np.empty(n_comp + 1, dtype=np.int64)
+        csr_ptr[0] = 0
+        e_src_list: list[int] = []
+        e_w_list: list[float] = []
+        for idx_k, (node, inc) in enumerate(zip(order, sorted_incoming)):
+            csr_bias[idx_k] = node.bias
+            act_id = _ACTIVATION_IDS.get(node.activation)
+            if act_id is None:
+                raise ValueError(
+                    f"unknown activation for node {node.id}: {node.activation!r}"
+                )
+            csr_act[idx_k] = act_id
+            for edge in inc:
+                e_src_list.append(slot_map[edge.source])
+                e_w_list.append(edge.weight)
+            csr_ptr[idx_k + 1] = len(e_src_list)
+        csr_src = (
+            np.ascontiguousarray(e_src_list, dtype=np.int64)
+            if e_src_list
+            else EMPTY_I64
+        )
+        csr_weight = (
+            np.ascontiguousarray(e_w_list, dtype=np.float64)
+            if e_w_list
+            else EMPTY_F64
+        )
+        csr_out = np.ascontiguousarray(output_indices, dtype=np.int64)
+
         object.__setattr__(
             self, "nodes", tuple(nodes[node_id] for node_id in sorted(nodes))
         )
@@ -295,6 +357,13 @@ class CPPNGenome:
         object.__setattr__(self, "_incoming", sorted_incoming)
         object.__setattr__(self, "_compiled_plan", compiled_plan)
         object.__setattr__(self, "_output_indices", output_indices)
+        object.__setattr__(self, "_csr_node_bias", csr_bias)
+        object.__setattr__(self, "_csr_node_act_id", csr_act)
+        object.__setattr__(self, "_csr_edge_ptr", csr_ptr)
+        object.__setattr__(self, "_csr_edge_src", csr_src)
+        object.__setattr__(self, "_csr_edge_weight", csr_weight)
+        object.__setattr__(self, "_csr_output_indices", csr_out)
+        object.__setattr__(self, "_eval_counts", [0, 0])
 
     def to_dict(self) -> dict[str, object]:
         """Export fresh JSON-compatible genotype data, excluding derived caches."""
@@ -604,11 +673,52 @@ class CPPNGenome:
         All execution values are local to this call.
         """
         n_in = self.input_size
-        if (
+        cppn_jit = get_cppn_kernel()
+        is_f64_arr = (
             type(inputs) is np.ndarray
             and inputs.dtype == np.float64
             and inputs.shape == (n_in,)
-        ):
+        )
+        if cppn_jit is not None:
+            if is_f64_arr:
+                arr_in = (
+                    inputs
+                    if inputs.flags.c_contiguous
+                    else np.ascontiguousarray(inputs, dtype=np.float64)
+                )
+            else:
+                raw = np.asarray(inputs)
+                if raw.shape != (n_in,) or raw.dtype.kind not in "iuf":
+                    raise ValueError(
+                        f"inputs must be a one-dimensional vector of {n_in} real numbers"
+                    )
+                try:
+                    with np.errstate(over="raise", invalid="raise"):
+                        arr_in = np.ascontiguousarray(raw, dtype=np.float64)
+                except (OverflowError, FloatingPointError) as exc:
+                    raise ValueError("inputs must be finite float64 values") from exc
+            out_buf = np.empty(self.output_size, dtype=np.float64)
+            rc = cppn_jit(
+                arr_in,
+                n_in,
+                self._csr_node_bias,
+                self._csr_node_act_id,
+                self._csr_edge_ptr,
+                self._csr_edge_src,
+                self._csr_edge_weight,
+                self._csr_output_indices,
+                out_buf,
+            )
+            if rc == 1:
+                global _numba_eval_count
+                self._eval_counts[0] += 1
+                _numba_eval_count += 1
+                return out_buf
+            if rc == -1:
+                raise ValueError("inputs must be finite float64 values")
+            # rc == 0: fall back to Python _compiled_plan to raise exact node-ID error.
+            in_list = arr_in.tolist()
+        elif is_f64_arr:
             in_list = inputs.tolist()
             for v in in_list:
                 if not math.isfinite(v):
@@ -628,6 +738,9 @@ class CPPNGenome:
                 raise ValueError("inputs must be finite float64 values")
             in_list = array.tolist()
 
+        global _python_eval_count
+        self._eval_counts[1] += 1
+        _python_eval_count += 1
         values = [0.0] * (n_in + len(self._compiled_plan))
         values[:n_in] = in_list
         isfinite = math.isfinite

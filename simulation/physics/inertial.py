@@ -10,11 +10,21 @@ from typing import NoReturn, Protocol
 
 import numpy as np
 
+from simulation.physics._numba_kernels import (
+    DUMMY_MASK_U8,
+    DUMMY_UNBONDED_F64,
+    EMPTY_F64,
+    EMPTY_I64,
+    get_physics_kernels,
+)
 from simulation.physics.repulsion import (
     _triu_pairs,
     compute_repulsion_forces,
     compute_repulsion_forces_arrays,
 )
+
+_TOTAL_NUMBA_SUBSTEPS: int = 0
+_TOTAL_PYTHON_SUBSTEPS: int = 0
 
 
 def _finite_float(value: object) -> float | None:
@@ -47,6 +57,9 @@ class _TopoCache:
     bond_j: np.ndarray
     bond_pairs: tuple[tuple[int, int, PhysicalBond], ...]
     bond_degrees: np.ndarray
+    hinge_a: np.ndarray
+    hinge_p: np.ndarray
+    hinge_b: np.ndarray
     hinge_triples: tuple[tuple[int, int, int, AngularHinge], ...]
 
 
@@ -277,6 +290,21 @@ class InertialPhysicsSolver:
                         f"angular hinge ({h.first}, {h.pivot}, {h.second}) requires existing physical bonds"
                     )
         self._topo_cache: _TopoCache | None = None
+        self._topo_bonded_mask: tuple[_TopoCache, np.ndarray] | None = None
+        self._numba_substeps_executed: int = 0
+        self._python_substeps_executed: int = 0
+
+    def _get_bonded_mask(self, topo: _TopoCache) -> np.ndarray:
+        cached = self._topo_bonded_mask
+        if cached is not None and cached[0] is topo:
+            return cached[1]
+        n = len(topo.ids)
+        mask = np.zeros((n, n), dtype=np.uint8)
+        for ia, ib, _ in topo.bond_pairs:
+            mask[ia, ib] = 1
+            mask[ib, ia] = 1
+        self._topo_bonded_mask = (topo, mask)
+        return mask
 
     def _resolve_topology(self, ids: tuple[str, ...]) -> _TopoCache:
         cache = self._topo_cache
@@ -317,6 +345,9 @@ class InertialPhysicsSolver:
                 raise ValueError("physical degree exceeds four")
             raise ValueError(f"physical degree exceeds {self.max_bond_degree}")
 
+        h_a_list: list[int] = []
+        h_p_list: list[int] = []
+        h_b_list: list[int] = []
         h_triples: list[tuple[int, int, int, AngularHinge]] = []
         for hinge in hinges_snap:
             if (
@@ -327,19 +358,36 @@ class InertialPhysicsSolver:
                 raise ValueError(
                     f"dangling angular hinge: ({hinge.first}, {hinge.pivot}, {hinge.second})"
                 )
-            h_triples.append(
-                (index[hinge.first], index[hinge.pivot], index[hinge.second], hinge)
-            )
+            ia = index[hinge.first]
+            ip = index[hinge.pivot]
+            ib = index[hinge.second]
+            h_a_list.append(ia)
+            h_p_list.append(ip)
+            h_b_list.append(ib)
+            h_triples.append((ia, ip, ib, hinge))
 
         topo = _TopoCache(
             ids=ids,
             bonds_snapshot=bonds_snap,
             hinges_snapshot=hinges_snap,
             index=index,
-            bond_i=np.asarray(b_i_list, dtype=np.intp),
-            bond_j=np.asarray(b_j_list, dtype=np.intp),
+            bond_i=np.ascontiguousarray(b_i_list, dtype=np.int64)
+            if b_i_list
+            else EMPTY_I64,
+            bond_j=np.ascontiguousarray(b_j_list, dtype=np.int64)
+            if b_j_list
+            else EMPTY_I64,
             bond_pairs=tuple(b_pairs),
-            bond_degrees=bond_degrees,
+            bond_degrees=np.ascontiguousarray(bond_degrees, dtype=np.float64),
+            hinge_a=np.ascontiguousarray(h_a_list, dtype=np.int64)
+            if h_a_list
+            else EMPTY_I64,
+            hinge_p=np.ascontiguousarray(h_p_list, dtype=np.int64)
+            if h_p_list
+            else EMPTY_I64,
+            hinge_b=np.ascontiguousarray(h_b_list, dtype=np.int64)
+            if h_b_list
+            else EMPTY_I64,
             hinge_triples=tuple(h_triples),
         )
         self._topo_cache = topo
@@ -506,6 +554,24 @@ class InertialPhysicsSolver:
 
     def inspect(self, particles: Sequence[Particle]) -> PhysicsDiagnostics:
         _, ids, positions, velocities, radii, _, topo = self._read_state(particles)
+        numba_kernels = get_physics_kernels()
+        if numba_kernels is not None:
+            inspect_jit, _ = numba_kernels
+            config = self.config
+            ok, sp, ov, bl = inspect_jit(
+                positions,
+                velocities,
+                radii,
+                topo.bond_i,
+                topo.bond_j,
+                config.max_speed,
+                config.max_distance,
+                config.max_overlap,
+                config.max_bond_ratio,
+                config.max_cells,
+            )
+            if ok == 1:
+                return PhysicsDiagnostics(sp, ov, bl)
         return self._inspect_fast(ids, radii, positions, velocities, topo, "before")
 
     def can_batch(self) -> bool:
@@ -540,6 +606,313 @@ class InertialPhysicsSolver:
             cell_max_bend_angle=cell_max_bend_angle,
             unbonded_force_sum=unbonded_force_sum,
         )
+
+    def _execute_python_substep(
+        self,
+        ids: tuple[str, ...],
+        radii: np.ndarray,
+        masses: np.ndarray,
+        masses_col: np.ndarray,
+        topo: _TopoCache,
+        cur_positions: np.ndarray,
+        cur_velocities: np.ndarray,
+        *,
+        bond_specs: list[tuple[int, int, float, float]],
+        hinge_specs: list[tuple[int, int, int, float, float]],
+        ext_specs: list[tuple[int, float, float]],
+        bonded_index_pairs: frozenset[tuple[int, int]] | None,
+        record_unbonded: bool,
+        check_const_drag: bool,
+        pair_radii: np.ndarray | None,
+        overlap_thresh: np.ndarray | None,
+        bradii: np.ndarray | None,
+        bond_thresh: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, PhysicsDiagnostics, np.ndarray | None]:
+        global _TOTAL_PYTHON_SUBSTEPS
+        self._python_substeps_executed += 1
+        _TOTAL_PYTHON_SUBSTEPS += 1
+
+        config = self.config
+        n = len(ids)
+        drag = config.drag
+        dt = config.dt
+        rep_stiff = config.repulsion_stiffness
+        quad_drag = config.quadratic_drag
+        normal_drag = config.bond_normal_drag
+        half_normal = 0.5 * normal_drag
+        has_opt_in_drag = quad_drag > 0.0 or normal_drag > 0.0
+        has_python_loops = bool(bond_specs or hinge_specs)
+
+        sqrt = math.sqrt
+        atan2 = math.atan2
+        sin = math.sin
+        cos = math.cos
+        isfinite = math.isfinite
+
+        sub_unbonded_local: np.ndarray | None = None
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                if not record_unbonded:
+                    forces = compute_repulsion_forces_arrays(
+                        cur_positions, radii, stiffness=rep_stiff
+                    )
+                else:
+                    # Fresh per-substep buffer preserves exact accumulation order vs step().
+                    sub_unbonded_local = np.zeros((n, 2), dtype=float)
+                    forces = compute_repulsion_forces_arrays(
+                        cur_positions,
+                        radii,
+                        stiffness=rep_stiff,
+                        bonded_pairs=bonded_index_pairs,
+                        unbonded_out=sub_unbonded_local,
+                    )
+                forces -= drag * cur_velocities
+                if has_opt_in_drag:
+                    if quad_drag > 0.0:
+                        speeds = np.hypot(
+                            cur_velocities[:, 0], cur_velocities[:, 1]
+                        )
+                        bond_degrees = (
+                            topo.bond_degrees if normal_drag > 0.0 else 0.0
+                        )
+                        eff_factor = (
+                            (
+                                drag
+                                + quad_drag * speeds
+                                + half_normal * bond_degrees
+                            )
+                            * dt
+                            / masses
+                        )
+                        if np.any(eff_factor >= 1.0):
+                            affected = tuple(
+                                ids[idx_k]
+                                for idx_k in np.flatnonzero(eff_factor >= 1.0)
+                            )
+                            raise PhysicsFailure(
+                                "drag_stability_limit",
+                                "integration",
+                                affected,
+                                cur_positions,
+                                cur_velocities,
+                            )
+                        forces -= (quad_drag * speeds)[:, None] * cur_velocities
+                    elif check_const_drag:
+                        eff_factor = (
+                            (drag + half_normal * topo.bond_degrees)
+                            * dt
+                            / masses
+                        )
+                        if np.any(eff_factor >= 1.0):
+                            affected = tuple(
+                                ids[idx_k]
+                                for idx_k in np.flatnonzero(eff_factor >= 1.0)
+                            )
+                            raise PhysicsFailure(
+                                "drag_stability_limit",
+                                "integration",
+                                affected,
+                                cur_positions,
+                                cur_velocities,
+                            )
+                if has_python_loops:
+                    px = cur_positions[:, 0].tolist()
+                    py = cur_positions[:, 1].tolist()
+                    fx = forces[:, 0].tolist()
+                    fy = forces[:, 1].tolist()
+                    if bond_specs:
+                        if normal_drag > 0.0:
+                            vx = cur_velocities[:, 0].tolist()
+                            vy = cur_velocities[:, 1].tolist()
+                            for i, j, bk, bt in bond_specs:
+                                dx = px[j] - px[i]
+                                dy = py[j] - py[i]
+                                dist_sq = dx * dx + dy * dy
+                                if dist_sq == 0.0 or not isfinite(dist_sq):
+                                    raise PhysicsFailure(
+                                        "nonfinite_calculation",
+                                        "integration",
+                                        ids,
+                                        cur_positions,
+                                        cur_velocities,
+                                    )
+                                length = sqrt(dist_sq)
+                                scalar = bk * (length - bt)
+                                ffx = (scalar * dx) / length
+                                ffy = (scalar * dy) / length
+                                if not (isfinite(ffx) and isfinite(ffy)):
+                                    raise PhysicsFailure(
+                                        "nonfinite_calculation",
+                                        "integration",
+                                        ids,
+                                        cur_positions,
+                                        cur_velocities,
+                                    )
+                                fx[i] += ffx
+                                fy[i] += ffy
+                                fx[j] -= ffx
+                                fy[j] -= ffy
+                                ux = dx / length
+                                uy = dy / length
+                                vix = vx[i]
+                                viy = vy[i]
+                                vjx = vx[j]
+                                vjy = vy[j]
+                                di = vix * ux + viy * uy
+                                dj = vjx * ux + vjy * uy
+                                ndx_i = half_normal * (vix - di * ux)
+                                ndy_i = half_normal * (viy - di * uy)
+                                ndx_j = half_normal * (vjx - dj * ux)
+                                ndy_j = half_normal * (vjy - dj * uy)
+                                if not (
+                                    isfinite(ndx_i)
+                                    and isfinite(ndy_i)
+                                    and isfinite(ndx_j)
+                                    and isfinite(ndy_j)
+                                ):
+                                    raise PhysicsFailure(
+                                        "nonfinite_calculation",
+                                        "integration",
+                                        ids,
+                                        cur_positions,
+                                        cur_velocities,
+                                    )
+                                fx[i] -= ndx_i
+                                fy[i] -= ndy_i
+                                fx[j] -= ndx_j
+                                fy[j] -= ndy_j
+                        else:
+                            for i, j, bk, bt in bond_specs:
+                                dx = px[j] - px[i]
+                                dy = py[j] - py[i]
+                                dist_sq = dx * dx + dy * dy
+                                if dist_sq == 0.0 or not isfinite(dist_sq):
+                                    raise PhysicsFailure(
+                                        "nonfinite_calculation",
+                                        "integration",
+                                        ids,
+                                        cur_positions,
+                                        cur_velocities,
+                                    )
+                                length = sqrt(dist_sq)
+                                scalar = bk * (length - bt)
+                                ffx = (scalar * dx) / length
+                                ffy = (scalar * dy) / length
+                                if not (isfinite(ffx) and isfinite(ffy)):
+                                    raise PhysicsFailure(
+                                        "nonfinite_calculation",
+                                        "integration",
+                                        ids,
+                                        cur_positions,
+                                        cur_velocities,
+                                    )
+                                fx[i] += ffx
+                                fy[i] += ffy
+                                fx[j] -= ffx
+                                fy[j] -= ffy
+                    if hinge_specs:
+                        for ia, ip, ib, kh, ht in hinge_specs:
+                            d1x = px[ip] - px[ia]
+                            d1y = py[ip] - py[ia]
+                            d2x = px[ib] - px[ip]
+                            d2y = py[ib] - py[ip]
+                            r1_sq = d1x * d1x + d1y * d1y
+                            r2_sq = d2x * d2x + d2y * d2y
+                            if not (isfinite(r1_sq) and isfinite(r2_sq)):
+                                raise PhysicsFailure(
+                                    "nonfinite_calculation",
+                                    "integration",
+                                    ids,
+                                    cur_positions,
+                                    cur_velocities,
+                                )
+                            if r1_sq <= 1e-12 or r2_sq <= 1e-12:
+                                raise PhysicsFailure(
+                                    "degenerate_hinge",
+                                    "integration",
+                                    (ids[ia], ids[ip], ids[ib]),
+                                    cur_positions,
+                                    cur_velocities,
+                                )
+                            if kh == 0.0:
+                                continue
+                            cross = d1x * d2y - d1y * d2x
+                            dot = d1x * d2x + d1y * d2y
+                            if not (isfinite(cross) and isfinite(dot)):
+                                raise PhysicsFailure(
+                                    "nonfinite_calculation",
+                                    "integration",
+                                    ids,
+                                    cur_positions,
+                                    cur_velocities,
+                                )
+                            phi = atan2(cross, dot)
+                            diff_ang = phi - ht
+                            err = atan2(sin(diff_ang), cos(diff_ang))
+                            tau = -kh * err
+                            fa_x = (tau * (-d1y)) / r1_sq
+                            fa_y = (tau * d1x) / r1_sq
+                            fb_x = (tau * (-d2y)) / r2_sq
+                            fb_y = (tau * d2x) / r2_sq
+                            if not (
+                                isfinite(fa_x)
+                                and isfinite(fa_y)
+                                and isfinite(fb_x)
+                                and isfinite(fb_y)
+                            ):
+                                raise PhysicsFailure(
+                                    "nonfinite_calculation",
+                                    "integration",
+                                    ids,
+                                    cur_positions,
+                                    cur_velocities,
+                                )
+                            fx[ia] += fa_x
+                            fy[ia] += fa_y
+                            fx[ib] += fb_x
+                            fy[ib] += fb_y
+                            fx[ip] -= fa_x + fb_x
+                            fy[ip] -= fa_y + fb_y
+                    forces[:, 0] = fx
+                    forces[:, 1] = fy
+                    if not np.isfinite(forces).all():
+                        raise PhysicsFailure(
+                            "nonfinite_calculation",
+                            "integration",
+                            ids,
+                            cur_positions,
+                            cur_velocities,
+                        )
+                if ext_specs:
+                    for e_idx, e_fx, e_fy in ext_specs:
+                        forces[e_idx, 0] += e_fx
+                        forces[e_idx, 1] += e_fy
+                new_vel = cur_velocities + forces / masses_col * dt
+                new_pos = cur_positions + new_vel * dt
+        except PhysicsFailure:
+            raise
+        except (FloatingPointError, OverflowError, ZeroDivisionError) as exc:
+            raise PhysicsFailure(
+                "nonfinite_calculation",
+                "integration",
+                ids,
+                cur_positions,
+                cur_velocities,
+            ) from exc
+
+        after_local = self._inspect_fast(
+            ids,
+            radii,
+            new_pos,
+            new_vel,
+            topo,
+            "after",
+            pair_radii=pair_radii,
+            overlap_thresh=overlap_thresh,
+            bradii=bradii,
+            bond_thresh=bond_thresh,
+        )
+        return new_pos, new_vel, after_local, sub_unbonded_local
 
     def step_many(
         self,
@@ -578,27 +951,68 @@ class InertialPhysicsSolver:
         overlap_thresh: np.ndarray | None = None
         bradii: np.ndarray | None = None
         bond_thresh: np.ndarray | None = None
-        if n <= config.max_cells:
-            if n >= 2:
-                idx_i, idx_j = _triu_pairs(n)
-                pair_radii = radii[idx_i] + radii[idx_j]
-                overlap_thresh = pair_radii * (1 - config.max_overlap)
-            if topo.bond_i.size:
-                bradii = radii[topo.bond_i] + radii[topo.bond_j]
-                bond_thresh = bradii * config.max_bond_ratio
 
-        before = self._inspect_fast(
-            ids,
-            radii,
-            positions,
-            velocities,
-            topo,
-            "before",
-            pair_radii=pair_radii,
-            overlap_thresh=overlap_thresh,
-            bradii=bradii,
-            bond_thresh=bond_thresh,
-        )
+        numba_kernels = get_physics_kernels()
+        if numba_kernels is not None:
+            inspect_jit, step_jit = numba_kernels
+            ok_b, b_sp, b_ov, b_bl = inspect_jit(
+                positions,
+                velocities,
+                radii,
+                topo.bond_i,
+                topo.bond_j,
+                config.max_speed,
+                config.max_distance,
+                config.max_overlap,
+                config.max_bond_ratio,
+                config.max_cells,
+            )
+            if ok_b == 1:
+                before = PhysicsDiagnostics(b_sp, b_ov, b_bl)
+            else:
+                if n <= config.max_cells:
+                    if n >= 2:
+                        idx_i, idx_j = _triu_pairs(n)
+                        pair_radii = radii[idx_i] + radii[idx_j]
+                        overlap_thresh = pair_radii * (1 - config.max_overlap)
+                    if topo.bond_i.size:
+                        bradii = radii[topo.bond_i] + radii[topo.bond_j]
+                        bond_thresh = bradii * config.max_bond_ratio
+                before = self._inspect_fast(
+                    ids,
+                    radii,
+                    positions,
+                    velocities,
+                    topo,
+                    "before",
+                    pair_radii=pair_radii,
+                    overlap_thresh=overlap_thresh,
+                    bradii=bradii,
+                    bond_thresh=bond_thresh,
+                )
+        else:
+            inspect_jit = None
+            step_jit = None
+            if n <= config.max_cells:
+                if n >= 2:
+                    idx_i, idx_j = _triu_pairs(n)
+                    pair_radii = radii[idx_i] + radii[idx_j]
+                    overlap_thresh = pair_radii * (1 - config.max_overlap)
+                if topo.bond_i.size:
+                    bradii = radii[topo.bond_i] + radii[topo.bond_j]
+                    bond_thresh = bradii * config.max_bond_ratio
+            before = self._inspect_fast(
+                ids,
+                radii,
+                positions,
+                velocities,
+                topo,
+                "before",
+                pair_radii=pair_radii,
+                overlap_thresh=overlap_thresh,
+                bradii=bradii,
+                bond_thresh=bond_thresh,
+            )
         external = validate_external_forces(external_forces, ids)
         commands = {} if commands is None else commands
         for cell_id, value in commands.items():
@@ -688,91 +1102,196 @@ class InertialPhysicsSolver:
             return before
 
         # Precompute per-bond, per-hinge, and external-force constants once per interval.
+        m_bonds = len(topo.bond_pairs)
+        m_hinges = len(topo.hinge_triples)
+        m_ext = len(external)
+
         bond_specs: list[tuple[int, int, float, float]] = []
-        if topo.bond_pairs:
+        bond_k_arr = EMPTY_F64
+        bond_target_arr = EMPTY_F64
+        if m_bonds:
+            if step_jit is not None:
+                bond_k_arr = np.empty(m_bonds, dtype=np.float64)
+                bond_target_arr = np.empty(m_bonds, dtype=np.float64)
             if resolved_stiffness is None and resolved_strain is None:
                 k_uniform = config.spring_stiffness
                 s_uniform = config.max_strain
-                for i, j, bond in topo.bond_pairs:
-                    command = 0.5 * (
-                        commands.get(bond.first, 0) + commands.get(bond.second, 0)
-                    )
-                    target = (float(radii[i]) + float(radii[j])) * (
-                        1 + s_uniform * command
-                    )
-                    bond_specs.append((i, j, k_uniform, target))
+                if step_jit is not None:
+                    for b_idx, (i, j, bond) in enumerate(topo.bond_pairs):
+                        command = 0.5 * (
+                            commands.get(bond.first, 0) + commands.get(bond.second, 0)
+                        )
+                        bond_k_arr[b_idx] = k_uniform
+                        bond_target_arr[b_idx] = (
+                            float(radii[i]) + float(radii[j])
+                        ) * (1 + s_uniform * command)
+                else:
+                    for i, j, bond in topo.bond_pairs:
+                        command = 0.5 * (
+                            commands.get(bond.first, 0) + commands.get(bond.second, 0)
+                        )
+                        target = (float(radii[i]) + float(radii[j])) * (
+                            1 + s_uniform * command
+                        )
+                        bond_specs.append((i, j, k_uniform, target))
             else:
                 k_default = config.spring_stiffness
                 s_default = config.max_strain
-                for i, j, bond in topo.bond_pairs:
-                    s_i = (
-                        s_default
-                        if resolved_strain is None
-                        else resolved_strain.get(bond.first, s_default)
-                    )
-                    s_j = (
-                        s_default
-                        if resolved_strain is None
-                        else resolved_strain.get(bond.second, s_default)
-                    )
-                    k_i = (
-                        k_default
-                        if resolved_stiffness is None
-                        else resolved_stiffness.get(bond.first, k_default)
-                    )
-                    k_j = (
-                        k_default
-                        if resolved_stiffness is None
-                        else resolved_stiffness.get(bond.second, k_default)
-                    )
-                    eps = 0.5 * (
-                        s_i * commands.get(bond.first, 0.0)
-                        + s_j * commands.get(bond.second, 0.0)
-                    )
-                    target = (float(radii[i]) + float(radii[j])) * (1.0 + eps)
-                    k_ij = 0.5 * (k_i + k_j)
-                    bond_specs.append((i, j, k_ij, target))
+                if step_jit is not None:
+                    for b_idx, (i, j, bond) in enumerate(topo.bond_pairs):
+                        s_i = (
+                            s_default
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.first, s_default)
+                        )
+                        s_j = (
+                            s_default
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.second, s_default)
+                        )
+                        k_i = (
+                            k_default
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(bond.first, k_default)
+                        )
+                        k_j = (
+                            k_default
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(bond.second, k_default)
+                        )
+                        eps = 0.5 * (
+                            s_i * commands.get(bond.first, 0.0)
+                            + s_j * commands.get(bond.second, 0.0)
+                        )
+                        bond_k_arr[b_idx] = 0.5 * (k_i + k_j)
+                        bond_target_arr[b_idx] = (
+                            float(radii[i]) + float(radii[j])
+                        ) * (1.0 + eps)
+                else:
+                    for i, j, bond in topo.bond_pairs:
+                        s_i = (
+                            s_default
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.first, s_default)
+                        )
+                        s_j = (
+                            s_default
+                            if resolved_strain is None
+                            else resolved_strain.get(bond.second, s_default)
+                        )
+                        k_i = (
+                            k_default
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(bond.first, k_default)
+                        )
+                        k_j = (
+                            k_default
+                            if resolved_stiffness is None
+                            else resolved_stiffness.get(bond.second, k_default)
+                        )
+                        eps = 0.5 * (
+                            s_i * commands.get(bond.first, 0.0)
+                            + s_j * commands.get(bond.second, 0.0)
+                        )
+                        target = (float(radii[i]) + float(radii[j])) * (1.0 + eps)
+                        k_ij = 0.5 * (k_i + k_j)
+                        bond_specs.append((i, j, k_ij, target))
 
         hinge_specs: list[tuple[int, int, int, float, float]] = []
-        if topo.hinge_triples:
+        hinge_k_arr = EMPTY_F64
+        hinge_target_arr = EMPTY_F64
+        if m_hinges:
             b_cmds = {} if resolved_bend_cmds is None else resolved_bend_cmds
-            for ia, ip, ib, hinge in topo.hinge_triples:
-                if resolved_bend_k is None:
-                    hinge_specs.append((ia, ip, ib, 0.0, 0.0))
-                    continue
-                k_a = resolved_bend_k.get(hinge.first, 0.0)
-                k_p = resolved_bend_k.get(hinge.pivot, 0.0)
-                k_b = resolved_bend_k.get(hinge.second, 0.0)
-                k_h = 0.25 * k_a + 0.50 * k_p + 0.25 * k_b
-                if k_h == 0.0:
-                    hinge_specs.append((ia, ip, ib, 0.0, 0.0))
-                    continue
-                ang_a = (
-                    0.0
-                    if resolved_bend_ang is None
-                    else resolved_bend_ang.get(hinge.first, 0.0)
-                )
-                ang_p = (
-                    0.0
-                    if resolved_bend_ang is None
-                    else resolved_bend_ang.get(hinge.pivot, 0.0)
-                )
-                ang_b = (
-                    0.0
-                    if resolved_bend_ang is None
-                    else resolved_bend_ang.get(hinge.second, 0.0)
-                )
-                delta = (
-                    0.25 * ang_a * float(b_cmds.get(hinge.first, 0.0))
-                    + 0.50 * ang_p * float(b_cmds.get(hinge.pivot, 0.0))
-                    + 0.25 * ang_b * float(b_cmds.get(hinge.second, 0.0))
-                )
-                hinge_specs.append((ia, ip, ib, k_h, hinge.rest_angle + delta))
+            if step_jit is not None:
+                hinge_k_arr = np.empty(m_hinges, dtype=np.float64)
+                hinge_target_arr = np.empty(m_hinges, dtype=np.float64)
+                for h_idx, (ia, ip, ib, hinge) in enumerate(topo.hinge_triples):
+                    if resolved_bend_k is None:
+                        hinge_k_arr[h_idx] = 0.0
+                        hinge_target_arr[h_idx] = 0.0
+                        continue
+                    k_a = resolved_bend_k.get(hinge.first, 0.0)
+                    k_p = resolved_bend_k.get(hinge.pivot, 0.0)
+                    k_b = resolved_bend_k.get(hinge.second, 0.0)
+                    k_h = 0.25 * k_a + 0.50 * k_p + 0.25 * k_b
+                    if k_h == 0.0:
+                        hinge_k_arr[h_idx] = 0.0
+                        hinge_target_arr[h_idx] = 0.0
+                        continue
+                    ang_a = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.first, 0.0)
+                    )
+                    ang_p = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.pivot, 0.0)
+                    )
+                    ang_b = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.second, 0.0)
+                    )
+                    delta = (
+                        0.25 * ang_a * float(b_cmds.get(hinge.first, 0.0))
+                        + 0.50 * ang_p * float(b_cmds.get(hinge.pivot, 0.0))
+                        + 0.25 * ang_b * float(b_cmds.get(hinge.second, 0.0))
+                    )
+                    hinge_k_arr[h_idx] = k_h
+                    hinge_target_arr[h_idx] = hinge.rest_angle + delta
+            else:
+                for ia, ip, ib, hinge in topo.hinge_triples:
+                    if resolved_bend_k is None:
+                        hinge_specs.append((ia, ip, ib, 0.0, 0.0))
+                        continue
+                    k_a = resolved_bend_k.get(hinge.first, 0.0)
+                    k_p = resolved_bend_k.get(hinge.pivot, 0.0)
+                    k_b = resolved_bend_k.get(hinge.second, 0.0)
+                    k_h = 0.25 * k_a + 0.50 * k_p + 0.25 * k_b
+                    if k_h == 0.0:
+                        hinge_specs.append((ia, ip, ib, 0.0, 0.0))
+                        continue
+                    ang_a = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.first, 0.0)
+                    )
+                    ang_p = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.pivot, 0.0)
+                    )
+                    ang_b = (
+                        0.0
+                        if resolved_bend_ang is None
+                        else resolved_bend_ang.get(hinge.second, 0.0)
+                    )
+                    delta = (
+                        0.25 * ang_a * float(b_cmds.get(hinge.first, 0.0))
+                        + 0.50 * ang_p * float(b_cmds.get(hinge.pivot, 0.0))
+                        + 0.25 * ang_b * float(b_cmds.get(hinge.second, 0.0))
+                    )
+                    hinge_specs.append((ia, ip, ib, k_h, hinge.rest_angle + delta))
 
-        ext_specs: list[tuple[int, float, float]] = [
-            (index[cell_id], float(vec[0]), float(vec[1]))
-            for cell_id, vec in external.items()
-        ]
+        ext_specs: list[tuple[int, float, float]] = []
+        ext_idx_arr = EMPTY_I64
+        ext_fx_arr = EMPTY_F64
+        ext_fy_arr = EMPTY_F64
+        if m_ext:
+            if step_jit is not None:
+                ext_idx_arr = np.empty(m_ext, dtype=np.int64)
+                ext_fx_arr = np.empty(m_ext, dtype=np.float64)
+                ext_fy_arr = np.empty(m_ext, dtype=np.float64)
+                for e_i, (cell_id, vec) in enumerate(external.items()):
+                    ext_idx_arr[e_i] = index[cell_id]
+                    ext_fx_arr[e_i] = float(vec[0])
+                    ext_fy_arr[e_i] = float(vec[1])
+            else:
+                ext_specs = [
+                    (index[cell_id], float(vec[0]), float(vec[1]))
+                    for cell_id, vec in external.items()
+                ]
 
         completed = 0
         max_speed = before.max_speed
@@ -785,307 +1304,218 @@ class InertialPhysicsSolver:
         rep_stiff = config.repulsion_stiffness
         quad_drag = config.quadratic_drag
         normal_drag = config.bond_normal_drag
-        half_normal = 0.5 * normal_drag
         has_opt_in_drag = quad_drag > 0.0 or normal_drag > 0.0
         masses_col = masses[:, None]
         const_drag_checked = False
-        has_python_loops = bool(bond_specs or hinge_specs)
-
-        sqrt = math.sqrt
-        atan2 = math.atan2
-        sin = math.sin
-        cos = math.cos
-        isfinite = math.isfinite
 
         bonded_index_pairs: frozenset[tuple[int, int]] | None = None
         unbonded_acc: np.ndarray | None = None
         if unbonded_force_sum is not None:
-            bonded_index_pairs = frozenset(
-                (ia, ib) if ia < ib else (ib, ia) for ia, ib, _ in topo.bond_pairs
-            )
             unbonded_acc = np.zeros((n, 2), dtype=float)
+            if step_jit is None:
+                bonded_index_pairs = frozenset(
+                    (ia, ib) if ia < ib else (ib, ia)
+                    for ia, ib, _ in topo.bond_pairs
+                )
 
         try:
-            for k in range(n_substeps):
-                if k > 0 and on_substep_check is not None:
-                    on_substep_check()
-                sub_unbonded: np.ndarray | None = None
-                try:
-                    with np.errstate(over="raise", invalid="raise", divide="raise"):
-                        if unbonded_acc is None:
-                            forces = compute_repulsion_forces_arrays(
-                                positions, radii, stiffness=rep_stiff
-                            )
-                        else:
-                            # Fresh per-substep buffer preserves exact accumulation order vs step().
-                            sub_unbonded = np.zeros((n, 2), dtype=float)
-                            forces = compute_repulsion_forces_arrays(
-                                positions,
-                                radii,
-                                stiffness=rep_stiff,
-                                bonded_pairs=bonded_index_pairs,
-                                unbonded_out=sub_unbonded,
-                            )
-                        forces -= drag * velocities
-                        if has_opt_in_drag:
-                            if quad_drag > 0.0:
-                                speeds = np.hypot(velocities[:, 0], velocities[:, 1])
-                                bond_degrees = (
-                                    topo.bond_degrees if normal_drag > 0.0 else 0.0
-                                )
-                                eff_factor = (
-                                    (
-                                        drag
-                                        + quad_drag * speeds
-                                        + half_normal * bond_degrees
-                                    )
-                                    * dt
-                                    / masses
-                                )
-                                if np.any(eff_factor >= 1.0):
-                                    affected = tuple(
-                                        ids[idx_k]
-                                        for idx_k in np.flatnonzero(eff_factor >= 1.0)
-                                    )
-                                    raise PhysicsFailure(
-                                        "drag_stability_limit",
-                                        "integration",
-                                        affected,
-                                        positions,
-                                        velocities,
-                                    )
-                                forces -= (quad_drag * speeds)[:, None] * velocities
-                            elif not const_drag_checked:
-                                eff_factor = (
-                                    (drag + half_normal * topo.bond_degrees)
-                                    * dt
-                                    / masses
-                                )
-                                if np.any(eff_factor >= 1.0):
-                                    affected = tuple(
-                                        ids[idx_k]
-                                        for idx_k in np.flatnonzero(eff_factor >= 1.0)
-                                    )
-                                    raise PhysicsFailure(
-                                        "drag_stability_limit",
-                                        "integration",
-                                        affected,
-                                        positions,
-                                        velocities,
-                                    )
-                                const_drag_checked = True
-                        if has_python_loops:
-                            px = positions[:, 0].tolist()
-                            py = positions[:, 1].tolist()
-                            fx = forces[:, 0].tolist()
-                            fy = forces[:, 1].tolist()
-                            if bond_specs:
-                                if normal_drag > 0.0:
-                                    vx = velocities[:, 0].tolist()
-                                    vy = velocities[:, 1].tolist()
-                                    for i, j, bk, bt in bond_specs:
-                                        dx = px[j] - px[i]
-                                        dy = py[j] - py[i]
-                                        dist_sq = dx * dx + dy * dy
-                                        if dist_sq == 0.0 or not isfinite(dist_sq):
-                                            raise PhysicsFailure(
-                                                "nonfinite_calculation",
-                                                "integration",
-                                                ids,
-                                                positions,
-                                                velocities,
-                                            )
-                                        length = sqrt(dist_sq)
-                                        scalar = bk * (length - bt)
-                                        ffx = (scalar * dx) / length
-                                        ffy = (scalar * dy) / length
-                                        if not (isfinite(ffx) and isfinite(ffy)):
-                                            raise PhysicsFailure(
-                                                "nonfinite_calculation",
-                                                "integration",
-                                                ids,
-                                                positions,
-                                                velocities,
-                                            )
-                                        fx[i] += ffx
-                                        fy[i] += ffy
-                                        fx[j] -= ffx
-                                        fy[j] -= ffy
-                                        ux = dx / length
-                                        uy = dy / length
-                                        vix = vx[i]
-                                        viy = vy[i]
-                                        vjx = vx[j]
-                                        vjy = vy[j]
-                                        di = vix * ux + viy * uy
-                                        dj = vjx * ux + vjy * uy
-                                        ndx_i = half_normal * (vix - di * ux)
-                                        ndy_i = half_normal * (viy - di * uy)
-                                        ndx_j = half_normal * (vjx - dj * ux)
-                                        ndy_j = half_normal * (vjy - dj * uy)
-                                        if not (
-                                            isfinite(ndx_i)
-                                            and isfinite(ndy_i)
-                                            and isfinite(ndx_j)
-                                            and isfinite(ndy_j)
-                                        ):
-                                            raise PhysicsFailure(
-                                                "nonfinite_calculation",
-                                                "integration",
-                                                ids,
-                                                positions,
-                                                velocities,
-                                            )
-                                        fx[i] -= ndx_i
-                                        fy[i] -= ndy_i
-                                        fx[j] -= ndx_j
-                                        fy[j] -= ndy_j
-                                else:
-                                    for i, j, bk, bt in bond_specs:
-                                        dx = px[j] - px[i]
-                                        dy = py[j] - py[i]
-                                        dist_sq = dx * dx + dy * dy
-                                        if dist_sq == 0.0 or not isfinite(dist_sq):
-                                            raise PhysicsFailure(
-                                                "nonfinite_calculation",
-                                                "integration",
-                                                ids,
-                                                positions,
-                                                velocities,
-                                            )
-                                        length = sqrt(dist_sq)
-                                        scalar = bk * (length - bt)
-                                        ffx = (scalar * dx) / length
-                                        ffy = (scalar * dy) / length
-                                        if not (isfinite(ffx) and isfinite(ffy)):
-                                            raise PhysicsFailure(
-                                                "nonfinite_calculation",
-                                                "integration",
-                                                ids,
-                                                positions,
-                                                velocities,
-                                            )
-                                        fx[i] += ffx
-                                        fy[i] += ffy
-                                        fx[j] -= ffx
-                                        fy[j] -= ffy
-                            if hinge_specs:
-                                for ia, ip, ib, kh, ht in hinge_specs:
-                                    d1x = px[ip] - px[ia]
-                                    d1y = py[ip] - py[ia]
-                                    d2x = px[ib] - px[ip]
-                                    d2y = py[ib] - py[ip]
-                                    r1_sq = d1x * d1x + d1y * d1y
-                                    r2_sq = d2x * d2x + d2y * d2y
-                                    if not (isfinite(r1_sq) and isfinite(r2_sq)):
-                                        raise PhysicsFailure(
-                                            "nonfinite_calculation",
-                                            "integration",
-                                            ids,
-                                            positions,
-                                            velocities,
-                                        )
-                                    if r1_sq <= 1e-12 or r2_sq <= 1e-12:
-                                        raise PhysicsFailure(
-                                            "degenerate_hinge",
-                                            "integration",
-                                            (ids[ia], ids[ip], ids[ib]),
-                                            positions,
-                                            velocities,
-                                        )
-                                    if kh == 0.0:
-                                        continue
-                                    cross = d1x * d2y - d1y * d2x
-                                    dot = d1x * d2x + d1y * d2y
-                                    if not (isfinite(cross) and isfinite(dot)):
-                                        raise PhysicsFailure(
-                                            "nonfinite_calculation",
-                                            "integration",
-                                            ids,
-                                            positions,
-                                            velocities,
-                                        )
-                                    phi = atan2(cross, dot)
-                                    diff_ang = phi - ht
-                                    err = atan2(sin(diff_ang), cos(diff_ang))
-                                    tau = -kh * err
-                                    fa_x = (tau * (-d1y)) / r1_sq
-                                    fa_y = (tau * d1x) / r1_sq
-                                    fb_x = (tau * (-d2y)) / r2_sq
-                                    fb_y = (tau * d2x) / r2_sq
-                                    if not (
-                                        isfinite(fa_x)
-                                        and isfinite(fa_y)
-                                        and isfinite(fb_x)
-                                        and isfinite(fb_y)
-                                    ):
-                                        raise PhysicsFailure(
-                                            "nonfinite_calculation",
-                                            "integration",
-                                            ids,
-                                            positions,
-                                            velocities,
-                                        )
-                                    fx[ia] += fa_x
-                                    fy[ia] += fa_y
-                                    fx[ib] += fb_x
-                                    fy[ib] += fb_y
-                                    fx[ip] -= fa_x + fb_x
-                                    fy[ip] -= fa_y + fb_y
-                            forces[:, 0] = fx
-                            forces[:, 1] = fy
-                            if not np.isfinite(forces).all():
-                                raise PhysicsFailure(
-                                    "nonfinite_calculation",
-                                    "integration",
-                                    ids,
-                                    positions,
-                                    velocities,
-                                )
-                        if ext_specs:
-                            for e_idx, e_fx, e_fy in ext_specs:
-                                forces[e_idx, 0] += e_fx
-                                forces[e_idx, 1] += e_fy
-                        new_velocity = velocities + forces / masses_col * dt
-                        new_position = positions + new_velocity * dt
-                except PhysicsFailure:
-                    raise
-                except (FloatingPointError, OverflowError, ZeroDivisionError) as exc:
-                    raise PhysicsFailure(
-                        "nonfinite_calculation", "integration", ids, positions, velocities
-                    ) from exc
+            if step_jit is not None:
+                # Double-buffered scratch arrays prevent aliasing/corruption on ok==0 fallback.
+                cur_pos = positions
+                nxt_pos = np.empty((n, 2), dtype=np.float64)
+                cur_vel = velocities
+                nxt_vel = np.empty((n, 2), dtype=np.float64)
+                forces_scratch = np.empty((n, 2), dtype=np.float64)
+                if unbonded_acc is not None:
+                    record_unbonded = True
+                    bonded_mask = self._get_bonded_mask(topo)
+                    sub_unbonded_buf = np.empty((n, 2), dtype=np.float64)
+                else:
+                    record_unbonded = False
+                    bonded_mask = DUMMY_MASK_U8
+                    sub_unbonded_buf = DUMMY_UNBONDED_F64
 
-                after = self._inspect_fast(
-                    ids,
-                    radii,
-                    new_position,
-                    new_velocity,
-                    topo,
-                    "after",
-                    pair_radii=pair_radii,
-                    overlap_thresh=overlap_thresh,
-                    bradii=bradii,
-                    bond_thresh=bond_thresh,
-                )
-                positions = new_position
-                velocities = new_velocity
-                if unbonded_acc is not None and sub_unbonded is not None:
-                    unbonded_acc += sub_unbonded
-                completed = k + 1
-                step_diag = PhysicsDiagnostics(
-                    max(prev_diag.max_speed, after.max_speed),
-                    max(prev_diag.max_overlap, after.max_overlap),
-                    max(prev_diag.max_bond_length, after.max_bond_length),
-                )
-                if step_diag.max_speed > max_speed:
-                    max_speed = step_diag.max_speed
-                if step_diag.max_overlap > max_overlap:
-                    max_overlap = step_diag.max_overlap
-                if step_diag.max_bond_length > max_bond_length:
-                    max_bond_length = step_diag.max_bond_length
-                prev_diag = after
-                if on_substep_done is not None:
-                    on_substep_done(step_diag)
+                for k in range(n_substeps):
+                    if k > 0 and on_substep_check is not None:
+                        on_substep_check()
+                    ok, a_sp, a_ov, a_bl = step_jit(
+                        cur_pos,
+                        cur_vel,
+                        radii,
+                        masses,
+                        topo.bond_i,
+                        topo.bond_j,
+                        bond_k_arr,
+                        bond_target_arr,
+                        topo.bond_degrees,
+                        bonded_mask,
+                        topo.hinge_a,
+                        topo.hinge_p,
+                        topo.hinge_b,
+                        hinge_k_arr,
+                        hinge_target_arr,
+                        ext_idx_arr,
+                        ext_fx_arr,
+                        ext_fy_arr,
+                        dt,
+                        drag,
+                        rep_stiff,
+                        quad_drag,
+                        normal_drag,
+                        config.max_speed,
+                        config.max_distance,
+                        config.max_overlap,
+                        config.max_bond_ratio,
+                        config.max_cells,
+                        record_unbonded,
+                        forces_scratch,
+                        nxt_pos,
+                        nxt_vel,
+                        sub_unbonded_buf,
+                    )
+                    if ok == 1:
+                        cur_pos, nxt_pos = nxt_pos, cur_pos
+                        cur_vel, nxt_vel = nxt_vel, cur_vel
+                        positions = cur_pos
+                        velocities = cur_vel
+                        if unbonded_acc is not None:
+                            unbonded_acc += sub_unbonded_buf
+                        global _TOTAL_NUMBA_SUBSTEPS
+                        self._numba_substeps_executed += 1
+                        _TOTAL_NUMBA_SUBSTEPS += 1
+                        after = PhysicsDiagnostics(a_sp, a_ov, a_bl)
+                    else:
+                        if m_bonds and not bond_specs:
+                            bond_specs = [
+                                (
+                                    int(topo.bond_i[b_idx]),
+                                    int(topo.bond_j[b_idx]),
+                                    float(bond_k_arr[b_idx]),
+                                    float(bond_target_arr[b_idx]),
+                                )
+                                for b_idx in range(m_bonds)
+                            ]
+                        if m_hinges and not hinge_specs:
+                            hinge_specs = [
+                                (
+                                    int(topo.hinge_a[h_idx]),
+                                    int(topo.hinge_p[h_idx]),
+                                    int(topo.hinge_b[h_idx]),
+                                    float(hinge_k_arr[h_idx]),
+                                    float(hinge_target_arr[h_idx]),
+                                )
+                                for h_idx in range(m_hinges)
+                            ]
+                        if m_ext and not ext_specs:
+                            ext_specs = [
+                                (
+                                    int(ext_idx_arr[e_idx]),
+                                    float(ext_fx_arr[e_idx]),
+                                    float(ext_fy_arr[e_idx]),
+                                )
+                                for e_idx in range(m_ext)
+                            ]
+                        if unbonded_acc is not None and bonded_index_pairs is None:
+                            bonded_index_pairs = frozenset(
+                                (ia, ib) if ia < ib else (ib, ia)
+                                for ia, ib, _ in topo.bond_pairs
+                            )
+                        if pair_radii is None and n >= 2 and n <= config.max_cells:
+                            idx_i, idx_j = _triu_pairs(n)
+                            pair_radii = radii[idx_i] + radii[idx_j]
+                            overlap_thresh = pair_radii * (1 - config.max_overlap)
+                        if bond_thresh is None and topo.bond_i.size and n <= config.max_cells:
+                            bradii = radii[topo.bond_i] + radii[topo.bond_j]
+                            bond_thresh = bradii * config.max_bond_ratio
+                        new_position, new_velocity, after, sub_unbonded = (
+                            self._execute_python_substep(
+                                ids,
+                                radii,
+                                masses,
+                                masses_col,
+                                topo,
+                                cur_pos,
+                                cur_vel,
+                                bond_specs=bond_specs,
+                                hinge_specs=hinge_specs,
+                                ext_specs=ext_specs,
+                                bonded_index_pairs=bonded_index_pairs,
+                                record_unbonded=unbonded_acc is not None,
+                                check_const_drag=True,
+                                pair_radii=pair_radii,
+                                overlap_thresh=overlap_thresh,
+                                bradii=bradii,
+                                bond_thresh=bond_thresh,
+                            )
+                        )
+                        cur_pos = new_position
+                        cur_vel = new_velocity
+                        positions = cur_pos
+                        velocities = cur_vel
+                        if unbonded_acc is not None and sub_unbonded is not None:
+                            unbonded_acc += sub_unbonded
+                    completed = k + 1
+                    step_diag = PhysicsDiagnostics(
+                        max(prev_diag.max_speed, after.max_speed),
+                        max(prev_diag.max_overlap, after.max_overlap),
+                        max(prev_diag.max_bond_length, after.max_bond_length),
+                    )
+                    if step_diag.max_speed > max_speed:
+                        max_speed = step_diag.max_speed
+                    if step_diag.max_overlap > max_overlap:
+                        max_overlap = step_diag.max_overlap
+                    if step_diag.max_bond_length > max_bond_length:
+                        max_bond_length = step_diag.max_bond_length
+                    prev_diag = after
+                    if on_substep_done is not None:
+                        on_substep_done(step_diag)
+            else:
+                record_unb_py = unbonded_acc is not None
+                for k in range(n_substeps):
+                    if k > 0 and on_substep_check is not None:
+                        on_substep_check()
+                    new_position, new_velocity, after, sub_unbonded = (
+                        self._execute_python_substep(
+                            ids,
+                            radii,
+                            masses,
+                            masses_col,
+                            topo,
+                            positions,
+                            velocities,
+                            bond_specs=bond_specs,
+                            hinge_specs=hinge_specs,
+                            ext_specs=ext_specs,
+                            bonded_index_pairs=bonded_index_pairs,
+                            record_unbonded=record_unb_py,
+                            check_const_drag=not const_drag_checked,
+                            pair_radii=pair_radii,
+                            overlap_thresh=overlap_thresh,
+                            bradii=bradii,
+                            bond_thresh=bond_thresh,
+                        )
+                    )
+                    if has_opt_in_drag and quad_drag == 0.0:
+                        const_drag_checked = True
+                    positions = new_position
+                    velocities = new_velocity
+                    if unbonded_acc is not None and sub_unbonded is not None:
+                        unbonded_acc += sub_unbonded
+                    completed = k + 1
+                    step_diag = PhysicsDiagnostics(
+                        max(prev_diag.max_speed, after.max_speed),
+                        max(prev_diag.max_overlap, after.max_overlap),
+                        max(prev_diag.max_bond_length, after.max_bond_length),
+                    )
+                    if step_diag.max_speed > max_speed:
+                        max_speed = step_diag.max_speed
+                    if step_diag.max_overlap > max_overlap:
+                        max_overlap = step_diag.max_overlap
+                    if step_diag.max_bond_length > max_bond_length:
+                        max_bond_length = step_diag.max_bond_length
+                    prev_diag = after
+                    if on_substep_done is not None:
+                        on_substep_done(step_diag)
         finally:
             if completed > 0:
                 for i, particle in enumerate(ordered):

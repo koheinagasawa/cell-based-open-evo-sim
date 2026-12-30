@@ -25,6 +25,7 @@ from simulation.policies import ConstantMaintenance
 from simulation.world import World
 
 _MAX_NEIGHBOR_INPUT_SLOTS = 4
+_TOTAL_FAST_PHYSICS_INTERVALS: int = 0
 
 
 class MinimalOrganismInterpreter(SlotBasedInterpreter):
@@ -245,6 +246,19 @@ class MinimalOrganismWorld(World):
         self.pending_births: list[_BirthReservation] = []
         self.physics_steps = 0
         self._fast_physics_intervals = 0
+        self._numba_physics_substeps = 0
+        self._python_physics_substeps = 0
+        self._neighbor_cache: (
+            tuple[
+                tuple[PhysicalBond, ...],
+                tuple[Cell, ...],
+                frozenset[PhysicalBond] | None,
+                dict[str, Cell],
+                dict[str, tuple[Cell, ...]],
+                dict[str, str],
+            ]
+            | None
+        ) = None
         self.failed = False
         self.failure: dict | None = None
         self._next_birth_order = 1
@@ -343,44 +357,112 @@ class MinimalOrganismWorld(World):
     def _base_inputs_and_neighbors(
         self, cell_id: str
     ) -> tuple[np.ndarray, list[_BodyCell]]:
-        cells = {c.id: c for c in self.cells}
-        cell = cells[cell_id]
-        neighbors = []
-        for bond in self.physics_solver.bonds:
-            if bond.first == cell_id:
-                other = cells[bond.second]
-            elif bond.second == cell_id:
-                other = cells[bond.first]
-            else:
-                continue
-            neighbors.append(
-                (
-                    (
-                        max(cell.birth_order, other.birth_order),
-                        self._is_adhesion_bond(bond),
-                        other.birth_order,
-                    ),
-                    other,
-                )
-            )
-        neighbors.sort(key=lambda pair: pair[0])
-        if len(neighbors) > _MAX_NEIGHBOR_INPUT_SLOTS:
-            raise ValueError("physical input slots exceed four")
-        ordered_neighbors = [other for _, other in neighbors]
-        relative = np.zeros((_MAX_NEIGHBOR_INPUT_SLOTS, 2))
-        mask = np.zeros(_MAX_NEIGHBOR_INPUT_SLOTS)
-        for slot, other in enumerate(ordered_neighbors):
-            relative[slot] = other.position - cell.position
-            mask[slot] = 1
-        base = np.concatenate(
+        solver_bonds = self.physics_solver.bonds
+        raw_adh = getattr(self, "_adhesion_bonds", None)
+        cache = getattr(self, "_neighbor_cache", None)
+        cells_by_id: dict[str, Cell] | None = None
+        neighbor_map: dict[str, tuple[Cell, ...]] | None = None
+        missing_map: dict[str, str] | None = None
+
+        if cache is not None:
             (
-                cell.development_position,
-                cell.state,
-                relative.ravel(),
-                mask,
+                cached_bonds,
+                cached_cells,
+                cached_adh,
+                c_by_id,
+                c_nmap,
+                c_mmap,
+            ) = cache
+            bonds_match = (
+                solver_bonds is cached_bonds
+                if type(solver_bonds) is tuple
+                else tuple(solver_bonds) == cached_bonds
             )
-        )
-        return base, ordered_neighbors
+            if (
+                bonds_match
+                and len(self.cells) == len(cached_cells)
+                and all(a is b for a, b in zip(self.cells, cached_cells))
+                and (
+                    raw_adh is cached_adh
+                    if (raw_adh is None or type(raw_adh) is frozenset)
+                    else raw_adh == cached_adh
+                )
+            ):
+                cells_by_id = c_by_id
+                neighbor_map = c_nmap
+                missing_map = c_mmap
+
+        if cells_by_id is None or neighbor_map is None or missing_map is None:
+            bonds_tuple = (
+                solver_bonds if type(solver_bonds) is tuple else tuple(solver_bonds)
+            )
+            cells_tuple = tuple(self.cells)
+            adh_snap = (
+                raw_adh
+                if (raw_adh is None or type(raw_adh) is frozenset)
+                else frozenset(raw_adh)
+            )
+            cells_by_id = {c.id: c for c in cells_tuple}
+            raw_neighbors: dict[str, list[tuple[tuple[int, bool, int], Cell]]] = {
+                c.id: [] for c in cells_tuple
+            }
+            missing_map = {}
+            for bond in bonds_tuple:
+                c1 = cells_by_id.get(bond.first)
+                c2 = cells_by_id.get(bond.second)
+                if c1 is None and c2 is None:
+                    continue
+                if c1 is None:
+                    missing_map.setdefault(bond.second, bond.first)
+                    continue
+                if c2 is None:
+                    missing_map.setdefault(bond.first, bond.second)
+                    continue
+                is_adh = self._is_adhesion_bond(bond)
+                bo1 = c1.birth_order
+                bo2 = c2.birth_order
+                max_bo = bo1 if bo1 >= bo2 else bo2
+                raw_neighbors[bond.first].append(((max_bo, is_adh, bo2), c2))
+                raw_neighbors[bond.second].append(((max_bo, is_adh, bo1), c1))
+            neighbor_map = {}
+            for cid, pairs in raw_neighbors.items():
+                pairs.sort(key=lambda pair: pair[0])
+                neighbor_map[cid] = tuple(other for _, other in pairs)
+            self._neighbor_cache = (
+                bonds_tuple,
+                cells_tuple,
+                adh_snap,
+                cells_by_id,
+                neighbor_map,
+                missing_map,
+            )
+
+        cell = cells_by_id[cell_id]
+        if cell_id in missing_map:
+            raise KeyError(missing_map[cell_id])
+        ordered_tuple = neighbor_map[cell_id]
+        if len(ordered_tuple) > _MAX_NEIGHBOR_INPUT_SLOTS:
+            raise ValueError("physical input slots exceed four")
+
+        base = np.zeros(18, dtype=float)
+        dev_pos = cell.development_position
+        base[0] = dev_pos[0]
+        base[1] = dev_pos[1]
+        st = cell.state
+        base[2] = st[0]
+        base[3] = st[1]
+        base[4] = st[2]
+        base[5] = st[3]
+        cpos = cell.position
+        cx = float(cpos[0])
+        cy = float(cpos[1])
+        for slot, other in enumerate(ordered_tuple):
+            opos = other.position
+            idx = 6 + 2 * slot
+            base[idx] = float(opos[0]) - cx
+            base[idx + 1] = float(opos[1]) - cy
+            base[14 + slot] = 1.0
+        return base, list(ordered_tuple)
 
     def inputs_for(self, cell_id: str) -> np.ndarray:
         base, _ = self._base_inputs_and_neighbors(cell_id)
@@ -578,12 +660,31 @@ class MinimalOrganismWorld(World):
             )
         self.physics_steps += 1
 
-    def _step_solver(self):
-        return self.physics_solver.step(
-            self._physics_particles(),
-            self._applied_commands,
-            **self._physics_step_kwargs(),
+    def _sync_physics_backend_counters(
+        self,
+        solver: InertialPhysicsSolver,
+        before_numba: int,
+        before_python: int,
+    ) -> None:
+        self._numba_physics_substeps += (
+            int(getattr(solver, "_numba_substeps_executed", 0)) - before_numba
         )
+        self._python_physics_substeps += (
+            int(getattr(solver, "_python_substeps_executed", 0)) - before_python
+        )
+
+    def _step_solver(self):
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            return solver.step(
+                self._physics_particles(),
+                self._applied_commands,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
 
     def _step_physics(self):
         self._phase = "physics"
@@ -608,18 +709,26 @@ class MinimalOrganismWorld(World):
             for _ in range(self.physics_substeps):
                 self._step_physics()
             return
+        global _TOTAL_FAST_PHYSICS_INTERVALS
         self._fast_physics_intervals += 1
+        _TOTAL_FAST_PHYSICS_INTERVALS += 1
         self._phase = "physics"
         self._check_deadline()
         self._prepare_physics_interval()
-        self.physics_solver.step_many(
-            self._physics_particles(),
-            self._applied_commands,
-            substeps=self.physics_substeps,
-            on_substep_check=self._check_deadline,
-            on_substep_done=self._record_physics_substep,
-            **self._physics_step_kwargs(),
-        )
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            solver.step_many(
+                self._physics_particles(),
+                self._applied_commands,
+                substeps=self.physics_substeps,
+                on_substep_check=self._check_deadline,
+                on_substep_done=self._record_physics_substep,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
 
     def _check_deadline(self):
         if self._deadline is not None and time.monotonic() > self._deadline:

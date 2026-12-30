@@ -23,6 +23,17 @@ Over time, structures and motion emerge organically through interactions between
 
 Very early stage. Currently implementing the core building blocks of the system in Python. C++ backend for physics and high-performance simulation may be introduced later.
 
+### Optional Numba JIT Acceleration
+
+Core simulation runs in pure Python with zero required acceleration dependencies. To enable optional IEEE-754 bit-exact Numba JIT acceleration for 2D inertial physics and CPPN evaluation on Python 3.13, install the pinned acceleration manifest:
+
+```bash
+python -m pip install -r requirements-accel.txt
+```
+
+- **Default behavior:** Automatically enabled when the exact verified runtime pin (`numba==0.68.1`, `llvmlite==0.50.0`, `numpy==2.5.2`) is present; falls back to pure Python with a warning otherwise.
+- **Environment toggles:** `EVO_NUMBA=0|1` (umbrella) and component overrides `EVO_NUMBA_PHYSICS=0|1`, `EVO_NUMBA_CPPN=0|1` (component variables override `EVO_NUMBA`). Setting `=0` strictly avoids importing `numba`; explicitly setting `=1` fails closed with `RuntimeError` if `numba` is unavailable.
+
 ## License
 
 MIT

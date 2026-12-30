@@ -23,6 +23,7 @@ from simulation.fields import FieldChannel
 from simulation.interpreter import ProfiledInterpreter, SlotBasedInterpreter
 from simulation.interpreter_genome import InterpreterGenome
 from simulation.minimal_organism import _MAX_NEIGHBOR_INPUT_SLOTS
+import simulation.minimal_organism as _minimal_organism_mod
 from simulation.physics.inertial import (
     AngularHinge,
     InertialPhysicsConfig,
@@ -239,8 +240,10 @@ class BendingOrganismInterpreter(SlotBasedInterpreter):
                 f"expected a finite {self.raw_size}-element Raw Vector"
             )
         slots = super().interpret(vector, profile)
-        slots["contraction"] = float(np.clip(slots["contraction"], -1.0, 1.0))
-        slots["bend"] = float(np.clip(slots["bend"], -1.0, 1.0))
+        c = float(slots["contraction"])
+        slots["contraction"] = -1.0 if c < -1.0 else (1.0 if c > 1.0 else c)
+        b = float(slots["bend"])
+        slots["bend"] = -1.0 if b < -1.0 else (1.0 if b > 1.0 else b)
         slots["child_profile_logits"] = slots["child_profile_logits"].copy()
         return slots
 
@@ -444,6 +447,10 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         self.axial_only = axial_only
         self.slot_genome = slot_genome
         self.adhesion_config = adhesion_config
+        self._adhesion_config_key = adhesion_config
+        self._adhesion_config_dict: dict[str, object] | None = (
+            None if adhesion_config is None else asdict(adhesion_config)
+        )
         self.field_sensing = field_sensing
         self.field_sigma = resolved_field_sigma
         self.zero_field_inputs = zero_field_inputs
@@ -650,14 +657,15 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
     ) -> np.ndarray:
         if zero_inputs or channel is None:
             return np.zeros(3, dtype=float)
-        val, grad = channel.sample(cell.position)
-        gx = float(sigma * grad[0])
-        gy = float(sigma * grad[1])
+        pos = cell.position
+        val, raw_gx, raw_gy = channel.sample_2d_scalars(float(pos[0]), float(pos[1]))
+        gx = sigma * raw_gx
+        gy = sigma * raw_gy
         if invert_gradient:
             gx, gy = -gx, -gy
         if self.field_frame == "body_local":
             gx, gy = self._project_body_local(cell, ordered_neighbors, gx, gy)
-        return np.array([float(val), gx, gy], dtype=float)
+        return np.array([val, gx, gy], dtype=float)
 
     def _sample_tactile_vector(
         self,
@@ -694,14 +702,17 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         base, ordered_neighbors = self._base_inputs_and_neighbors(cell_id)
         parts: list[np.ndarray] = [base]
         cell = (
-            next(c for c in self.cells if c.id == cell_id)
+            self._neighbor_cache[3][cell_id]
             if (
-                self.field_sensing
-                or self.secondary_field_sensing
-                or self.tactile_sensing
+                self._neighbor_cache is not None
+                and cell_id in self._neighbor_cache[3]
             )
-            else None
-        )
+            else next(c for c in self.cells if c.id == cell_id)
+        ) if (
+            self.field_sensing
+            or self.secondary_field_sensing
+            or self.tactile_sensing
+        ) else None
         if self.field_sensing:
             assert cell is not None
             parts.append(
@@ -888,11 +899,17 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         super()._step_physics()
 
     def _step_solver(self):
-        return self.physics_solver.step(
-            self._physics_particles(),
-            self._applied_commands,
-            **self._physics_step_kwargs(),
-        )
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            return solver.step(
+                self._physics_particles(),
+                self._applied_commands,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
 
     def _step_physics_interval(self) -> None:
         if not self._can_batch_physics():
@@ -901,19 +918,26 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
             self._commit_interval_tactile()
             return
         self._fast_physics_intervals += 1
+        _minimal_organism_mod._TOTAL_FAST_PHYSICS_INTERVALS += 1
         # Preserve HEAD substep-0 order: bend preparation runs before deadline check.
         self._prepare_bend_interval()
         self._phase = "physics"
         self._check_deadline()
         self._prepare_physics_interval()
-        self.physics_solver.step_many(
-            self._physics_particles(),
-            self._applied_commands,
-            substeps=self.physics_substeps,
-            on_substep_check=self._check_deadline,
-            on_substep_done=self._record_physics_substep,
-            **self._physics_step_kwargs(),
-        )
+        solver = self.physics_solver
+        b_nb = int(getattr(solver, "_numba_substeps_executed", 0))
+        b_py = int(getattr(solver, "_python_substeps_executed", 0))
+        try:
+            solver.step_many(
+                self._physics_particles(),
+                self._applied_commands,
+                substeps=self.physics_substeps,
+                on_substep_check=self._check_deadline,
+                on_substep_done=self._record_physics_substep,
+                **self._physics_step_kwargs(),
+            )
+        finally:
+            self._sync_physics_backend_counters(solver, b_nb, b_py)
         self._commit_interval_tactile()
 
     def snapshot(self) -> dict:
@@ -951,7 +975,14 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
                 )
                 if b in self._adhesion_bonds
             ]
-            snap["adhesion_config"] = asdict(self.adhesion_config)
+            snap["adhesion_config"] = (
+                dict(self._adhesion_config_dict)
+                if (
+                    self.adhesion_config is self._adhesion_config_key
+                    and self._adhesion_config_dict is not None
+                )
+                else asdict(self.adhesion_config)
+            )
         if self.field_sensing or self.bond_signaling:
             snap["field_sensing"] = self.field_sensing
             snap["field_sigma"] = self.field_sigma

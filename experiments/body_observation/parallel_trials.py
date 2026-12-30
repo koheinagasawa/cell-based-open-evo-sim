@@ -357,6 +357,22 @@ def _update_active_manifest(
     cppn_runner._write_json(manifest_path, manifest)
 
 
+def _collect_backend_provenance(*, warmup: bool = False) -> dict[str, object] | None:
+    """Lazily inspect (and optionally warm up) optional Numba kernels.
+
+    Uses a function-local import guarded by find_spec so older baseline revisions
+    (e.g. c6b8c27 extracted via git archive) without ``_numba_kernels`` never fail
+    to import ``parallel_trials``.
+    """
+    if importlib.util.find_spec("simulation.physics._numba_kernels") is None:
+        return None
+    from simulation.physics import _numba_kernels  # noqa: PLC0415
+
+    if warmup:
+        return _numba_kernels.warmup_numba_kernels()
+    return _numba_kernels.get_backend_provenance()
+
+
 def run_suite_trials(
     *,
     tasks: Sequence[SuiteTrialTask],
@@ -390,6 +406,9 @@ def run_suite_trials(
     manifest["max_workers"] = workers
     manifest["active_trials"] = []
     manifest["active_trial"] = None
+    backend_prov = _collect_backend_provenance(warmup=False)
+    if backend_prov is not None:
+        manifest["backend_provenance"] = backend_prov
     if total_trials == 0:
         cppn_runner._write_json(manifest_path, manifest)
         return
@@ -450,6 +469,15 @@ def run_suite_trials(
         return
 
     pool_size = min(workers, total_trials)
+    # Warm up Numba disk cache once in parent before spawning workers so child
+    # processes load cached machine code without redundant per-worker compiles.
+    # Skip warmup under tight supervision timeouts (<= 10s) to avoid consuming
+    # the test/suite budget before workers can start.
+    min_trial_timeout = min(float(t.template_trial_timeout) for t in tasks)
+    if remaining_initial > 10.0 and min_trial_timeout > 10.0:
+        warmed_prov = _collect_backend_provenance(warmup=True)
+        if warmed_prov is not None:
+            manifest["backend_provenance"] = warmed_prov
     slots: list[_WorkerSlot] = []
     completed = int(manifest.get("completed_trials", 0))  # type: ignore[arg-type]
     next_idx = 0
