@@ -3465,6 +3465,94 @@ python -m experiments.body_observation.neat_local_frame_chase --production --wor
    - **小標本（`n=3`）と因果スコープ：** `local_slow_orbit` の高い到達性能（`s0 50.0%`）は `world_slow_orbit` 対照を持たない観察結果であり、座標系の因果主張は `local_stage_warp` vs `world_stage_warp_control`（`n=3`、統計的有意差主張なし）に限定する。
 - **成果物と検証:** 証跡保全 `outputs\neat_local_frame_slice10_v1`、本番 `outputs\neat_local_frame_slice10_v2`（`part_a\`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, local_vs_world_comparison.png, best_local_warp.gif, best_local_warp_keyframe.png, best_local_orbit.gif, best_local_orbit_keyframe.png}`；全 PNG・121 フレーム GIF キーフレーム目視確認済み）。テスト検証：W1 ゴールデン `EXACT_MATCH`（`2.55x`）、全並列スイート `python scripts\run_pytest_parallel.py` **1,044/1,044 passed（0 failed, 0 skipped）**、および `all_iso_ok` 整合修正・追加テスト後の `tests\test_field_taxis_world.py`＋`tests\test_neat_local_frame_chase.py` **18/18 passed**（`simulation\` 無変更）。
 
+## 戦略 D 孤立アリーナ先行検証トラック スライス 11: 2 チャネル誘引・忌避場による接近/逃避分化とゼロショット同時ハザード回避検証
+
+**関連タスク:** `roadmap_ja.md`「承認済み戦略 D（二層ハイブリッド戦略）」の補助トラック（孤立アリーナ先行検証）スライス 11（**Option B：2 チャネル誘引場 A＋忌避/毒場 B による接近・逃避分化＋未訓練ゼロショット同時ハザード回避テスト**；後続順は **`Slice 12 = Option A（触覚 $\mathbf{F}_{\text{rep}}$ 物体押し/包囲）→ Slice 13 = Option D（触覚×場 障害物迂回）→ Slice 14+ = 生態系トラック 2D 接着還流`**）
+
+**状態:** 承認済み・実装済み・Early Part A Gate 透明較正（初回 `hazard_lambda=4.0, 26->55=-25.0` で 1 項目未達停止 → 逆インセンティブ原因特定 → ユーザー承認済み **Option A** [`hazard_lambda=10.0, 26->55=-200.0`, 全閾値・訓練設定無変更] で Part A 全通過＋正対照 `"full_dual_channel_avoider"`）＋W1 ダイジェスト `EXACT_MATCH`＋全並列スイート **1,053/1,053 passed（0 failed, 0 skipped）**＋`outputs\neat_dual_field_slice11_v1` にて運用専用 Pilot 9/9 全通過 → 無編集・無コミットで本番残余 6 試行（計 9/9 完走・`4,680` rollout・9/9 王者独立リプレイ完全一致・全 PNG / 4 パネル GIF キーフレーム目視確認済み）（外部選択下の孤立アリーナ検証であり、自律生殖・共有生態系・OEE の証拠ではない）
+
+### 設計契約・28 入力レイアウト・有界重複の根拠
+
+- **最小コア変更（`simulation\bending_organism.py` のみ）：** 他の `simulation\` ファイル（`physics\`, `minimal_organism.py`, `differentiated_organism.py`, `world.py`, `cppn.py`, `interpreter_genome.py`, `shared_lifecycle.py`, `fields.py`）・既存実験スクリプト（`neat_taxis_evolution.py`, `neat_omnidirectional_taxis.py`, `neat_long_horizon_chase.py`, `neat_local_frame_chase.py`）・`requirements-dev.txt`・`doc\ProjectReevaluation_2026-09-06_ja.md` は一切変更せず、`BendingOrganismWorld.__init__` へ opt-in の第 2 場知覚（`secondary_field_sensing=False`, `secondary_field_sigma=4.0`, `secondary_field_source=None`, `zero_secondary_field_inputs=False`, `invert_secondary_field_gradient=False`）および `set_secondary_field_source()` のみを追加した。
+  - **28 入力厳密配置と曖昧性排除：** `secondary_field_sensing=True` は **`field_sensing=True` を必須** とし（`21/25` 入力の曖昧性を排除）、`secondary_field_sensing=False` で第 2 場サブ引数（`zero_secondary_field_inputs` / `invert_secondary_field_gradient` / `secondary_field_source`）や `set_secondary_field_source()` を呼ぶ場合は即座に `ValueError` で拒否する。入力順は **`base[0..17] -> field_A[18..20] -> bond_signals[21..24] -> field_B[25..27]`**（`bond_signaling=False` 時は 24 入力）。A/B 共通ヘルパ `_validate_2d_field_source` と `_sample_field_vector` を共有し、`field_frame="body_local"` かつ `A=None` または `zero_field_inputs=True` で B のみ有効な場合も `NameError` なく各 Cell の `ordered_neighbors[0]` 軸へ射影する（0 近傍・縮退結合は `(val_B, 0.0, 0.0)`）。
+  - **`snapshot()` 完全後方互換と編集前ゴールデン固定：** `secondary_field_sensing=False` 時は第 2 場キーを一切出力しない。編集前 clean HEAD `5a7fc5d` で採取した 25 入力 `body_local` ゴールデン（`invert=False`: `66bc6040faa77d4c...` / `invert=True`: `97ccf4bf174a8169...`）を `tests\test_field_taxis_world.py` に新規固定し、既存木・接着・25 入力 `world` ゴールデンおよび W1 ホットパスゴールデン（`EXACT_MATCH`, `_fast_physics_intervals=[200]`）との 100% ビット一致を検証した。
+  - **有界重複の受容理由：** 既存実験スクリプト無変更制約のもと、新規ハーネス `experiments\body_observation\neat_dual_field_detour.py` では初期一様ゲノム生成（`nt._seed_uniform_scaffold` / `nt._initial_uniform_genome`, `input_size=28, output_ids=28..39`, `28..31="tanh"`, `32..39="identity"`, `initial_edge_count=92`, `max_connections=128`）・協調 mixin `_DualFieldArenaWorld(nt._TaxisArenaWorld, _ForwardDualField)`（`step_many` fast-path 完全維持）・`parallel_trials.run_suite_trials`・`nlc` ハッシュ検証ヘルパを再利用し、28 入力専用の試行ループ・ローダのみ有界重複として収めた。`scripts\run_pytest_parallel.py` に `"test_neat_dual_field_detour.py": 2` を登録し、全並列スイート負荷下で **`174.97s << 600s`**（全 **1,053/1,053 passed, 0 failed, 0 skipped**, 総 `993.48s`）を確認した。
+- **訓練契約（`ep4_discrim_plus_zeroshot_detour`, `855` 制御区間/候補 = `55 + 4×200`）と 3 条件：**
+  - `t=0..35` 成長＋`35..55` 場 OFF 整定（`homogeneous_mode=True, adhesion_config=None, max_cells=16, slot_mutation_prob=0.05`）の成体から 4 つの対蹠エピソード（`T=200`, `COM(55)` 基準）を実行し、`training_score = mean(4 episodes)` とした：
+    1. `ep0_food_0`: Food A `@0° (R_A=5.5, σ_A=5.5)`, `B=None` → `+food_progress`
+    2. `ep1_food_180`: Food A `@180° (R_A=5.5, σ_A=5.5)`, `B=None` → `+food_progress`
+    3. `ep2_toxin_0`: `A=None`, Toxin B `@0° (R_B=5.0, σ_B=4.0)` → `+flee_progress`（`ep0` と同一 `+x` 座標で逆方向を要求）
+    4. `ep3_toxin_180`: `A=None`, Toxin B `@180° (R_B=5.0, σ_B=4.0)` → `+flee_progress`
+  - **数学的不変条件：** 任意の盲目軌道で `|mean(4 episodes)| <= 1e-12` が厳密成立し、`attract_only_control`（`zero_secondary_field_inputs=True`）は `ep2/ep3` 平均が厳密 `0.0` となる一方 `ep0/ep1` は採餌可能なため、第 2 チャネルの因果差が明瞭に分離される。
+  - **3 つの 28 入力条件 × 3 seed (`0, 1, 2`) = 9 試行（`pop=20, gen=25, selected_parents=6`）：**
+    1. `dual_field_local`（`field_frame="body_local", zero_secondary_field_inputs=False`）
+    2. `attract_only_control`（`field_frame="body_local", zero_secondary_field_inputs=True`；第 2 チャネル因果対照）
+    3. `dual_field_world_control`（`field_frame="world", zero_secondary_field_inputs=False`；座標系因果対照）
+- **独立ハーネス採点による未訓練ゼロショット同時ハザード回避バッテリーと 18 腕統一バッテリー：**
+  - 同時提示エピソード（`T=200`, `R_A=7.0, σ_A=7.0`, `R_B=4.0, σ_B=1.1`, `r_haz = 1.832`, `±12°` 鏡像対称：`0°/180°` および直交 `90°/270°`）では、World のセンシング入力に依存しない専用のハーネス側 `FieldChannel` をステップ後細胞座標へ直接適用し、`cell_max_exposure = mean_t(max_c max(0.0, val_B(pos_c(t)) - τ))`（`τ = 0.25`, `λ = 10.0`［下記 Part A 較正］）および `detour_score = food_progress - λ * cell_max_exposure`、ならびに一般化直交側方偏位 `lat_deflect = ΔCOM · (-uA_y, uA_x)`・鏡像差 `mirror_deflect` を算出した。
+  - **誠実なスコープ分離と自動フラグ：** 訓練が直接選択するのは **単一場での接近/逃避 2 チャネル分化** のみであり、同時提示デツアーは **未訓練ゼロショット転移** として厳格に区別する。`t=55` で `max_val_B >= 0.25` の個体は `body_length_confounded=True`、B 遮断時曝露 `0.0` は `toxin_unencountered=True` と自動記録し、完全迂回（`full_bypass_achieved`）は `food_progress > R_B (=4.0)` の場合のみ主張する。
+  - **18 腕統一王者バッテリー（全 9 王者へ同一実施）：** (1) `train_discrim_4ep`, (2) `heldout_ortho_discrim_4ep` (`90/270°`), (3) `heldout_diag_discrim_4ep` (`45/225°`), (4) `food_only_4dir`, (5) `toxin_only_4dir`, (6) `toxin_only_grad_inv`, (7) `food_only_grad_inv`, (8) `zeroshot_detour_0_180`, (9) `zeroshot_detour_90_270`, (10) `zeroshot_detour_secondary_ablated`, (11) `zeroshot_detour_secondary_grad_inv`, (12) `train_both_fields_ablated`, (13) `train_signaling_ablated`, (14) `train_adult_iso`, (15) `train_drive_off`, (16) `train_frozen_drive`, (17) `train_axial_only`, (18) `dev_default_interpreter`。
+  - **事前宣言分類器（`shared_non_iso_failures == 0` 前提）：** `is_approach_flee_differentiated`（`train_food_mean > 0.30` かつ `0°/180° > 0.15` かつ `train_flee_mean > 0.30` かつ `0°/180° > 0.15` かつ `food_grad_inv < train_food_mean` かつ `toxin_grad_inv < 0.0`）、`is_4dir_approach_flee`（上記＋`ortho_food > 0.20`＆`ortho_flee > 0.20`）、`is_zeroshot_hazard_avoider`（`detour_score > sec_ablated_score + 0.05` かつ `detour_exp < sec_ablated_exp` かつ `detour_food > 0.25` かつ `t55_max_val_B < 0.25`）。階層ラベル：`full_dual_channel_avoider` > `4dir_approach_flee` > `approach_flee_differentiated` > `single_channel_responder`（`food > 0.25` または `flee > 0.25`）> `non_responder`（失敗時は `battery_failed`）。
+
+### Early Part A Gate 停止・較正履歴（透明記録）と最終実測結果（`outputs\neat_dual_field_slice11_v1\part_a`）
+
+- **初回 Early Part A Gate 停止と逆インセンティブ特定（無断閾値変更ゼロ）：** 初回仕様（`hazard_lambda=4.0`, Part A `26->55=-25.0, 27->39=+0.85`, `inputs 6..13` 辺 `0`）では、`train_discrim_4ep`（8/8：`food=+1.143, flee=+1.216`）・`rot90`（`2.34e-14` vs `2.786`）・`fast_path`（`55/[200]*4`）はすべて大差通過した一方、`zeroshot_detour_0_180` の 1 項目 `dual_score > attract_only_score + 0.05` のみ未達（`+0.6887` vs `+0.6586`, `gain=+0.0301 < +0.05`）で即時 HALT した。細胞別診断により、(1) 狭域ハザード `σ_B=1.1` ではヒンジ中心を持たない先端細胞 `c4` が先に侵入し、最前ヒンジ `c3` は 1:1 重みでは広域 `σ_A=7.0` に圧倒されて曝露減が `0.1258 vs 0.1263` に留まること、さらに (2) 同一 28 ノード構造で `26->55=-200.0` とすると **毒曝露を 97.6% 削減**（`0.1263 -> 0.0030`, `food=+0.275`）するにもかかわらず、**`λ=4.0` では直進突入（`+1.164 - 4.0×0.1263 = +0.659`）が回避停止（`+0.275 - 0.012 = +0.263`, `gain=-0.396`）を圧倒し、逆に毒へ曲がる誤配線（`27->39=-0.85`, `exp=0.1383`）が得点を上げる逆インセンティブ** が存在することを特定した。
+- **承認済み Option A（`hazard_lambda: 4.0 -> 10.0` ＋ Part A `26->55: -25.0 -> -200.0`）：** 訓練タスク・ジオメトリ・`τ=0.25`・Part A/B 全閾値を一切変更せず、ゼロショット採点ペナルティのみ `λ=10.0`（無回避直進突入が負得点 `-0.099` となる水準）へ較正し、Part A 全項目通過および正対照 **`"full_dual_channel_avoider"`** 達成を確認した。
+
+| Part A チェック項目（Option A `_part_a_dual_field_local_cppn()`, `inputs 6..13` 辺 `0`） | 合格基準 | 実測結果（`v1/part_a/part_a_summary.json`） | 判定 |
+|---|---|---|---|
+| 形態・配線制約 | 5 細胞発生・`inputs 6..13` 辺 `0`・外積/内積 gaussian `0` | **5 細胞・3 ヒンジ・`relpos_edges = 0`** | 通過 |
+| 訓練 4 エピソード接近/逃避 | `food_mean/min >= 0.70/0.60`, `flee_mean/min >= 0.70/0.60` | **`food=+1.1427 (+1.1136)`, `flee=+1.2163 (+1.1247)`** | 通過 |
+| 勾配反転・両場遮断・等方保存 | `inv_A<0`, `inv_B<0`, `abs(abl)<=1e-12`＆一致, `iso<=1e-12` | **`inv_A=-1.2168`, `inv_B=-1.1650`, `abl=0.0`(一致), `iso=6.11e-15`** | 通過 |
+| ゼロショット同時デツアー（`λ=10.0`） | `t55B<0.25`(0/180＆90/270), `att_pen>=0.15`, `exp<att`, `gain>0.05`, `att_mdef=0` | **`t55B=0.1657/0.0018`, `att_pen=1.2629`, `exp=0.0030<0.1263` (-97.6%), `dual=+0.2449 vs att=-0.0991 (gain=+0.3441)`, `att_mdef=0.0`**（記述 `dual_mdef=-0.0964`） | 通過 |
+| **90° 物理回転不変性（Part A 限定）** | `body_local <= 1e-6`, 同一 CPPN `world >= 0.15` | **`body_local max |diff| = 1.48e-11`**, **`world max |diff| = 3.3709`** | 通過 |
+| fast-path 証明＆単一候補計測 | 両座標系 `prefix==55`, `episodes==[200, 200, 200, 200]` | **`body_local: 55/[200]*4 (0.790s)`**, **`world: 55/[200]*4 (0.722s)`** | 通過 |
+| 正対照 18 腕統一バッテリー分類 | 参考記録 | **`full_dual_channel_avoider`**（`shared_fails=0`, `total_fails=0`, `is_diff=True`, `is_zs=True`, `full_bypass=False`） | 記録済 |
+
+### Stage-0 パイロット（9/9 通過）と Part B 9 試行結果（`outputs\neat_dual_field_slice11_v1`）
+
+- **再現コマンド（新規出力先を指定、`--pilot` と `--production` 間で無編集・無コミット）：**
+
+```powershell
+$env:MPLBACKEND='Agg'
+python -m experiments.body_observation.neat_dual_field_detour --pilot --workers 6 --run-root outputs\neat_dual_field_slice11_new
+python -m experiments.body_observation.neat_dual_field_detour --production --workers 6 --run-root outputs\neat_dual_field_slice11_new
+```
+
+- **運用専用 Pilot および本番完全性：** Pilot（`pilot_gate.json`, 3 試行 `925.6〜1,006.7s`, 悲観 1-wave `25.14 分 <= 40.0 分`, `pilot_compare=62.56s`, 34 ファイル SHA-256 記録）が 9/9 運用ゲート全通過後、無編集・無コミットのまま `--production --workers 6` を完走した。全 **9/9 試行**（`pilot 1,007.10s`＋`prod 1,232.90s`＝計 **`2,240.00s`［37.33 分］**、単一統一解析＋9 リプレイ＋PNG/4 パネル GIF `231.13s`、`4,680` rollout 中訓練非適格わずか **`2` 件** [`bond_limit`]、タイムアウト `0`、全 9 王者 18 腕バッテリー物理失敗 **`0`**、`train_adult_iso` 全 36/36 エピソード $\le 8.93\times 10^{-15}$、**全 9/9 独立リプレイ完全一致**、実行時 `observed_field_frame` ＆ `observed_secondary_sensing` 全試行照合一致）を確認した。
+
+| 条件（3 seed 平均；28 入力統一） | 訓練 `4ep mean` (`food / flee`) | 勾配反転 `food / toxin` | ホールドアウト `90/270` (`food / flee`) | ホールドアウト `45/225` (`food / flee`) | ゼロショット `0/180` (`score / food / exp / gain_abl`) | 誠実フラグ (`conf / unenc / byp`) | 要約ラベル内訳 |
+|---|---:|---:|---:|---:|---:|---|---|
+| `dual_field_local`（`body_local`, A+B） | `+0.4177` (`+0.291 / +0.544`) | `-0.188 / +0.044` | **`+0.248`** / `+0.017` | `+0.394 / +0.157` | `-1.036` (`+0.245 / 0.128 / -0.037`) | `2 / 0 / 0` | `single_channel_responder: 3` |
+| `attract_only_control`（`body_local`, A のみ） | `+0.5083` (`+1.017 / 0.000`) | `-0.181 / 0.000` | `+0.121 / 0.000` | `+0.835 / 0.000` | `-1.373` (`+0.941 / 0.231 / 0.000`) | `2 / 1 / 0` | `single_channel_responder: 3` |
+| `dual_field_world_control`（`world`, A+B） | **`+0.7996`** (**`+1.245`** / `+0.355`) | `-0.044 /` **`-0.245`** | `+0.037 /` **`+0.171`** | **`+1.074 / +0.423`** | `-1.423` (`+1.210 / 0.263 / -0.177`) | `3 / 0 / 0` | **`approach_flee_differentiated: 1`**, `single_channel: 2` |
+
+| seed 対照（2 つの 1 因子因果比較） | `dual_local − attract_only` (`Δtrain / Δflee / Δdet_score / Δdet_exp`) | `dual_local − dual_world` (`Δtrain / Δfood / Δflee / Δortho_food / Δdet_score`) |
+|---:|---|---|
+| 0 | `-0.286` / **`+0.139`** / `+3.948` / `-0.449` | `-0.415` / `-0.956` / **`+0.126`** / **`+0.218`** / `+1.417` |
+| 1 | `-0.474` / **`+0.386`** / `-2.682` / `+0.138` | `-0.610` / `-1.469` / **`+0.249`** / `-0.199` / `-1.013` |
+| 2 | **`+0.488`** / **`+1.108`** / `-0.255` / `+0.001` | `-0.121` / `-0.436` / **`+0.195`** / **`+0.613`** / `+0.757` |
+| **3 seed 平均** | `-0.091` / **`+0.544` (3/3)** / `+0.337` / `-0.103` | `-0.382` (0/3) / `-0.954` / **`+0.190` (3/3)** / `+0.211` / `+0.387` |
+
+| seed | `dual_field_local` 王者 | `attract_only_control` 王者 | `dual_field_world_control` 王者 |
+|---:|---|---|---|
+| 0 | `g5:i14` (7c 5h, `rel=28`): `tr=+0.241 [f0=+0.11, f180=+0.58, t0=+0.14, t180=+0.14]`, `invA=-0.35, invB=-0.12`, `sig_abl=+0.05`, `defI=+0.00`, `det=+0.05 (conf=True, gain=-0.096)` | `g24:i8` (7c 5h, `rel=29`): `tr=+0.527 [f=+0.26/+1.85, t=-0.15/+0.15 -> flee=0.0]`, `invA=+0.41`, `det=-3.90 (t55B=0.809)` | `g25:i8` (7c 5h, `rel=29`): `tr=+0.656 [f=+0.20/+2.40, t=-0.15/+0.18]`, `invA=-0.46`, `det=-1.37 (t55B=0.562)` |
+| 1 | `g21:i5` (7c 5h, `rel=24`): `tr=+0.212 [f0=+0.12, f180=-0.04, t0=+0.29, t180=+0.48]`, `invB=-0.17`, `det=-3.51 (t55B=0.830, gain=-0.009)` | `g25:i16` (7c 5h, `rel=26`): `tr=+0.686 [f=+0.16/+2.59, flee=0.0]`, `invA=-0.47`, `det=-0.83 (t55B=0.629)` | `g24:i1` (7c 5h, `rel=24`): `tr=+0.822 [f=+1.27/+1.74, t=+0.17/+0.10]`, `invA=+0.80, invB=-0.12`, `det=-2.49 (gain=-0.401)` |
+| 2 | **`g18:i14` (8c 6h, `rel=25`, GIF 選出)**: `tr=+0.800 [f0=-0.40, f180=+1.39, t0=+1.68, t180=+0.53]`, `ortho_f=+0.60`, `invA=-0.22, invB=+0.42`, `sig_abl=+0.39, defI=0.0`, `det=+0.35 (t55B=0.147, exp=0.001, mdef=+0.213, gain=-0.007)` | `g22:i1` (7c 5h, `rel=23`): `tr=+0.312 [f=+0.50/+0.74, flee=0.0]`, `invA=-0.49`, `sig_abl=-0.01`, `det=+0.61 (t55B=0.166, exp=0.0, unenc=True)` | **`g19:i12` (8c 6h, `rel=24`, 唯一 `approach_flee_differentiated`)**: **`tr=+0.921 [f0=+0.76, f180=+1.09, t0=+0.97, t180=+0.86]`**, **`invA=-0.46, invB=-0.63`**, `diag(f=+0.91, fl=+1.15)`, `ortho_fl=+0.51`, **`sig_abl=+0.10 (-89.7%), defI=0.0`**, `det=-0.40 (t55B=0.357, exp=0.130, gain=-0.037)` |
+
+### 観察・解釈の分離と限界（Caveats）
+
+1. **確証された観察事実：**
+   - **同一座標での真の 2 チャネル接近/逃避分化をボトムアップ進化で初確認（`dual_field_world_control` s2 `g19:i12`）：** 8 細胞 6 ヒンジ個体が同一 `±x` 座標の Food A へ接近（`0°:+0.76, 180°:+1.09`, 平均 `+0.928`）しつつ同一座標の Toxin B から逃避（`0°:+0.97, 180°:+0.86`, 平均 `+0.913`）し、両チャネルの勾配反転（`invA=-0.464, invB=-0.630`）・結合シグナル遮断（`+0.921 -> +0.095`, `-89.7%`）・`InterpreterGenome` リセット（`-> 0.0`）・軸ばね化（`-0.0008`）・凍結駆動（`0.0`）・等方保存（`4.58e-15`）のすべてで強い因果依存を示した。
+   - **第 2 チャネルの明確な因果差（`dual_field_local` vs `attract_only_control`）：** `attract_only_control` は全 3 seed で逃避平均厳密 `0.0`（`mirror_deflect == 0.0`）に固定された一方、`dual_field_local` は 3/3 全 seed で正の逃避応答を獲得した（`+0.139, +0.386, +1.108`, 平均 `+0.544`）。特に s2（`g18:i14`）は訓練 `+0.800`・逃避 `+1.108`・直交 Food `+0.605`・鏡像側方偏位 `+0.213` を示したが、`ep0_food_0=-0.40` と `toxin_grad_inv=+0.424 > 0`（勾配符号でなくスカラー強度 `val_B` 利用）のため `single_channel_responder` 分類に留まった。
+   - **未訓練ゼロショット同時ハザード回避は全 9 王者で不成立（`0/9`）：** `is_zeroshot_hazard_avoider`・`full_bypass_achieved` とも `0/9` であり、全 6 つの 2 チャネル王者で `detour_score_gain_over_ablated < 0`（`-0.401 .. -0.007`）となった。単一場での接近/逃避分化を学んだ `dual_field_world_control s2` であっても、広域 Food A（`σ_A=7.0`）と狭域 Toxin B（`σ_B=1.1`）の同時提示下では Food 側が勝って同等の毒曝露（`0.130` vs 遮断 `0.130`）を受け、**単一場分化訓練だけでは未訓練の同時ハザード回避へ自動転移しない**ことが明確に実証された。
+2. **限界と注意点：**
+   - **7〜8 細胞化によるゼロショット体長交絡（`7/9` 王者で `body_length_confounded=True`）：** Part A の 5 細胞鎖（半長 `2.0`）は `R_B=4.0, σ_B=1.1` で `t55_max_val_B=0.166 < 0.25` だった一方、進化王者は 7〜8 細胞（半長 `3.0〜3.5`）へ伸長したため、`7/9` 王者で `t=55` 時点から先端細胞が既に `r_haz=1.83` 内に掛かっていた（`t55_max_val_B=0.357..0.830`）。将来の同時ハザード進化試験では、`R_B` を体長に応じて広げる（例：`R_B >= 5.5`）か、同時ハザード提示を訓練タスク自体に組み込む設計が必要になる。
+   - **1D 対蹠訓練における `world` vs `body_local` 差と回転不変性スコープ：** 本実験の訓練方向は `0°/180°` の 1 軸対蹠のみであったため、世界座標 `gx` の符号を直接利用できる `dual_field_world_control` が 3/3 seed で高い訓練得点（`+0.800 vs +0.418`）を出した一方、`dual_field_local` は全 3 seed で高い逃避応答（`+0.544 vs +0.355`）と高い直交 Food 汎化（`+0.248 vs +0.037`）を示した。また全 9 進化王者が `inputs 6..13` から `23〜29` 辺を保持しており、90° 回転不変性の証明は Part A（`0` 辺）のみに厳密限定される。
+   - **可視化メモ：** `part_a_dual_field_mechanism.png` の左パネル（訓練 4 エピソード）は全 4 軌道が `y ≈ 0` 上に重なるため等倍アスペクトで縦幅が圧縮表示されている（実挙動の視認は 4 パネル `part_a_detour_keyframe.png` / `part_a_detour.gif` を参照）。
+- **成果物と検証:** `outputs\neat_dual_field_slice11_v1`（`part_a\{part_a_summary.json, part_a_dual_field_mechanism.png, part_a_detour.gif, part_a_detour_keyframe.png}`, `pilot_gate.json`, `pilot_suite\`, `pilot_analysis\`, `prod_suite\`, `analysis\{summary.json, summary.csv, paired.csv, dual_field_comparison.png, best_dual_field.gif, best_dual_field_keyframe.png}`；全 PNG・101 フレーム 4 パネル GIF キーフレーム目視確認済み）。テスト検証：W1 ゴールデン `EXACT_MATCH`、全並列スイート `python scripts\run_pytest_parallel.py` **1,053/1,053 passed（0 failed, 0 skipped, `test_neat_dual_field_detour.py` `174.97s << 600s`）**。
+
+
 
 
 

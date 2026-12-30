@@ -17,6 +17,7 @@ from experiments.body_observation.neat_taxis_evolution import (
 )
 from simulation.bending_organism import AdhesionConfig, BendingOrganismWorld
 from simulation.cppn import ConnectionGene, CPPNGenome, NodeGene
+from simulation.fields import FieldChannel
 from simulation.physics.inertial import InertialPhysicsSolver, PhysicalBond
 
 # Captured on unmodified HEAD a6f310022cccd4e7469c40b65e6786c4c93daef4 BEFORE any Slice 7 edits.
@@ -32,6 +33,13 @@ _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_SHA256 = (
 )
 _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_INV_SHA256 = (
     "3c4e2380f0944d6fae180aa7a67805d04d1ba5a0044538a25d4143753d85c5de"
+)
+# Captured on unmodified HEAD 5a7fc5d BEFORE any Slice 11 secondary_field_sensing edits.
+_PRE_EDIT_GOLDEN_BODY_LOCAL_25_SHA256 = (
+    "66bc6040faa77d4c31871bdf7ef195a97c4498b0cd4dfe7921da511424d52040"
+)
+_PRE_EDIT_GOLDEN_BODY_LOCAL_25_INV_SHA256 = (
+    "97ccf4bf174a8169ccddbb7b1b41eb9d57072e7a061c858673ed3f64a7b141f8"
 )
 
 
@@ -361,7 +369,9 @@ def test_bond_signaling_one_step_lag_and_three_cell_chain_ordering():
     assert np.array_equal(w3_zero.inputs_for("cell-000000")[18:22], np.zeros(4))
 
 
-def _active_field_25_golden_digest(*, invert_field_gradient: bool) -> tuple[str, dict]:
+def _active_field_25_golden_digest(
+    *, invert_field_gradient: bool, field_frame: str = "world"
+) -> tuple[str, dict]:
     cppn = _part_a_steering_cppn()
     world = BendingOrganismWorld(
         cppn,
@@ -369,6 +379,7 @@ def _active_field_25_golden_digest(*, invert_field_gradient: bool) -> tuple[str,
         max_cells=16,
         field_sensing=True,
         bond_signaling=True,
+        field_frame=field_frame,  # type: ignore[arg-type]
         field_source=(8.0, 0.0),
         invert_field_gradient=invert_field_gradient,
     )
@@ -388,12 +399,39 @@ def test_pre_edit_head_active_field_25_golden_sha256():
     norm_hash, norm_snap = _active_field_25_golden_digest(invert_field_gradient=False)
     assert len(norm_snap["cells"]) == 5
     assert "field_frame" not in norm_snap
+    assert "secondary_field_sensing" not in norm_snap
     assert norm_hash == _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_SHA256
 
     inv_hash, inv_snap = _active_field_25_golden_digest(invert_field_gradient=True)
     assert len(inv_snap["cells"]) == 5
     assert "field_frame" not in inv_snap
+    assert "secondary_field_sensing" not in inv_snap
     assert inv_hash == _PRE_EDIT_GOLDEN_ACTIVE_FIELD_25_INV_SHA256
+
+
+def test_pre_edit_head_body_local_25_golden_sha256():
+    norm_hash, norm_snap = _active_field_25_golden_digest(
+        invert_field_gradient=False, field_frame="body_local"
+    )
+    assert len(norm_snap["cells"]) == 5
+    assert norm_snap["field_frame"] == "body_local"
+    for sec_key in (
+        "secondary_field_sensing",
+        "secondary_field_sigma",
+        "secondary_field_source",
+        "zero_secondary_field_inputs",
+        "invert_secondary_field_gradient",
+    ):
+        assert sec_key not in norm_snap
+    assert norm_hash == _PRE_EDIT_GOLDEN_BODY_LOCAL_25_SHA256
+
+    inv_hash, inv_snap = _active_field_25_golden_digest(
+        invert_field_gradient=True, field_frame="body_local"
+    )
+    assert len(inv_snap["cells"]) == 5
+    assert inv_snap["field_frame"] == "body_local"
+    assert "secondary_field_sensing" not in inv_snap
+    assert inv_hash == _PRE_EDIT_GOLDEN_BODY_LOCAL_25_INV_SHA256
 
 
 def test_field_frame_validation_and_snapshot_contract():
@@ -615,3 +653,322 @@ def test_body_local_exact_numeric_table_rotation_lshape_chain_and_inversion():
         inv = w3_inv.inputs_for(cid)[18:21]
         assert inv[0] == pytest.approx(orig[0], abs=1e-12)
         assert np.allclose(inv[1:3], -orig[1:3], atol=1e-12)
+
+
+def test_secondary_field_validation_and_snapshot_contract():
+    # Non-boolean secondary flags rejected strictly.
+    for kw in (
+        "secondary_field_sensing",
+        "zero_secondary_field_inputs",
+        "invert_secondary_field_gradient",
+    ):
+        with pytest.raises(ValueError, match=kw):
+            BendingOrganismWorld(
+                _neutral_cppn(21), field_sensing=True, **{kw: 1}  # type: ignore[arg-type]
+            )
+
+    # Invalid secondary_field_sigma rejected (<= 0, NaN, inf, bool).
+    for bad_sigma in (0.0, -2.0, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="secondary_field_sigma"):
+            BendingOrganismWorld(
+                _neutral_cppn(24),
+                field_sensing=True,
+                secondary_field_sensing=True,
+                secondary_field_sigma=bad_sigma,  # type: ignore[arg-type]
+            )
+
+    # secondary_field_sensing strictly requires field_sensing=True (eliminates 21/25 ambiguity).
+    with pytest.raises(ValueError, match="field_sensing"):
+        BendingOrganismWorld(
+            _neutral_cppn(21),
+            field_sensing=False,
+            secondary_field_sensing=True,
+        )
+    with pytest.raises(ValueError, match="field_sensing"):
+        BendingOrganismWorld(
+            _neutral_cppn(25),
+            field_sensing=False,
+            bond_signaling=True,
+            secondary_field_sensing=True,
+        )
+
+    # Secondary sub-options require secondary_field_sensing=True.
+    with pytest.raises(ValueError, match="secondary_field_sensing"):
+        BendingOrganismWorld(
+            _neutral_cppn(21), field_sensing=True, zero_secondary_field_inputs=True
+        )
+    with pytest.raises(ValueError, match="secondary_field_sensing"):
+        BendingOrganismWorld(
+            _neutral_cppn(21),
+            field_sensing=True,
+            invert_secondary_field_gradient=True,
+        )
+    with pytest.raises(ValueError, match="secondary_field_sensing"):
+        BendingOrganismWorld(
+            _neutral_cppn(21),
+            field_sensing=True,
+            secondary_field_source=(1.0, 0.0),
+        )
+
+    # set_secondary_field_source rejected when secondary_field_sensing is False.
+    w_no_sec = BendingOrganismWorld(_neutral_cppn(25), field_sensing=True, bond_signaling=True)
+    with pytest.raises(ValueError, match="secondary_field_sensing"):
+        w_no_sec.set_secondary_field_source((1.0, 0.0))
+    with pytest.raises(ValueError, match="secondary_field_sensing"):
+        w_no_sec.set_secondary_field_source(None)
+
+    # Malformed secondary_field_source rejected & previous valid source preserved.
+    w_sec = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=4.0,
+        secondary_field_source=(4.0, 0.0),
+    )
+    for bad_pos in (
+        (1.0,),
+        (1.0, 2.0, 3.0),
+        np.array([[1.0, 2.0]]),
+        "40",
+        (float("nan"), 0.0),
+        (0.0, float("inf")),
+        (True, 0.0),
+        np.array([True, False]),
+        99,
+    ):
+        with pytest.raises(ValueError, match="secondary_field_source"):
+            w_sec.set_secondary_field_source(bad_pos)  # type: ignore[arg-type]
+    assert w_sec.snapshot()["secondary_field_source"] == [4.0, 0.0]
+
+    # snapshot() omits ALL secondary keys when False, includes ALL when True.
+    sec_keys = (
+        "secondary_field_sensing",
+        "secondary_field_sigma",
+        "secondary_field_source",
+        "zero_secondary_field_inputs",
+        "invert_secondary_field_gradient",
+    )
+    snap_off = w_no_sec.snapshot()
+    for k in sec_keys:
+        assert k not in snap_off
+
+    snap_on = w_sec.snapshot()
+    assert snap_on["secondary_field_sensing"] is True
+    assert snap_on["secondary_field_sigma"] == 4.0
+    assert snap_on["secondary_field_source"] == [4.0, 0.0]
+    assert snap_on["zero_secondary_field_inputs"] is False
+    assert snap_on["invert_secondary_field_gradient"] is False
+
+    # Branch isolation: mutating secondary source on world A does not affect world B.
+    w_b = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=4.0,
+        secondary_field_source=(4.0, 0.0),
+    )
+    before_b = w_b.inputs_for("cell-000000").copy()
+    w_sec.set_secondary_field_source((-4.0, 0.0))
+    assert not np.allclose(
+        w_sec.inputs_for("cell-000000")[25:28], w_b.inputs_for("cell-000000")[25:28]
+    )
+    assert np.array_equal(w_b.inputs_for("cell-000000"), before_b)
+
+
+def test_secondary_field_numeric_sigma_local_frame_independent_flags_and_order():
+    e_half = math.exp(-0.5)
+
+    # (a) Distinct sigma (field_sigma=5.5, secondary_field_sigma=1.4), cell (0,0), B (1.4,0), world:
+    # inputs[25:28] == [exp(-0.5), +exp(-0.5), 0.0] == [0.606531, +0.606531, 0.0] (no sigma mixup!).
+    w_num = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=(5.5, 0.0),
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        field_frame="world",
+    )
+    c1 = w_num._new_cell(1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    c1.state[2] = 0.5
+    w_num.cells.append(c1)
+    w_num.agent.cells.append(c1)
+    w_num._next_birth_order = 2
+    w_num.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_num.physics_solver.config,
+    )
+    inp = w_num.inputs_for("cell-000000")
+    assert inp.shape == (28,)
+    # Exact input ordering: [0..17 base, 18..20 field_A, 21..24 bond, 25..27 field_B].
+    assert np.allclose(inp[6:8], [0.0, 1.0], atol=1e-12)
+    assert np.allclose(inp[14:18], [1.0, 0.0, 0.0, 0.0], atol=1e-12)
+    assert np.allclose(inp[18:21], [e_half, e_half, 0.0], atol=1e-12)
+    assert np.allclose(inp[21:25], [math.tanh(0.5), 0.0, 0.0, 0.0], atol=1e-12)
+    assert np.allclose(inp[25:28], [e_half, e_half, 0.0], atol=1e-12)
+    assert np.allclose(inp[25:28], [0.606531, 0.606531, 0.0], atol=1e-6)
+
+    # Confirm sigma independence: moving B to (5.5, 0) uses sigma_B=1.4, NOT sigma_A=5.5.
+    w_num.set_secondary_field_source((5.5, 0.0))
+    inp_far = w_num.inputs_for("cell-000000")
+    expected_val_far = math.exp(-0.5 * (5.5 / 1.4) ** 2)
+    assert inp_far[25] == pytest.approx(expected_val_far, abs=1e-12)
+    assert inp_far[25] < 1e-3
+
+    # Harness-side independent FieldChannel val_B matches inputs_for()[25] when B sensing is ON.
+    w_num.set_secondary_field_source((1.4, 0.0))
+    harness_ch = FieldChannel(name="score_tox", dim_space=2, sigma=1.4, decay=1.0)
+    harness_ch.deposit(np.array([1.4, 0.0], dtype=float), 1.0)
+    for cell in w_num.cells:
+        val_h, _ = harness_ch.sample(cell.position)
+        assert float(val_h) == pytest.approx(float(w_num.inputs_for(cell.id)[25]), abs=1e-12)
+
+    # (b) body_local with slot-0 neighbor at +y and B at (1.4, 0) (+x):
+    # ex=(0,1) -> g_par = gx*0 + gy*1 = 0.0; g_perp = -gx*1 + gy*0 = -exp(-0.5) = -0.606531.
+    w_loc = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=(5.5, 0.0),
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        field_frame="body_local",
+    )
+    c1_loc = w_loc._new_cell(1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    w_loc.cells.append(c1_loc)
+    w_loc.agent.cells.append(c1_loc)
+    w_loc._next_birth_order = 2
+    w_loc.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_loc.physics_solver.config,
+    )
+    b_loc = w_loc.inputs_for("cell-000000")[25:28]
+    assert np.allclose(b_loc, [e_half, 0.0, -e_half], atol=1e-12)
+    assert np.allclose(b_loc[1:3], [0.0, -0.606531], atol=1e-6)
+
+    # (c) Independent A/B zero and invert flags.
+    # Zero B only: A stays active, B is zero.
+    w_zero_b = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=(5.5, 0.0),
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        zero_secondary_field_inputs=True,
+        field_frame="body_local",
+    )
+    c1_zb = w_zero_b._new_cell(1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    w_zero_b.cells.append(c1_zb)
+    w_zero_b.agent.cells.append(c1_zb)
+    w_zero_b._next_birth_order = 2
+    w_zero_b.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_zero_b.physics_solver.config,
+    )
+    inp_zb = w_zero_b.inputs_for("cell-000000")
+    assert np.allclose(inp_zb[18:21], [e_half, 0.0, -e_half], atol=1e-12)
+    assert np.array_equal(inp_zb[25:28], np.zeros(3))
+
+    # Zero A only (and also A=None) with active B under body_local: zero NameError!
+    for zero_a, src_a in ((True, (5.5, 0.0)), (False, None)):
+        w_active_b = BendingOrganismWorld(
+            _neutral_cppn(28),
+            field_sensing=True,
+            field_sigma=5.5,
+            field_source=src_a,
+            zero_field_inputs=zero_a,
+            bond_signaling=True,
+            secondary_field_sensing=True,
+            secondary_field_sigma=1.4,
+            secondary_field_source=(1.4, 0.0),
+            field_frame="body_local",
+        )
+        c1_ab = w_active_b._new_cell(
+            1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0
+        )
+        w_active_b.cells.append(c1_ab)
+        w_active_b.agent.cells.append(c1_ab)
+        w_active_b._next_birth_order = 2
+        w_active_b.physics_solver = InertialPhysicsSolver(
+            [PhysicalBond("cell-000000", "cell-000001")],
+            config=w_active_b.physics_solver.config,
+        )
+        inp_ab = w_active_b.inputs_for("cell-000000")
+        assert np.array_equal(inp_ab[18:21], np.zeros(3))
+        assert np.allclose(inp_ab[25:28], [e_half, 0.0, -e_half], atol=1e-12)
+
+    # Invert A only vs invert B only.
+    w_inv_a = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=(5.5, 0.0),
+        invert_field_gradient=True,
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        field_frame="body_local",
+    )
+    c1_ia = w_inv_a._new_cell(1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    w_inv_a.cells.append(c1_ia)
+    w_inv_a.agent.cells.append(c1_ia)
+    w_inv_a._next_birth_order = 2
+    w_inv_a.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_inv_a.physics_solver.config,
+    )
+    inp_ia = w_inv_a.inputs_for("cell-000000")
+    assert np.allclose(inp_ia[18:21], [e_half, 0.0, +e_half], atol=1e-12)
+    assert np.allclose(inp_ia[25:28], [e_half, 0.0, -e_half], atol=1e-12)
+
+    w_inv_b = BendingOrganismWorld(
+        _neutral_cppn(28),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=(5.5, 0.0),
+        bond_signaling=True,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        invert_secondary_field_gradient=True,
+        field_frame="body_local",
+    )
+    c1_ib = w_inv_b._new_cell(1, (0.0, 1.0), (1.0, 0.0), 30.0, (0.0, 0.0), profile=0)
+    w_inv_b.cells.append(c1_ib)
+    w_inv_b.agent.cells.append(c1_ib)
+    w_inv_b._next_birth_order = 2
+    w_inv_b.physics_solver = InertialPhysicsSolver(
+        [PhysicalBond("cell-000000", "cell-000001")],
+        config=w_inv_b.physics_solver.config,
+    )
+    inp_ib = w_inv_b.inputs_for("cell-000000")
+    assert np.allclose(inp_ib[18:21], [e_half, 0.0, -e_half], atol=1e-12)
+    assert np.allclose(inp_ib[25:28], [e_half, 0.0, +e_half], atol=1e-12)
+
+    # Single-cell 0-bond under body_local -> (val_B, 0.0, 0.0) and 24-input layout (no bond_signaling).
+    w_single24 = BendingOrganismWorld(
+        _neutral_cppn(24),
+        field_sensing=True,
+        field_sigma=5.5,
+        field_source=None,
+        bond_signaling=False,
+        secondary_field_sensing=True,
+        secondary_field_sigma=1.4,
+        secondary_field_source=(1.4, 0.0),
+        field_frame="body_local",
+    )
+    inp_s24 = w_single24.inputs_for("cell-000000")
+    assert inp_s24.shape == (24,)
+    assert np.array_equal(inp_s24[18:21], np.zeros(3))
+    assert np.allclose(inp_s24[21:24], [e_half, 0.0, 0.0], atol=1e-12)
+
