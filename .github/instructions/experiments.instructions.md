@@ -13,8 +13,8 @@ These rules supplement `.github\copilot-instructions.md`. Inspect and reuse the 
 - Rebuild independent objects for repeated runs. For inheritance experiments, distinguish inherited genotype/rules from reset Cell State and seed-body initialization.
 - Keep external selection outside World. Do not make unrelated future capabilities prerequisites for a smaller diagnostic that does not need them.
 - Prefer fixed steps/evaluation counts for comparable runs. Record wall-clock timeout as an operational interruption, not silently as fitness or deterministic selection.
-- Reuse shared isolated-arena scaffolding in `experiments\body_observation\arena_common.py` (`ArenaWorld`, `clone_adult_at_rest`, `run_neat_curriculum_trial`, `run_split_pilot_production`, and provenance checks) instead of duplicating evolution loops, pilot/production suite management, or boilerplate CLI/plotting across new harnesses; keep each new harness focused on experiment-specific episodes, fitness, Part A, and visualization.
-- Use one bounded parallel supervisor (up to `--workers 6` on 8-core hosts; do not nest multiprocessing pools), and estimate total wall-clock time from single-trial timing x wave count before expanding evaluation or interval budgets.
+- Keep new experiment harnesses small and focused on experiment-specific scenarios, metrics, and visualization; reuse existing shared runners, suite management, provenance checks, and CLI helpers rather than duplicating boilerplate.
+- Keep trial-level parallelism under one bounded supervisor without nested worker pools, and estimate total wall-clock time from single-trial timing and wave count before expanding evaluation or step budgets.
 
 ## Tests and evidence
 
