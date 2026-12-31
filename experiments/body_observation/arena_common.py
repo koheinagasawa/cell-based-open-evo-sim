@@ -668,6 +668,7 @@ def run_neat_curriculum_trial(
     status_extra: Mapping[str, object] | None = None,
     verify_observed: Callable[[list[dict[str, object]]], Mapping[str, object]]
     | None = None,
+    initial_interpreter: InterpreterGenome | None = None,
 ) -> Path:
     """Run one bounded NEAT + InterpreterGenome trial with optional 2-stage curriculum.
 
@@ -803,7 +804,11 @@ def run_neat_curriculum_trial(
                     }
                     if generation == 0:
                         genome = gen0_genomes[slot]
-                        slot_genome = InterpreterGenome.default()
+                        slot_genome = (
+                            InterpreterGenome.default()
+                            if initial_interpreter is None
+                            else initial_interpreter.copy()
+                        )
                         mate_mode = "initial"
                         parent_ids: list[str] = []
                         crossover_rec = None

@@ -1609,24 +1609,74 @@ Phase 0〜4 の単一個体・外部選択契約（`doc\MinimalOrganismContract_
   - 本番 `outputs\local_mating_slice5_v1\`: `suite_manifest.json`、`suite_summary.json`、`developmental_assays.json`、`stage2_ablations.json`、`part_a_mechanism.png`（視覚確認済み）、`local_mating_comparison.png`（視覚確認済み）、`README.md`、`part_a/`（`part_a_summary.json`＋2 腕）、全 18 ラン（`runs/<condition>/seed_<k>/`, `asexual_neat_control/seed_3/failure.json` 含む）、全 72 Stage-2 遮断腕（`stage2_ablations/`）。
   - テスト: `tests\test_shared_lifecycle.py`（7 件追加：決定論オラクル［`crossover` / `crossover_interpreter` `"first"`+`"second"` / `mutate` / `mutate_structure` / `InnovationTracker` 完全一致］、半径境界 `1.999/2.0/2.001`・同 Agent 除外・3 個体等距離タイブレーク、厳密 `<` 互換距離・スキップ加算、和集合上限 `skipped_limit_innovations`＋後続 `mutate_structure`、無変異有性・無性 NEAT 3-way 照合＋リプレイ `innovation_tracker` 一致、`mating_config=None` 厳密キー集合後方互換）および `tests\test_local_mating_evolution.py`（3 件追加：設定往復と `base_config.stage2_max_lineages_per_run==1`、Part A 縦配置 2 始祖組換え実証、3 条件×2 seed×40 step 直列/2 ワーカー並列一致＋Stage-2 `_run_slice4_worker` 稼働＋`--analyze-only`＋`FileExistsError` 保護）。全リポジトリ `$env:MPLBACKEND='Agg'; python -m pytest -q` → **929 passed**（Step 3-C ゴールデン SHA-256 含め回帰ゼロ確認）。
 
+---
 
+## 戦略 D 生態系トラック 摂食成長スライス: 出生時 2D 接着と食べて育つ水槽
 
+**状態:** 承認済み・完了（`outputs\feeding_growth_v1`、判定 `increased`）
+**問い:** 食べた量だけで選ぶと、枝分かれした大きな身体は集団の中で増えるか。無作為な順位付けより多く残るか。
+**証拠レベル:** 外部選択への応答。自律生態系、形そのものの適応価値、OEE は主張しない。
 
+### 背景と設計判断
 
+- 保存済みの個体を並べた図鑑（`scripts\make_creature_catalog.py`）では、孤立アリーナ Slice 6〜12-R の王者 84 体のうち
+  76 体が一本鎖、52 体が 7 細胞だった。生態系スライス 3〜5 の最終個体 2,355 体は 76% が単細胞だった。
+- `MinimalOrganismWorld` 系では分裂のたびに energy が `(e - 1) / 2` になる。初期値 63 から先端だけが伸びる身体は
+  7 細胞で止まる。運搬実験の細胞数上限は 16 だった。形の乏しさには、抗力だけでなく大きさの制限も効いていた。
+- 接着を `SharedLifecycleWorld` へ加えた。餌・摂取・結合間輸送が既にあり、細胞数 64 と energy 63 の固定もないため、
+  `BendingOrganismWorld` へ餌場を移すより変更が小さい。
+- 障害物迂回（旧 Slice 13）は保留し、本スライスを先に行った。課題を足し続けるより、多様な身体が残る条件を
+  確かめる方が目的に近いと判断したため。
 
+### 接着の契約（opt-in・`adhesion_config=None` は従来と同一）
 
+- `SharedLifecycleWorld(..., adhesion_config: AdhesionConfig | None = None)`。`tissue_bending=True` を要求し、
+  この World が次数 4 を前提とするため `max_bond_degree` は 4 に限る。
+- `bud` の確定時に、子と同じ Agent の近い細胞を `adhesion_bonds_for_new_birth` で結ぶ。`reproduce` では結ばない。
+  同じ Agent なら、死で分かれた断片とも結びうる。別 Agent とは結ばない。
+- 同じ区間の先の出生で親の次数が 4 に達した場合、後の予約は `degree_limit`、費用 0 で拒否する。
+- 接着結合と、新しい三角形に触れる系統結合からはヒンジを作らない。規則は
+  `simulation\bending_organism.py` の `lineage_bonds_for_hinges` を両 World で共用する。
+- エネルギーは接着結合も通る。細胞の死で、その細胞の接着も消える。
+- 入力 slot の順は `(max birth_order, 接着か, 相手の birth_order)`。系統の親が生きて結合している間は slot 0 が親になる。
+- `snapshot()` の `adhesion_config` / `adhesion_bonds` と、`bud` イベントの `adhesion_bond_targets` は有効時だけ現れる。
 
+### 実験契約（`experiments\shared_lifecycle\feeding_growth_evolution.py`）
 
+| 項目 | 内容 |
+|---|---|
+| 個体 | 種 Cell 1 個、1 Agent、同質組織、生殖なし。22 入力・15 出力、Interpreter は既定配線に固定 |
+| 餌場 | 15x15、容量 4.0、満量開始、再生 0.2/区間、摂取上限 1.0/細胞・区間 |
+| energy | 初期 4.0、上限 8.0、維持 0.1、分裂 1.0、結合輸送率 0.25、0 で死亡 |
+| 物理 | `dt=0.005`、`bond_normal_drag=6.0`、反発 200、`max_overlap=0.45`、`max_bond_ratio=2.2` |
+| 観察 | 120 区間、細胞数上限 256 |
+| 進化 | 集団 24、20 世代、親 8、交叉 0.75、480 評価/試行 |
+| 条件 | `intake_ranking`（累計摂取量で順位付け）、対照 `random_ranking`（評価ごとの独立乱数）。種分けと交叉は共通 |
+| seed | 100, 101, 102。餌場の条件は別の seed 0..11 の選択なし個体で決めた |
 
+判定は最終時点でつながった最大の塊で行う。**大きな枝分かれ体**は、30 細胞以上で、系統結合の次数 3 以上の細胞を持つ個体とする。
+「増えた」は、3 seed 中 2 つ以上で 24 体中 12 体以上になり、同じ seed の世代 0 と対照の最終世代の両方を上回ること。
+形、細胞数、接着数は順位に使わない。
 
+### 結果
 
+| seed | 世代 0 | 最終（摂取量） | 最終（無作為） | 細胞数の中央値（摂取量 / 無作為） |
+|---|---|---|---|---|
+| 100 | 0 / 24 | **24 / 24** | 0 / 24 | 104 / 1 |
+| 101 | 3 / 24 | **20 / 24** | 0 / 24 | 110 / 2 |
+| 102 | 0 / 24 | **19 / 24** | 5 / 24 | 47 / 13 |
 
+- 6 試行すべてが完走した。2,880 候補の保存データから形と集計を再計算して一致し、最終世代の最良 6 個体の再実行は
+  摂取量・位置・結合・接着まで一致した。
+- 物理失敗は `intake_ranking` の 1,440 評価中 11 件（すべて `bond_limit`）、`random_ranking` は 0 件。
+- 最終世代の最大は 210 細胞。`intake_ranking` の最終世代に棒はなかった。
+- 図では、餌場を埋める網状の身体が上位を占め、櫛状、くびれのある形、扇形も残った。
 
+### 解釈と限界
 
-
-
-
-
-
-
-
+- 最終世代の摂取量と細胞数の相関は 0.98 以上だった。この選択は「速く大きく育つこと」への選択であり、
+  枝分かれそのものが有利だったとは言えない。
+- 上位が餌場を埋める形に寄っているため、世代を重ねると似た形に収束する可能性がある。今回は 20 世代までしか見ていない。
+- 3 seed の対応比較で、統計的有意性は主張しない。均一な餌場 1 種類、同質組織、生殖なしの結果である。
+- 動きの役割、組織分化、他個体との競争、接着なしとの進化比較は調べていない。
+- `outputs\` は Git 管理外なので、成果物は別の checkout にはない。
