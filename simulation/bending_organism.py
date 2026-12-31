@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import asdict, dataclass, replace
 import math
 from numbers import Integral, Real
@@ -117,6 +117,27 @@ class AdhesionConfig:
             raise ValueError("max_bond_degree must be an integer >= 2")
         object.__setattr__(self, "adhesion_radius", rad)
         object.__setattr__(self, "max_bond_degree", int(self.max_bond_degree))
+
+
+def lineage_bonds_for_hinges(
+    bonds: Sequence[PhysicalBond],
+    adhesion_bonds: AbstractSet[PhysicalBond],
+    added_adhesion: Sequence[PhysicalBond],
+    child_id: str,
+) -> tuple[PhysicalBond, ...]:
+    """Return the existing bonds that may form a hinge with a new child.
+
+    Adhesion bonds never create AngularHinges, and closed triangles never get
+    internal hinges.
+    """
+    targets = {b.first if b.second == child_id else b.second for b in added_adhesion}
+    return tuple(
+        b
+        for b in bonds
+        if b not in adhesion_bonds
+        and b.first not in targets
+        and b.second not in targets
+    )
 
 
 def adhesion_bonds_for_new_birth(
@@ -801,16 +822,11 @@ class BendingOrganismWorld(DifferentiatedOrganismWorld):
         if self.adhesion_config is None:
             lineage_for_hinges = self.physics_solver.bonds
         else:
-            new_adhesion_targets = {
-                b.first if b.second == child.id else b.second for b in added_adhesion
-            }
-            # Adhesion bonds never create AngularHinges, and closed triangles never get internal hinges.
-            lineage_for_hinges = tuple(
-                b
-                for b in self.physics_solver.bonds
-                if b not in self._adhesion_bonds
-                and b.first not in new_adhesion_targets
-                and b.second not in new_adhesion_targets
+            lineage_for_hinges = lineage_bonds_for_hinges(
+                self.physics_solver.bonds,
+                self._adhesion_bonds,
+                added_adhesion,
+                child.id,
             )
         added_hinges = hinges_for_new_birth(
             lineage_for_hinges, cell_map, parent.id, child

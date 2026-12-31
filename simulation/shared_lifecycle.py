@@ -17,9 +17,12 @@ from simulation.agent import Agent
 from simulation.bending_organism import (
     BENDING_HOMOGENEOUS_PRESET,
     BENDING_TISSUE_PRESETS,
+    AdhesionConfig,
     BendingOrganismInterpreter,
     BendingTissuePreset,
+    adhesion_bonds_for_new_birth,
     hinges_for_new_birth,
+    lineage_bonds_for_hinges,
 )
 from simulation.cell import Cell
 from simulation.cppn import (
@@ -1773,6 +1776,7 @@ class SharedLifecycleWorld(World):
         interpreter_genome: InterpreterGenome | None = None,
         interpreter_slot_mutation_prob: float = 0.0,
         mating_config: LocalMatingConfig | None = None,
+        adhesion_config: AdhesionConfig | None = None,
     ):
         if not isinstance(tissue_bending, bool):
             raise ValueError("tissue_bending must be a boolean")
@@ -2079,6 +2083,18 @@ class SharedLifecycleWorld(World):
                     "mating_config is not compatible with metabolism_mutation_prob > 0"
                 )
 
+        if adhesion_config is not None:
+            if not isinstance(adhesion_config, AdhesionConfig):
+                raise ValueError("adhesion_config must be an AdhesionConfig or None")
+            if not tissue_bending:
+                raise ValueError("adhesion_config requires tissue_bending=True")
+            if adhesion_config.max_bond_degree != 4:
+                raise ValueError(
+                    "adhesion_config.max_bond_degree must be 4 in the shared-lifecycle world"
+                )
+        self.adhesion_config = adhesion_config
+        self._adhesion_bonds: frozenset[PhysicalBond] = frozenset()
+
         self.max_cells = int(max_cells)
         self.max_control_intervals = _require_positive_int(
             max_control_intervals, "max_control_intervals"
@@ -2326,8 +2342,18 @@ class SharedLifecycleWorld(World):
                 other = cells[bond.first]
             else:
                 continue
+            # Lineage bonds precede same-birth adhesion bonds, so a living parent
+            # keeps slot 0.
+            is_adhesion = bool(self._adhesion_bonds) and bond in self._adhesion_bonds
             neighbors.append(
-                ((max(cell.birth_order, other.birth_order), other.birth_order), other)
+                (
+                    (
+                        max(cell.birth_order, other.birth_order),
+                        is_adhesion,
+                        other.birth_order,
+                    ),
+                    other,
+                )
             )
         neighbors.sort(key=lambda pair: pair[0])
         if len(neighbors) > 4:
@@ -2699,6 +2725,28 @@ class SharedLifecycleWorld(World):
             )
             return 0.0
 
+        # An earlier birth in this interval may have adhered to the parent after
+        # its reservation passed the degree check.
+        if (
+            self.adhesion_config is not None
+            and reservation.kind == "bud"
+            and sum(
+                parent.id in (b.first, b.second) for b in self.physics_solver.bonds
+            )
+            >= 4
+        ):
+            self._spawn_event(
+                reservation.kind,
+                "rejected",
+                parent,
+                at_end=True,
+                reason="degree_limit",
+                offset=list(reservation.offset),
+                reserved_cost=reservation.reserved_cost,
+                spent_cost=0.0,
+            )
+            return 0.0
+
         unit_offset = np.asarray(reservation.offset, dtype=float)
         if reservation.kind == "bud":
             spawn_offset = unit_offset
@@ -2759,17 +2807,37 @@ class SharedLifecycleWorld(World):
                 is_seed=False,
                 profile=child_profile,
             )
+            added_adhesion: tuple[PhysicalBond, ...] = ()
+            hinge_bonds = self.physics_solver.bonds
+            if self.adhesion_config is not None:
+                added_adhesion = adhesion_bonds_for_new_birth(
+                    self.physics_solver.bonds,
+                    self.cells,
+                    parent.id,
+                    child,
+                    self.adhesion_config,
+                )
+                hinge_bonds = lineage_bonds_for_hinges(
+                    self.physics_solver.bonds,
+                    self._adhesion_bonds,
+                    added_adhesion,
+                    child.id,
+                )
             if self.tissue_bending and not self.axial_only:
                 cell_map = {c.id: c for c in self.cells}
                 cell_map[child.id] = child
                 added_hinges = hinges_for_new_birth(
-                    self.physics_solver.bonds, cell_map, parent.id, child
+                    hinge_bonds, cell_map, parent.id, child
                 )
                 next_hinges = (*self.physics_solver.hinges, *added_hinges)
             else:
                 next_hinges = ()
             solver = InertialPhysicsSolver(
-                (*self.physics_solver.bonds, PhysicalBond(parent.id, child.id)),
+                (
+                    *self.physics_solver.bonds,
+                    PhysicalBond(parent.id, child.id),
+                    *added_adhesion,
+                ),
                 config=self.physics_solver.config,
                 hinges=next_hinges,
             )
@@ -2782,6 +2850,14 @@ class SharedLifecycleWorld(World):
             self.add_cell(child)
             self.physics_solver = solver
             self._next_birth_order += 1
+            adhesion_details: dict[str, object] = {}
+            if self.adhesion_config is not None:
+                if added_adhesion:
+                    self._adhesion_bonds |= frozenset(added_adhesion)
+                adhesion_details["adhesion_bond_targets"] = sorted(
+                    b.first if b.second == child.id else b.second
+                    for b in added_adhesion
+                )
             self._spawn_event(
                 "bud",
                 "born",
@@ -2797,6 +2873,7 @@ class SharedLifecycleWorld(World):
                 spent_cost=reservation.reserved_cost,
                 parent_energy=energy,
                 child_energy=energy,
+                **adhesion_details,
             )
             return float(reservation.reserved_cost)
 
@@ -3299,6 +3376,10 @@ class SharedLifecycleWorld(World):
                 config=self.physics_solver.config,
                 hinges=surviving_hinges,
             )
+            if self._adhesion_bonds:
+                self._adhesion_bonds = self._adhesion_bonds.intersection(
+                    surviving_bonds
+                )
 
         empty_agents = sorted(
             (a for a in self.agents.values() if not a.cells),
@@ -3416,6 +3497,10 @@ class SharedLifecycleWorld(World):
         for cid, deg in bond_degrees.items():
             if deg > 4:
                 raise ValueError(f"cell bond degree exceeds 4: {cid} (degree={deg})")
+        if self._adhesion_bonds and not self._adhesion_bonds.issubset(
+            self.physics_solver.bonds
+        ):
+            raise ValueError("adhesion bond is missing from active physical bonds")
         if not self.tissue_bending or self.axial_only:
             if self.physics_solver.hinges:
                 raise ValueError(
@@ -3958,6 +4043,12 @@ class SharedLifecycleWorld(World):
             snap["interpreter_slot_mutation_prob"] = (
                 self.interpreter_slot_mutation_prob
             )
+        if self.adhesion_config is not None:
+            snap["adhesion_config"] = asdict(self.adhesion_config)
+            snap["adhesion_bonds"] = [
+                [b.first, b.second]
+                for b in sorted(self._adhesion_bonds, key=lambda b: (b.first, b.second))
+            ]
         if self.byproduct_sensing:
             snap["byproduct_sensing"] = True
             snap["zero_byproduct_inputs"] = self.zero_byproduct_inputs
