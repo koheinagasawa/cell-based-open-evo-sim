@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
 import time
@@ -35,6 +35,7 @@ from simulation.interpreter_genome import InterpreterGenome  # noqa: E402
 
 HABITATS = {"slow": 0.005, "fast": 0.1}  # food regrowth per tile and interval
 SEEDS = (200, 201, 202)
+LATE_START = 200
 MAJORITY = 12
 TRAVELLER_COUNT = 6
 MIN_VALID = 12
@@ -62,6 +63,8 @@ _MODULE = "experiments.shared_lifecycle.habitat_divergence_evolution"
 _EXTRA_SOURCES = (
     *fg._EXTRA_SOURCES,
     Path("experiments") / "shared_lifecycle" / "habitat_divergence_evolution.py",
+    Path("experiments") / "cppn_diagnostic" / "structure.py",
+    Path("experiments") / "body_observation" / "neat_omnidirectional_taxis.py",
 )
 
 
@@ -93,24 +96,26 @@ class MeasurementConfig:
     habitat: str
     seed: int
     trial_timeout_seconds: float
+    habitats: Mapping[str, float] = field(default_factory=lambda: dict(HABITATS))
+    late_start: int = LATE_START
 
 
 def measure_population(config: MeasurementConfig, out_dir: str | Path) -> Path:
-    """Measure one final population and half of its seed's shared ancestors."""
+    """Measure one final population and its habitat's share of the seed's ancestors."""
     deadline = time.perf_counter() + config.trial_timeout_seconds
     trial = Path(config.evolution_dir) / config.habitat / f"seed_{config.seed}"
     base = fg._config_from(trial)
-    parity = list(HABITATS).index(config.habitat)
+    share = list(config.habitats).index(config.habitat)
     with (trial / "candidates.jsonl").open(encoding="utf-8") as stream:
         saved = [json.loads(line) for line in stream]
     chosen = [r for r in saved if r["generation"] == base.generations] + [
-        r for r in saved if r["generation"] == 0 and r["slot"] % 2 == parity
+        r for r in saved if r["generation"] == 0 and r["slot"] % len(config.habitats) == share
     ]
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     with (out / "measurements.jsonl").open("w", encoding="utf-8") as stream:
         for row in chosen:
-            for garden, regrowth in HABITATS.items():
+            for garden, regrowth in config.habitats.items():
                 for stop in (False, True):
                     budget = min(base.rollout_timeout_seconds, cppn_runner._remaining(deadline))
                     result = fg.grow_in_tank(
@@ -118,7 +123,7 @@ def measure_population(config: MeasurementConfig, out_dir: str | Path) -> Path:
                         replace(base, tile_regen=regrowth),
                         interpreter=InterpreterGenome.from_dict(row["interpreter_genotype"]),
                         deadline=time.monotonic() + budget,
-                        probe=fg.LateProbe(stop_motion=stop),
+                        probe=fg.LateProbe(start=config.late_start, stop_motion=stop),
                     )
                     key = {
                         "origin": config.habitat if row["generation"] else "generation0",
@@ -140,13 +145,21 @@ def run_experiment(
     seeds: Sequence[int] = SEEDS,
     max_workers: int = 6,
     require_physics_backend: str | None = "numba",
+    habitats: Mapping[str, float] = HABITATS,
+    late_start: int = LATE_START,
+    approved: bool | None = None,
+    extra_sources: Sequence[Path] = (),
 ) -> Path:
-    """Run evolution and measurement under one shared wall-clock limit."""
+    """Run evolution and measurement under one shared wall-clock limit.
+
+    Another experiment may supply its own habitats, start of the late probe and sources.
+    """
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=False)
     base = habitat_config("slow", seed=seeds[0]) if template is None else template
     deadline = time.perf_counter() + base.suite_timeout_seconds
-    approved = template is None and tuple(seeds) == SEEDS
+    if approved is None:
+        approved = template is None and tuple(seeds) == SEEDS
 
     def execute(name, tasks, module, function):
         remaining = cppn_runner._remaining(deadline)
@@ -155,15 +168,15 @@ def run_experiment(
             tasks=tasks,
             worker_module=module,
             worker_func=function,
-            template_dict={**asdict(base), "habitats": HABITATS},
+            template_dict={**asdict(base), "habitats": dict(habitats), "late_start": late_start},
             seeds=seeds,
-            conditions=tuple(HABITATS),
+            conditions=tuple(habitats),
             replicates=("first",),
             suite_role="production",
             approved_budget=approved,
             suite_timeout_seconds=remaining,
             max_workers=max_workers,
-            extra_source_paths=_EXTRA_SOURCES,
+            extra_source_paths=(*_EXTRA_SOURCES, *extra_sources),
             require_physics_backend=require_physics_backend,
         )
 
@@ -176,17 +189,22 @@ def run_experiment(
                 template_trial_timeout=base.trial_timeout_seconds,
             )
             for seed in seeds
-            for habitat in HABITATS
+            for habitat in habitats
         ]
 
     evolve = tasks(
-        "evolution", lambda h, seed: replace(base, seed=seed, tile_regen=HABITATS[h])
+        "evolution", lambda h, seed: replace(base, seed=seed, tile_regen=habitats[h])
     )
     execute("evolution", evolve, fg._MODULE, "run_trial")
     measure = tasks(
         "measurement",
         lambda h, seed: MeasurementConfig(
-            str(root / "evolution"), h, seed, base.trial_timeout_seconds
+            str(root / "evolution"),
+            h,
+            seed,
+            base.trial_timeout_seconds,
+            dict(habitats),
+            late_start,
         ),
     )
     execute("measurement", measure, _MODULE, "measure_population")
@@ -310,20 +328,29 @@ def verify_shared_ancestors(evolution: Mapping[tuple[str, int], Sequence[Mapping
 
 
 def verify_measurements(
-    evolution: Mapping[tuple[str, int], Sequence[Mapping]], rows: Sequence[Mapping]
+    evolution: Mapping[tuple[str, int], Sequence[Mapping]],
+    rows: Sequence[Mapping],
+    *,
+    gardens: Sequence[str] = tuple(HABITATS),
+    late_start: int = LATE_START,
 ) -> None:
     """Require every planned run once, and home runs equal to the evolution record."""
     last = max(r["generation"] for r in next(iter(evolution.values())))
     origins = {
-        (origin, seed, r["slot"]): None
+        (origin, seed, r["slot"]): r["candidate_id"]
         for (habitat, seed), saved in evolution.items()
         for r in saved
         for origin in ([habitat] if r["generation"] == last else [])
         + (["generation0"] if r["generation"] == 0 else [])
     }
-    planned = Counter((*o, g, stop) for o in origins for g in HABITATS for stop in (False, True))
+    planned = Counter((*o, g, stop) for o in origins for g in gardens for stop in (False, True))
     if Counter(map(_key, rows)) != planned:
         raise ValueError("measurement records are missing or duplicate")
+    for row in rows:
+        planned_id = origins[(row["origin"], row["seed"], row["slot"])]
+        measured = (row["candidate_id"], row["late"]["start"], row["late"]["stop_motion"])
+        if measured != (planned_id, late_start, row["stop_motion"]):
+            raise ValueError(f"{_key(row)} was not measured as planned")
     recorded = {
         ("generation0" if r["generation"] == 0 else habitat, seed, r["slot"], habitat): r
         for (habitat, seed), saved in evolution.items()
@@ -337,8 +364,14 @@ def verify_measurements(
                 raise ValueError(f"{_key(row)} differs from the evolution record")
 
 
-def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
-    root, out = Path(run_dir), Path(out_dir)
+def load_run(
+    run_dir: str | Path,
+    *,
+    gardens: Sequence[str] = tuple(HABITATS),
+    late_start: int = LATE_START,
+):
+    """Return the verified evolution records, their configs and the measurements."""
+    root = Path(run_dir)
     evolution = fg.load_suite(root / "evolution")
     configs = {
         (h, s): fg._config_from(root / "evolution" / h / f"seed_{s}") for h, s in evolution
@@ -346,10 +379,13 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     for key, saved in evolution.items():
         fg.verify_candidates(saved)
         fg._verify_metrics(root / "evolution" / key[0] / f"seed_{key[1]}", saved, configs[key])
-    verify_shared_ancestors(evolution)
     rows = load_measurements(root)
-    verify_measurements(evolution, rows)
+    verify_measurements(evolution, rows, gardens=gardens, late_start=late_start)
+    return evolution, configs, rows
 
+
+def classified_bodies(rows: Sequence[Mapping]) -> list[dict]:
+    """Pair each normal run with its stopped run and attach the class."""
     runs = {_key(r): r for r in rows}
     bodies = []
     for key, normal in runs.items():
@@ -364,6 +400,14 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
                 "births_after_stop": stopped["late"]["births"],
             }
         )
+    return bodies
+
+
+def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
+    out = Path(out_dir)
+    evolution, configs, rows = load_run(run_dir)
+    verify_shared_ancestors(evolution)
+    bodies = classified_bodies(rows)
     seeds = sorted({s for _, s in evolution})
     origins = (*HABITATS, "generation0")
 
@@ -426,7 +470,13 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     cppn_runner._write_json(out / "analysis.json", report)
     _write_table(bodies, out / "bodies.csv")
     _plot_strategies(bodies, out / "strategies.png")
-    _plot_progress(evolution, configs, out / "progress.png")
+    _plot_progress(
+        evolution,
+        configs,
+        out / "progress.png",
+        colors={"slow": "#d62828", "fast": "#2a9d8f"},
+        title="red: slow regrowth, green: fast regrowth (one line per seed)",
+    )
     for origin in origins:
         for garden in HABITATS:
             chosen = sorted(
@@ -445,7 +495,7 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     return report
 
 
-def _replay_best(bodies, evolution, configs):
+def _replay_best(bodies, evolution, configs, *, late_start=LATE_START, frame_stride=10):
     """Regrow the best-fed eligible body of each origin and seed, chosen only by intake."""
     replays, films = [], []
     for (habitat, seed), saved in evolution.items():
@@ -466,10 +516,13 @@ def _replay_best(bodies, evolution, configs):
             interpreter=InterpreterGenome.from_dict(source["interpreter_genotype"]),
             deadline=time.monotonic() + config.rollout_timeout_seconds,
             frames=frames,
-            frame_stride=10,
-            probe=fg.LateProbe(),
+            frame_stride=frame_stride,
+            probe=fg.LateProbe(start=late_start),
         )
-        matches = all(again[k] == best[k] for k in (*_REPRODUCED, "late"))
+        # Records saved before a late field existed are compared on what they hold.
+        matches = all(again[k] == best[k] for k in _REPRODUCED) and all(
+            again["late"][k] == v for k, v in best["late"].items()
+        )
         if not matches:
             raise ValueError(f"replay differs for {habitat} seed {seed} {best['candidate_id']}")
         replays.append(
@@ -542,7 +595,7 @@ def _plot_strategies(bodies, path: Path) -> None:
     plt.close(fig)
 
 
-def _plot_progress(evolution, configs, path: Path) -> None:
+def _plot_progress(evolution, configs, path: Path, *, colors, title: str) -> None:
     names = ("median_intake", "max_intake", "median_body_cells", "eligible_count")
     fig, axes = plt.subplots(1, 4, figsize=(16, 3.6), layout="constrained")
     for key, saved in evolution.items():
@@ -551,11 +604,10 @@ def _plot_progress(evolution, configs, path: Path) -> None:
             for g in range(configs[key].generations + 1)
         ]
         for ax, name in zip(axes, names):
-            color = "#d62828" if key[0] == "slow" else "#2a9d8f"
-            ax.plot([s[name] for s in series], color=color, lw=1.4)
+            ax.plot([s[name] for s in series], color=colors[key[0]], lw=1.4)
     for ax, name in zip(axes, names):
         ax.set(title=name, xlabel="generation", yscale="log" if "intake" in name else "linear")
-    fig.suptitle("red: slow regrowth, green: fast regrowth (one line per seed)")
+    fig.suptitle(title)
     fig.savefig(path, dpi=120)
     plt.close(fig)
 

@@ -44,6 +44,7 @@ from simulation.physics.inertial import InertialPhysicsConfig, PhysicsFailure  #
 from simulation.shared_lifecycle import (  # noqa: E402
     DeathConfig,
     EnergyCostConfig,
+    ResourceGrid,
     ResourceGridConfig,
     SharedLifecycleWorld,
 )
@@ -248,8 +249,20 @@ def chained_translation(
     return (float(np.hypot(*total)) if measured else None), measured, empty
 
 
-def _late_summary(probe, records, intake_at_start, intake, events) -> dict[str, object]:
-    reached = intake_at_start is not None
+def left_patch(records: Sequence[Mapping[str, object]], grid: ResourceGrid) -> bool:
+    """Whether every cell of a living body was outside the food patch in some record."""
+    return any(
+        bool(r["positions"]) and all(grid.tile_index(p) is None for p in r["positions"])
+        for r in records
+    )
+
+
+def _late_summary(probe, records, at_start, balance, events, grid) -> dict[str, object]:
+    reached = at_start is not None
+
+    def since_start(name: str) -> float | None:
+        return float(balance[name]) - float(at_start[name]) if reached else None
+
     length, measured, empty = chained_translation(records)
     births = sum(
         e["event"] == "bud" and e["status"] == "born" and e["control_interval"] >= probe.start
@@ -258,11 +271,13 @@ def _late_summary(probe, records, intake_at_start, intake, events) -> dict[str, 
     return {
         "start": probe.start,
         "stop_motion": probe.stop_motion,
-        "intake": intake - intake_at_start if reached else None,
+        "intake": since_start("intake"),
+        "maintenance": since_start("maintenance_due"),
         "births": births if reached else None,
         "translation": length,
         "windows": measured,
         "empty_windows": empty,
+        "outside": left_patch(records, grid),
     }
 
 
@@ -279,7 +294,8 @@ def grow_in_tank(
     """Grow one body and return compact final geometry; ``deadline`` is monotonic.
 
     Frames with a stride above one also keep the food map. A probe adds a ``late``
-    entry and leaves every other result unchanged unless it stops motion.
+    entry and leaves every other result unchanged unless it stops motion. A network
+    whose State diverges is ineligible, like a body that breaks physically.
     """
     world = SharedLifecycleWorld(
         genome,
@@ -327,7 +343,7 @@ def grow_in_tank(
     )
     status, reason, peak = "eligible", None, len(world.cells)
     late_records: list[dict[str, object]] = []
-    intake_at_start: float | None = None
+    at_start: Mapping[str, float] | None = None
     try:
         for _ in range(config.control_steps):
             world.step(deadline=deadline)
@@ -342,7 +358,7 @@ def grow_in_tank(
                 if (world.time - probe.start) % probe.window == 0:
                     late_records.append(_body_record(snapshot))
                 if world.time == probe.start:
-                    intake_at_start = float(snapshot["cumulative_balance"]["intake"])
+                    at_start = dict(snapshot["cumulative_balance"])
                     if probe.stop_motion:
                         world.drive_off = True
             if world.extinct:
@@ -351,6 +367,8 @@ def grow_in_tank(
         if exc.reason not in ac.INELIGIBLE_PHYSICS_REASONS:
             raise
         status, reason = "ineligible", exc.reason
+    except FloatingPointError:
+        status, reason = "ineligible", "non_finite_state"
     snapshot = world.last_completed_snapshot
     body = _body_record(snapshot)
     intake = float(snapshot["cumulative_balance"]["intake"])
@@ -366,7 +384,12 @@ def grow_in_tank(
     }
     if probe is not None:
         result["late"] = _late_summary(
-            probe, late_records, intake_at_start, intake, world.events
+            probe,
+            late_records,
+            at_start,
+            snapshot["cumulative_balance"],
+            world.events,
+            world.resource_grid,
         )
     return result
 
@@ -646,8 +669,9 @@ def analyze_suite(suite_dir: str | Path, out_dir: str | Path) -> dict[str, objec
 # --- Figures ----------------------------------------------------------------
 
 
-def _panel(ax, half: float) -> None:
-    ax.set(xlim=(-half, half), ylim=(-half, half), aspect="equal", xticks=[], yticks=[])
+def _panel(ax, half: float, center: Sequence[float] = (0.0, 0.0)) -> None:
+    x, y = center
+    ax.set(xlim=(x - half, x + half), ylim=(y - half, y + half), aspect="equal", xticks=[], yticks=[])
 
 
 def _plot_progress(trials, configs, path: Path) -> None:
@@ -728,12 +752,21 @@ def plot_bodies(
     plt.close(fig)
 
 
-def _animate_growth(films, config: FeedingGrowthConfig, path: Path) -> None:
+def _animate_growth(films, config: FeedingGrowthConfig, path: Path, *, zoom: bool = False) -> None:
+    """Animate every film at one shared scale; ``zoom`` frames only where the bodies went."""
     edge = config.patch_tiles / 2
     half = 1.0 + max(
         [edge]
         + [abs(v) for _, frames in films for f in frames for p in f["positions"] for v in p]
     )
+    centers = [(0.0, 0.0)] * len(films)
+    if zoom:
+        boxes = []
+        for _, frames in films:
+            points = np.array([p for f in frames for p in f["positions"]])
+            boxes.append((points.min(axis=0), points.max(axis=0)))
+        centers = [tuple((low + high) / 2) for low, high in boxes]
+        half = 2.0 + max(float(np.max(high - low)) / 2 for low, high in boxes)
     columns = min(3, len(films))
     lines = math.ceil(len(films) / columns)
     fig, axes = plt.subplots(
@@ -742,7 +775,7 @@ def _animate_growth(films, config: FeedingGrowthConfig, path: Path) -> None:
     length = max(len(frames) for _, frames in films)
 
     def update(k: int):
-        for ax, (label, frames) in zip(axes.flat, films):
+        for ax, (label, frames), middle in zip(axes.flat, films, centers):
             ax.clear()
             frame = frames[min(k, len(frames) - 1)]
             if "food" in frame:
@@ -760,7 +793,7 @@ def _animate_growth(films, config: FeedingGrowthConfig, path: Path) -> None:
                 )
             color = "#c1121f" if "food" in frame else None
             draw_body(ax, _body(frame), line_width=0.5, center=False, color=color)
-            _panel(ax, half)
+            _panel(ax, half, middle)
             ax.set_title(
                 f"{label}\nt={frame['interval']} cells={len(frame['ids'])}", fontsize=9
             )
