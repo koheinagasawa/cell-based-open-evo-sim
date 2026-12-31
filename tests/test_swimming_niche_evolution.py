@@ -67,20 +67,28 @@ def test_only_the_agreed_trials_can_be_judged():
     assert not sn.follows_contract(short)
     assert sn.judge(_seeds(6), as_agreed=False) == "indeterminate"
 
-    gentle = {("scarce", s): sn.niche_config(seed=s, mutation="gentle") for s in sn.SEEDS}
+    gentle = {("scarce", s): sn.niche_config(seed=s, variant="gentle") for s in sn.SEEDS}
     assert (sn.follows_contract(agreed), sn.follows_contract(gentle)) == ("standard", "gentle")
     assert sn.follows_contract({**agreed, ("scarce", 305): gentle[("scarce", 305)]}) is None
 
 
 def test_gentle_mutation_quarters_only_the_three_probabilities():
     usual = asdict(sn.niche_config(seed=300))
-    gentle = asdict(sn.niche_config(seed=300, mutation="gentle"))
+    gentle = asdict(sn.niche_config(seed=300, variant="gentle"))
     assert {k for k in usual if usual[k] != gentle[k]} == {"mutation"}
     assert gentle["mutation"] == {
         **usual["mutation"],
         "weight_probability": 0.05,
         "bias_probability": 0.05,
         "activation_probability": 0.02,
+    }
+
+
+def test_costly_growth_changes_only_the_price_of_a_cell():
+    before = asdict(sn.niche_config(seed=300, variant="gentle"))
+    now = asdict(sn.niche_config(seed=300, variant="costly_growth"))
+    assert {k: (before[k], now[k]) for k in now if now[k] != before[k]} == {
+        "bud_cost": (8.0, 12.0)
     }
 
 
@@ -372,7 +380,7 @@ def small_pair(small_run, tmp_path_factory):
     """The small standard run, its gentle partner and the leaders of both."""
     root = tmp_path_factory.mktemp("pair")
     options = {"max_workers": 1, "require_physics_backend": None}
-    gentle = replace(_small(), mutation=sn.niche_config(seed=5, mutation="gentle").mutation)
+    gentle = replace(_small(), mutation=sn.niche_config(seed=5, variant="gentle").mutation)
     after = sn.run_experiment(root / "gentle", template=gentle, seeds=(5,), **options)
     leaders = [
         sn.measure_leaders(run, root / name, **options)
@@ -385,8 +393,9 @@ def small_pair(small_run, tmp_path_factory):
 def small_contract(monkeypatch):
     real = sn.niche_config
 
-    def config(*, seed, mutation="standard"):
-        return replace(_SMALL, seed=seed, mutation=real(seed=seed, mutation=mutation).mutation)
+    def config(*, seed, variant="standard"):
+        agreed = real(seed=seed, variant=variant)
+        return replace(_SMALL, seed=seed, mutation=agreed.mutation, bud_cost=agreed.bud_cost)
 
     monkeypatch.setattr(sn, "SEEDS", (5,))
     monkeypatch.setattr(sn, "niche_config", config)
@@ -399,9 +408,9 @@ def test_paired_runs_are_compared_from_saved_records(small_pair, small_contract,
     report = sn.compare(*small_pair, tmp_path / "comparison")
     assert set(report["gentle"]) == {5}
     assert (tmp_path / "comparison" / "comparison.png").stat().st_size > 0
-    with pytest.raises(ValueError, match="expected a standard and a gentle run"):
+    with pytest.raises(ValueError, match="expected one of"):
         sn.compare(*small_pair[2:], *small_pair[:2], tmp_path / "reversed")
-    with pytest.raises(ValueError, match="expected a standard and a gentle run"):
+    with pytest.raises(ValueError, match="expected one of"):
         sn.compare(*small_pair[:2], *small_pair[:2], tmp_path / "same")
 
 
@@ -413,6 +422,36 @@ def test_pairs_with_different_ancestors_are_rejected(small_pair, small_contract)
     first["intake"] += 1.0
     with pytest.raises(ValueError, match="generation 0 differs"):
         sn.verify_pairing(*runs)
+
+
+def test_another_price_allows_other_meals_but_not_other_ancestors(small_pair, small_contract):
+    evolution, configs, _ = hd.load_run(
+        small_pair[2], gardens=("scarce",), late_start=sn.LATE_START
+    )
+    costly = copy.deepcopy(evolution)
+    priced = {k: replace(c, bud_cost=12.0) for k, c in configs.items()}
+    first = next(r for r in costly[("scarce", 5)] if r["generation"] == 0)
+    first["intake"] += 1.0
+    names = sn.verify_pairing((evolution, configs), (costly, priced))
+    assert names == ("gentle", "costly_growth") and not sn.same_price(names)
+    assert sn.same_price(("standard", "gentle"))
+    first["genotype"]["connections"][0]["weight"] += 1.0
+    with pytest.raises(ValueError, match="generation 0 differs"):
+        sn.verify_pairing((evolution, configs), (costly, priced))
+
+
+def test_costly_growth_is_compared_without_an_intake_verdict(small_pair, small_contract, tmp_path):
+    options = {"max_workers": 1, "require_physics_backend": None}
+    costly = sn.run_experiment(
+        tmp_path / "costly",
+        template=sn.niche_config(seed=5, variant="costly_growth"),
+        seeds=(5,),
+        **options,
+    )
+    leaders = sn.measure_leaders(costly, tmp_path / "leaders", **options)
+    report = sn.compare(*small_pair[2:], costly, leaders, tmp_path / "comparison")
+    assert report["intake"] == "not_comparable"
+    assert {"gentle", "costly_growth"} <= set(report)
 
 
 def test_leader_measurements_are_checked_against_their_generation(small_pair):
@@ -447,7 +486,7 @@ def test_evolution_mutates_with_the_configured_probabilities(tmp_path, monkeypat
         return real(self, config, rng)
 
     monkeypatch.setattr(fg.NEATGenome, "mutate", mutate)
-    mutation = sn.niche_config(seed=5, mutation="gentle").mutation
+    mutation = sn.niche_config(seed=5, variant="gentle").mutation
     fg.run_trial(_small(control_steps=20, mutation=mutation), tmp_path / "trial")
     assert len(used) == 4 and set(used) == {mutation}
     assert mutation.weight_probability == 0.05
@@ -456,7 +495,7 @@ def test_evolution_mutates_with_the_configured_probabilities(tmp_path, monkeypat
 def test_the_agreed_gentle_run_is_recorded_as_approved(tmp_path, monkeypatch):
     suites = []
     monkeypatch.setattr(ac, "execute_arena_suite", lambda out, **kwargs: suites.append(kwargs))
-    sn.run_experiment(tmp_path / "run", mutation="gentle")
+    sn.run_experiment(tmp_path / "run", variant="gentle")
     assert [s["approved_budget"] for s in suites] == [True, True]
     configs = {("scarce", t.config.seed): t.config for t in suites[0]["tasks"]}
     assert sn.follows_contract(configs) == "gentle"

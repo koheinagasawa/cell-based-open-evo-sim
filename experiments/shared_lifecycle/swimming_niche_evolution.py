@@ -6,12 +6,13 @@ genomes and never sees a hand-built or previously evolved swimmer. Running, meas
 and replaying reuse the habitat experiment. The contract is in
 doc\\SharedLifecycleContract_ja.md.
 
-The ``gentle`` condition changes only how often genes mutate and is compared with the
-``standard`` run of the same seeds.
+Each later variant changes one thing and is compared with the run before it on the same
+seeds: ``gentle`` mutates genes less often, ``costly_growth`` also raises the price of a
+new cell.
 
 Usage (prefix: python -m experiments.shared_lifecycle.swimming_niche_evolution):
-  smoke --out DIR [--mutation gentle]
-  run --out DIR [--mutation gentle]
+  smoke --out DIR [--variant NAME]
+  run --out DIR [--variant NAME]
   analyze --run DIR --out DIR
   leaders --run DIR --out DIR
   compare --before DIR --before-leaders DIR --after DIR --after-leaders DIR --out DIR
@@ -41,13 +42,16 @@ LATE_START = 600
 REQUIRED_SWIMMERS = 12
 REPEATED_SEEDS = 4
 CLEAR_SEEDS = 5
-MUTATIONS = {"standard": 1.0, "gentle": 0.25}  # factor on the three mutation probabilities
+# Factor on the three mutation probabilities, and the energy price of a new cell.
+VARIANTS = {"standard": (1.0, 8.0), "gentle": (0.25, 8.0), "costly_growth": (0.25, 12.0)}
+COMPARED = (("standard", "gentle"), ("gentle", "costly_growth"))
+VARIANT_COLORS = ("#8d99ae", "#1d3557")
 LEADER_TIMEOUT_SECONDS = 3600.0
 _SOURCE = Path("experiments") / "shared_lifecycle" / "swimming_niche_evolution.py"
 
 
-def niche_config(*, seed: int, mutation: str = "standard") -> fg.FeedingGrowthConfig:
-    base, factor = hd.habitat_config("slow", seed=seed), MUTATIONS[mutation]
+def niche_config(*, seed: int, variant: str = "standard") -> fg.FeedingGrowthConfig:
+    base, (factor, bud_cost) = hd.habitat_config("slow", seed=seed), VARIANTS[variant]
     usual = base.mutation
     return replace(
         base,
@@ -63,6 +67,7 @@ def niche_config(*, seed: int, mutation: str = "standard") -> fg.FeedingGrowthCo
         tile_capacity=3.0,
         tile_regen=HABITATS[HABITAT],
         maintenance_cost=0.01,
+        bud_cost=bud_cost,
         trial_timeout_seconds=18000.0,
         suite_timeout_seconds=18000.0,
     )
@@ -73,14 +78,14 @@ def run_experiment(
     *,
     template: fg.FeedingGrowthConfig | None = None,
     seeds: Sequence[int] = SEEDS,
-    mutation: str = "standard",
+    variant: str = "standard",
     max_workers: int = 6,
     require_physics_backend: str | None = "numba",
 ) -> Path:
-    """Run the agreed trials of one mutation condition, or a caller's ``template``."""
+    """Run the agreed trials of one variant, or a caller's ``template``."""
     return hd.run_experiment(
         out_dir,
-        template=niche_config(seed=seeds[0], mutation=mutation) if template is None else template,
+        template=niche_config(seed=seeds[0], variant=variant) if template is None else template,
         seeds=seeds,
         max_workers=max_workers,
         require_physics_backend=require_physics_backend,
@@ -143,7 +148,7 @@ def measure_leaders(
 
 
 def follows_contract(configs: Mapping[tuple[str, int], fg.FeedingGrowthConfig]) -> str | None:
-    """Return the mutation condition whose six agreed trials these are, if any.
+    """Return the variant whose six agreed trials these are, if any.
 
     The supervisor stores the time that was left, so that limit is not compared.
     """
@@ -151,8 +156,8 @@ def follows_contract(configs: Mapping[tuple[str, int], fg.FeedingGrowthConfig]) 
     saved = {
         key: replace(config, trial_timeout_seconds=limit) for key, config in configs.items()
     }
-    for name in MUTATIONS:
-        if saved == {(HABITAT, seed): niche_config(seed=seed, mutation=name) for seed in SEEDS}:
+    for name in VARIANTS:
+        if saved == {(HABITAT, seed): niche_config(seed=seed, variant=name) for seed in SEEDS}:
             return name
     return None
 
@@ -277,7 +282,7 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     return report
 
 
-# --- Comparison of the two mutation conditions ------------------------------------------
+# --- Comparison of one variant with the next ---------------------------------------------
 
 
 def judge_intake(before: Sequence[float], after: Sequence[float]) -> str:
@@ -328,15 +333,27 @@ def changes_per_child(saved: Sequence[Mapping]) -> dict[str, float]:
     return {name: totals[name] / len(children) for name in ("weight", "bias", "activation")}
 
 
-def verify_pairing(before, after) -> None:
-    """Both runs must be the agreed pair and start from identical, identically fed ancestors."""
+def same_price(names: Sequence[str]) -> bool:
+    """Whether two variants share the price of a cell, so that food eaten is comparable."""
+    first, second = (VARIANTS[name][1] for name in names)
+    return first == second
+
+
+def verify_pairing(before, after) -> tuple[str, str]:
+    """Return the names of an agreed pair that starts from identical ancestors.
+
+    Ancestors must also have eaten the same unless the variants price cells differently.
+    """
     names = tuple(follows_contract(configs) for _, configs in (before, after))
-    if names != ("standard", "gentle"):
-        raise ValueError(f"expected a standard and a gentle run, found {names}")
+    if names not in COMPARED:
+        raise ValueError(f"expected one of {COMPARED}, found {names}")
+    fields = ("slot", "genotype", "interpreter_genotype")
+    if same_price(names):
+        fields += hd._REPRODUCED
     for key, saved in before[0].items():
         first, second = (
             [
-                tuple(r[k] for k in ("slot", "genotype", "interpreter_genotype", *hd._REPRODUCED))
+                tuple(r[k] for k in fields)
                 for r in rows
                 if r["generation"] == 0
             ]
@@ -344,6 +361,7 @@ def verify_pairing(before, after) -> None:
         )
         if first != second:
             raise ValueError(f"generation 0 differs between the runs: {key}")
+    return names
 
 
 def load_leaders(leaders_dir: str | Path, evolution) -> list[dict]:
@@ -362,20 +380,20 @@ def compare(
     after_leaders: str | Path,
     out_dir: str | Path,
 ) -> dict[str, object]:
-    runs = {}
-    for name, run, leaders in (
-        ("standard", before, before_leaders),
-        ("gentle", after, after_leaders),
-    ):
+    loaded = []
+    for run, leaders in ((before, before_leaders), (after, after_leaders)):
         evolution, configs, rows = hd.load_run(
             run, gardens=tuple(HABITATS), late_start=LATE_START
         )
         verify_selection(evolution)
         verify_late_fields(rows)
-        runs[name] = (evolution, configs, hd.classified_bodies(rows), load_leaders(leaders, evolution))
-    verify_pairing(runs["standard"][:2], runs["gentle"][:2])
+        loaded.append(
+            (evolution, configs, hd.classified_bodies(rows), load_leaders(leaders, evolution))
+        )
+    names = verify_pairing(loaded[0][:2], loaded[1][:2])
+    runs = dict(zip(names, loaded))
 
-    seeds = sorted(seed for _, seed in runs["standard"][0])
+    seeds = sorted(seed for _, seed in loaded[0][0])
     summary = {}
     for name, (evolution, _, bodies, leaders) in runs.items():
         summary[name] = {}
@@ -404,8 +422,10 @@ def compare(
     report = {
         "schema_version": 1,
         "intake": judge_intake(
-            *([summary[n][s]["final_median_intake"] for s in seeds] for n in runs)
-        ),
+            *([summary[n][s]["final_median_intake"] for s in seeds] for n in names)
+        )
+        if same_price(names)
+        else "not_comparable",
         **summary,
     }
     out = Path(out_dir)
@@ -422,17 +442,17 @@ def _plot_comparison(runs, summary, seeds, path: Path) -> None:
         lines, columns, figsize=(5 * columns, 3.4 * lines), squeeze=False, layout="constrained"
     )
     for ax, seed in zip(axes.flat, seeds):
-        for name, color in (("standard", "#8d99ae"), ("gentle", "#1d3557")):
+        for name, color in zip(runs, VARIANT_COLORS):
             saved = runs[name][0][(HABITAT, seed)]
             generations = range(max(r["generation"] for r in saved) + 1)
             eaten = [[r["intake"] for r in saved if r["generation"] == g] for g in generations]
             ax.plot([np.median(e) for e in eaten], color=color, lw=1.8, label=f"{name} median")
             ax.plot([max(e) for e in eaten], color=color, lw=0.8, ls="--", label=f"{name} best")
             led = summary[name][seed]["generations_led_by_swimmer"]
-            ax.scatter(led, [max(eaten[g]) for g in led], color="#d62828", marker="*", s=70, zorder=3)
+            ax.scatter(led, [max(eaten[g]) for g in led], color=color, ec="#d62828", marker="*", s=90, zorder=3)
         ax.set(title=f"seed {seed}", xlabel="generation", ylabel="food eaten")
     axes.flat[0].legend(fontsize=7)
-    fig.suptitle("mutation probabilities: standard and one quarter; stars: led by a swimmer")
+    fig.suptitle(" and ".join(runs) + "; stars: generations led by a swimmer")
     fig.savefig(path, dpi=120)
     plt.close(fig)
 
@@ -449,7 +469,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             for side in ("before", "before-leaders", "after", "after-leaders"):
                 command.add_argument(f"--{side}", type=Path, required=True)
         if name in ("smoke", "run"):
-            command.add_argument("--mutation", choices=tuple(MUTATIONS), default="standard")
+            command.add_argument("--variant", choices=tuple(VARIANTS), default="standard")
         if name in ("smoke", "run", "leaders"):
             command.add_argument("--workers", type=int, default=6)
     args = parser.parse_args(argv)
@@ -457,12 +477,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         # Seed 0 was used for calibration, so this cannot leak a production result.
         run_experiment(
             args.out,
-            template=replace(niche_config(seed=0, mutation=args.mutation), generations=2),
+            template=replace(niche_config(seed=0, variant=args.variant), generations=2),
             seeds=(0,),
             max_workers=args.workers,
         )
     elif args.command == "run":
-        run_experiment(args.out, mutation=args.mutation, max_workers=args.workers)
+        run_experiment(args.out, variant=args.variant, max_workers=args.workers)
     elif args.command == "leaders":
         measure_leaders(args.run, args.out, max_workers=args.workers)
     elif args.command == "compare":
