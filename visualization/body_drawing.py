@@ -59,8 +59,18 @@ def connected_pieces(body: Body) -> list[Body]:
     return sorted(pieces, key=lambda piece: -len(piece.ids))
 
 
-def draw_body(ax, body: Body, *, line_width: float = 1.0, center: bool = True) -> None:
-    """Draw unit-diameter cells and bonds; an empty body draws nothing."""
+def draw_body(
+    ax,
+    body: Body,
+    *,
+    line_width: float = 1.0,
+    center: bool = True,
+    color: str | None = None,
+) -> None:
+    """Draw unit-diameter cells and bonds; an empty body draws nothing.
+
+    ``color`` replaces the per-Profile colors.
+    """
     if not body.ids:
         return
     cx = cy = 0.0
@@ -85,7 +95,7 @@ def draw_body(ax, body: Body, *, line_width: float = 1.0, center: bool = True) -
             units="xy",
             offsets=pts,
             offset_transform=ax.transData,
-            facecolors=[PROFILE_COLORS[p] for p in body.profiles],
+            facecolors=[color or PROFILE_COLORS[p] for p in body.profiles],
             edgecolors="white",
             linewidths=0.4,
             zorder=2,

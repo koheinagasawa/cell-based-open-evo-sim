@@ -212,6 +212,60 @@ def shape_metrics(record: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+@dataclass(frozen=True)
+class LateProbe:
+    """Observe a grown body from ``start`` on, optionally with its motion stopped."""
+
+    start: int = 200
+    window: int = 50
+    stop_motion: bool = False
+
+
+def chained_translation(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[float | None, int, int]:
+    """Return (length, measured windows, windows without a common cell).
+
+    Each window averages the displacement of cells that belong to the largest
+    piece at its start and still live at its end. Growth, death and complete
+    rotation therefore add nothing. Without any measured window the length is None.
+    """
+    total, measured, empty = np.zeros(2), 0, 0
+    for before, after in zip(records, records[1:]):
+        pieces = connected_pieces(_body(before))
+        end = dict(zip(after["ids"], after["positions"]))
+        piece = pieces[0] if pieces else Body([], [], [], [])
+        moves = [
+            np.subtract(end[cid], start)
+            for cid, start in zip(piece.ids, piece.positions)
+            if cid in end
+        ]
+        if moves:
+            total += np.mean(moves, axis=0)
+            measured += 1
+        else:
+            empty += 1
+    return (float(np.hypot(*total)) if measured else None), measured, empty
+
+
+def _late_summary(probe, records, intake_at_start, intake, events) -> dict[str, object]:
+    reached = intake_at_start is not None
+    length, measured, empty = chained_translation(records)
+    births = sum(
+        e["event"] == "bud" and e["status"] == "born" and e["control_interval"] >= probe.start
+        for e in events
+    )
+    return {
+        "start": probe.start,
+        "stop_motion": probe.stop_motion,
+        "intake": intake - intake_at_start if reached else None,
+        "births": births if reached else None,
+        "translation": length,
+        "windows": measured,
+        "empty_windows": empty,
+    }
+
+
 def grow_in_tank(
     genome: CPPNGenome,
     config: FeedingGrowthConfig,
@@ -219,8 +273,14 @@ def grow_in_tank(
     interpreter: InterpreterGenome | None = None,
     deadline: float | None = None,
     frames: list[dict[str, object]] | None = None,
+    frame_stride: int = 1,
+    probe: LateProbe | None = None,
 ) -> dict[str, object]:
-    """Grow one body and return compact final geometry; ``deadline`` is monotonic."""
+    """Grow one body and return compact final geometry; ``deadline`` is monotonic.
+
+    Frames with a stride above one also keep the food map. A probe adds a ``late``
+    entry and leaves every other result unchanged unless it stops motion.
+    """
     world = SharedLifecycleWorld(
         genome,
         seed=0,
@@ -266,12 +326,25 @@ def grow_in_tank(
         adhesion_config=AdhesionConfig(adhesion_radius=1.25, max_bond_degree=4),
     )
     status, reason, peak = "eligible", None, len(world.cells)
+    late_records: list[dict[str, object]] = []
+    intake_at_start: float | None = None
     try:
         for _ in range(config.control_steps):
             world.step(deadline=deadline)
             peak = max(peak, len(world.cells))
-            if frames is not None:
-                frames.append(_body_record(world.last_completed_snapshot))
+            snapshot = world.last_completed_snapshot
+            if frames is not None and world.time % frame_stride == 0:
+                frame = {**_body_record(snapshot), "interval": world.time}
+                if frame_stride > 1:
+                    frame["food"] = snapshot["resources"]["amounts"]
+                frames.append(frame)
+            if probe is not None and world.time >= probe.start and not world.extinct:
+                if (world.time - probe.start) % probe.window == 0:
+                    late_records.append(_body_record(snapshot))
+                if world.time == probe.start:
+                    intake_at_start = float(snapshot["cumulative_balance"]["intake"])
+                    if probe.stop_motion:
+                        world.drive_off = True
             if world.extinct:
                 break
     except PhysicsFailure as exc:
@@ -280,16 +353,22 @@ def grow_in_tank(
         status, reason = "ineligible", exc.reason
     snapshot = world.last_completed_snapshot
     body = _body_record(snapshot)
-    return {
+    intake = float(snapshot["cumulative_balance"]["intake"])
+    result = {
         "status": status,
         "reason": reason,
-        "intake": float(snapshot["cumulative_balance"]["intake"]),
+        "intake": intake,
         "completed_intervals": int(snapshot["time"]),
         "extinct": not body["ids"],
         "peak_cells": peak,
         "body": body,
         "shape": shape_metrics(body),
     }
+    if probe is not None:
+        result["late"] = _late_summary(
+            probe, late_records, intake_at_start, intake, world.events
+        )
+    return result
 
 
 # --- Selection trial --------------------------------------------------------
@@ -600,6 +679,21 @@ def _plot_final_bodies(trials, last, condition: str, seeds, path: Path) -> None:
             key=lambda r: -r["intake"],
         )
     ]
+    title = (
+        f"{condition}: every final-generation body, seeds {list(seeds)} in order, "
+        "sorted by intake within a seed; one shared scale"
+    )
+    plot_bodies(rows, title, path)
+
+
+def plot_bodies(
+    rows: Sequence[Mapping[str, object]],
+    title: str,
+    path: Path,
+    *,
+    colors: Sequence[str] | None = None,
+) -> None:
+    """Draw every body at one shared scale, 12 per line."""
     columns = 12
     bodies = [_body(r["body"]) for r in rows]
     half = 1.0 + max(
@@ -612,21 +706,24 @@ def _plot_final_bodies(trials, last, condition: str, seeds, path: Path) -> None:
     )
     for ax in axes.flat:
         ax.axis("off")
-    for ax, row, body in zip(axes.flat, rows, bodies):
+    for k, (ax, row, body) in enumerate(zip(axes.flat, rows, bodies)):
         ax.axis("on")
         if body.ids:
             low, high = np.min(body.positions, axis=0), np.max(body.positions, axis=0)
             shifted = (np.asarray(body.positions) - (low + high) / 2).tolist()
-            draw_body(ax, replace(body, positions=shifted), line_width=0.5, center=False)
+            draw_body(
+                ax,
+                replace(body, positions=shifted),
+                line_width=0.5,
+                center=False,
+                color=None if colors is None else colors[k],
+            )
         else:
             ax.text(0, 0, "extinct", ha="center", va="center", fontsize=8)
         _panel(ax, half)
         label = f"{row['candidate_id']} {row['shape']['body_cells']}c"
         ax.set_title(label if row["reason"] is None else f"{label}\n{row['reason']}", fontsize=7)
-    fig.suptitle(
-        f"{condition}: every final-generation body, seeds {list(seeds)} in order, "
-        "sorted by intake within a seed; one shared scale"
-    )
+    fig.suptitle(title)
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
@@ -637,17 +734,36 @@ def _animate_growth(films, config: FeedingGrowthConfig, path: Path) -> None:
         [edge]
         + [abs(v) for _, frames in films for f in frames for p in f["positions"] for v in p]
     )
-    fig, axes = plt.subplots(1, len(films), figsize=(4 * len(films), 4.3), squeeze=False)
+    columns = min(3, len(films))
+    lines = math.ceil(len(films) / columns)
+    fig, axes = plt.subplots(
+        lines, columns, figsize=(4 * columns, 4.3 * lines), squeeze=False
+    )
     length = max(len(frames) for _, frames in films)
 
     def update(k: int):
         for ax, (label, frames) in zip(axes.flat, films):
             ax.clear()
-            ax.add_patch(plt.Rectangle((-edge, -edge), 2 * edge, 2 * edge, fc="#eef7e6", ec="#9bc27a"))
             frame = frames[min(k, len(frames) - 1)]
-            draw_body(ax, _body(frame), line_width=0.5, center=False)
+            if "food" in frame:
+                ax.imshow(
+                    frame["food"],
+                    origin="lower",
+                    extent=(-edge, edge, -edge, edge),
+                    cmap="YlGn",
+                    vmin=0,
+                    vmax=config.tile_capacity,
+                )
+            else:
+                ax.add_patch(
+                    plt.Rectangle((-edge, -edge), 2 * edge, 2 * edge, fc="#eef7e6", ec="#9bc27a")
+                )
+            color = "#c1121f" if "food" in frame else None
+            draw_body(ax, _body(frame), line_width=0.5, center=False, color=color)
             _panel(ax, half)
-            ax.set_title(f"{label}\nt={k + 1} cells={len(frame['ids'])}", fontsize=9)
+            ax.set_title(
+                f"{label}\nt={frame['interval']} cells={len(frame['ids'])}", fontsize=9
+            )
 
     steps = range(0, length, max(1, length // 60))
     animation.FuncAnimation(fig, update, frames=steps).save(
