@@ -6,10 +6,15 @@ genomes and never sees a hand-built or previously evolved swimmer. Running, meas
 and replaying reuse the habitat experiment. The contract is in
 doc\\SharedLifecycleContract_ja.md.
 
-Usage:
-  python -m experiments.shared_lifecycle.swimming_niche_evolution smoke --out DIR
-  python -m experiments.shared_lifecycle.swimming_niche_evolution run --out DIR
-  python -m experiments.shared_lifecycle.swimming_niche_evolution analyze --run DIR --out DIR
+The ``gentle`` condition changes only how often genes mutate and is compared with the
+``standard`` run of the same seeds.
+
+Usage (prefix: python -m experiments.shared_lifecycle.swimming_niche_evolution):
+  smoke --out DIR [--mutation gentle]
+  run --out DIR [--mutation gentle]
+  analyze --run DIR --out DIR
+  leaders --run DIR --out DIR
+  compare --before DIR --before-leaders DIR --after DIR --after-leaders DIR --out DIR
 """
 
 from __future__ import annotations
@@ -21,6 +26,10 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
+import matplotlib.pyplot as plt
+import numpy as np
+
+from experiments.body_observation import arena_common as ac
 from experiments.cppn_diagnostic import runner as cppn_runner
 from experiments.shared_lifecycle import feeding_growth_evolution as fg
 from experiments.shared_lifecycle import habitat_divergence_evolution as hd
@@ -31,12 +40,23 @@ SEEDS = (300, 301, 302, 303, 304, 305)
 LATE_START = 600
 REQUIRED_SWIMMERS = 12
 REPEATED_SEEDS = 4
+CLEAR_SEEDS = 5
+MUTATIONS = {"standard": 1.0, "gentle": 0.25}  # factor on the three mutation probabilities
+LEADER_TIMEOUT_SECONDS = 3600.0
 _SOURCE = Path("experiments") / "shared_lifecycle" / "swimming_niche_evolution.py"
 
 
-def niche_config(*, seed: int) -> fg.FeedingGrowthConfig:
+def niche_config(*, seed: int, mutation: str = "standard") -> fg.FeedingGrowthConfig:
+    base, factor = hd.habitat_config("slow", seed=seed), MUTATIONS[mutation]
+    usual = base.mutation
     return replace(
-        hd.habitat_config("slow", seed=seed),
+        base,
+        mutation=replace(
+            usual,
+            weight_probability=usual.weight_probability * factor,
+            bias_probability=usual.bias_probability * factor,
+            activation_probability=usual.activation_probability * factor,
+        ),
         generations=39,  # inclusive last index, so 40 generations
         control_steps=2400,
         patch_tiles=151,
@@ -53,12 +73,14 @@ def run_experiment(
     *,
     template: fg.FeedingGrowthConfig | None = None,
     seeds: Sequence[int] = SEEDS,
+    mutation: str = "standard",
     max_workers: int = 6,
     require_physics_backend: str | None = "numba",
 ) -> Path:
+    """Run the agreed trials of one mutation condition, or a caller's ``template``."""
     return hd.run_experiment(
         out_dir,
-        template=niche_config(seed=seeds[0]) if template is None else template,
+        template=niche_config(seed=seeds[0], mutation=mutation) if template is None else template,
         seeds=seeds,
         max_workers=max_workers,
         require_physics_backend=require_physics_backend,
@@ -69,19 +91,70 @@ def run_experiment(
     )
 
 
+def measure_leaders(
+    run_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    max_workers: int = 6,
+    require_physics_backend: str | None = "numba",
+) -> Path:
+    """Regrow the best-fed eligible body of every generation, with and without late motion."""
+    source, root = Path(run_dir) / "evolution", Path(out_dir)
+    seeds = [seed for _, seed in fg.load_suite(source)]
+    root.mkdir(parents=True, exist_ok=False)
+    suite = root / "measurement"
+    tasks = [
+        ac.SuiteTrialTask(
+            label=f"leaders/{HABITAT}/seed_{seed}",
+            out_dir=suite / HABITAT / f"seed_{seed}",
+            config=hd.MeasurementConfig(
+                str(source),
+                HABITAT,
+                seed,
+                LEADER_TIMEOUT_SECONDS,
+                dict(HABITATS),
+                LATE_START,
+                leaders=True,
+            ),
+            template_trial_timeout=LEADER_TIMEOUT_SECONDS,
+        )
+        for seed in seeds
+    ]
+    ac.execute_arena_suite(
+        suite,
+        tasks=tasks,
+        worker_module=hd._MODULE,
+        worker_func="measure_population",
+        template_dict={"evolution": str(source), "late_start": LATE_START, "leaders": True},
+        seeds=seeds,
+        conditions=tuple(HABITATS),
+        replicates=("first",),
+        suite_role="production",
+        approved_budget=tuple(seeds) == SEEDS,
+        suite_timeout_seconds=LEADER_TIMEOUT_SECONDS,
+        max_workers=max_workers,
+        extra_source_paths=(*hd._EXTRA_SOURCES, _SOURCE),
+        require_physics_backend=require_physics_backend,
+    )
+    return root
+
+
 # --- Verdict --------------------------------------------------------------------
 
 
-def follows_contract(configs: Mapping[tuple[str, int], fg.FeedingGrowthConfig]) -> bool:
-    """Whether the saved trials are exactly the six agreed ones.
+def follows_contract(configs: Mapping[tuple[str, int], fg.FeedingGrowthConfig]) -> str | None:
+    """Return the mutation condition whose six agreed trials these are, if any.
 
     The supervisor stores the time that was left, so that limit is not compared.
     """
-    agreed = {(HABITAT, seed): niche_config(seed=seed) for seed in SEEDS}
     limit = niche_config(seed=0).trial_timeout_seconds
-    return agreed == {
+    saved = {
         key: replace(config, trial_timeout_seconds=limit) for key, config in configs.items()
     }
+    for name in MUTATIONS:
+        if saved == {(HABITAT, seed): niche_config(seed=seed, mutation=name) for seed in SEEDS}:
+            return name
+    return None
 
 
 def judge(swimmers: Sequence[Mapping[str, int]], *, as_agreed: bool) -> str:
@@ -167,7 +240,7 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     )
     report = {
         "schema_version": 1,
-        "verdict": judge(swimmers, as_agreed=follows_contract(configs)),
+        "verdict": judge(swimmers, as_agreed=follows_contract(configs) is not None),
         "per_seed": per_seed,
         "ineligible_during_evolution": {
             seed: dict(
@@ -204,27 +277,199 @@ def analyze(run_dir: str | Path, out_dir: str | Path) -> dict[str, object]:
     return report
 
 
+# --- Comparison of the two mutation conditions ------------------------------------------
+
+
+def judge_intake(before: Sequence[float], after: Sequence[float]) -> str:
+    """Compare paired final medians; more food alone does not show better inheritance."""
+    if len(before) != len(SEEDS) or len(after) != len(SEEDS):
+        return "indeterminate"
+    if sum(b > a for a, b in zip(before, after)) >= CLEAR_SEEDS:
+        return "increased"
+    if sum(b < a for a, b in zip(before, after)) >= CLEAR_SEEDS:
+        return "decreased"
+    return "unclear"
+
+
+def longest_run(generations: Sequence[int]) -> int:
+    """Length of the longest stretch of consecutive generations."""
+    present = set(generations)
+    best = 0
+    for start in present:
+        if start - 1 not in present:
+            end = start
+            while end + 1 in present:
+                end += 1
+            best = max(best, end - start + 1)
+    return best
+
+
+def offspring_ratio(saved: Sequence[Mapping]) -> dict[str, object]:
+    """Median of child intake over the mean intake of its parents, after generation 0."""
+    eaten = {r["candidate_id"]: r["intake"] for r in saved}
+    ratios, without = [], 0
+    for r in saved:
+        if r["generation"] == 0:
+            continue
+        parents = float(np.mean([eaten[p] for p in r["parent_ids"]]))
+        if parents > 0.0:
+            ratios.append(r["intake"] / parents)
+        else:
+            without += 1
+    return {
+        "median": float(np.median(ratios)) if ratios else None,
+        "children_without_ratio": without,
+    }
+
+
+def changes_per_child(saved: Sequence[Mapping]) -> dict[str, float]:
+    children = [r for r in saved if r["generation"] > 0]
+    totals = Counter(m["parameter"] for r in children for m in r["mutations"])
+    return {name: totals[name] / len(children) for name in ("weight", "bias", "activation")}
+
+
+def verify_pairing(before, after) -> None:
+    """Both runs must be the agreed pair and start from identical, identically fed ancestors."""
+    names = tuple(follows_contract(configs) for _, configs in (before, after))
+    if names != ("standard", "gentle"):
+        raise ValueError(f"expected a standard and a gentle run, found {names}")
+    for key, saved in before[0].items():
+        first, second = (
+            [
+                tuple(r[k] for k in ("slot", "genotype", "interpreter_genotype", *hd._REPRODUCED))
+                for r in rows
+                if r["generation"] == 0
+            ]
+            for rows in (saved, after[0][key])
+        )
+        if first != second:
+            raise ValueError(f"generation 0 differs between the runs: {key}")
+
+
+def load_leaders(leaders_dir: str | Path, evolution) -> list[dict]:
+    rows = hd.load_measurements(leaders_dir)
+    hd.verify_measurements(
+        evolution, rows, gardens=tuple(HABITATS), late_start=LATE_START, leaders=True
+    )
+    verify_late_fields(rows)
+    return hd.classified_bodies(rows)
+
+
+def compare(
+    before: str | Path,
+    before_leaders: str | Path,
+    after: str | Path,
+    after_leaders: str | Path,
+    out_dir: str | Path,
+) -> dict[str, object]:
+    runs = {}
+    for name, run, leaders in (
+        ("standard", before, before_leaders),
+        ("gentle", after, after_leaders),
+    ):
+        evolution, configs, rows = hd.load_run(
+            run, gardens=tuple(HABITATS), late_start=LATE_START
+        )
+        verify_selection(evolution)
+        verify_late_fields(rows)
+        runs[name] = (evolution, configs, hd.classified_bodies(rows), load_leaders(leaders, evolution))
+    verify_pairing(runs["standard"][:2], runs["gentle"][:2])
+
+    seeds = sorted(seed for _, seed in runs["standard"][0])
+    summary = {}
+    for name, (evolution, _, bodies, leaders) in runs.items():
+        summary[name] = {}
+        for seed in seeds:
+            saved = evolution[(HABITAT, seed)]
+            last = max(r["generation"] for r in saved)
+            led = sorted(
+                int(b["origin"][1:])
+                for b in leaders
+                if b["seed"] == seed and b["strategy"] == "moving_travel"
+            )
+            summary[name][seed] = {
+                "final_median_intake": float(
+                    np.median([r["intake"] for r in saved if r["generation"] == last])
+                ),
+                "final_swimmers": sum(
+                    b["strategy"] == "moving_travel"
+                    for b in bodies
+                    if b["seed"] == seed and b["origin"] == HABITAT
+                ),
+                "generations_led_by_swimmer": led,
+                "longest_led_run": longest_run(led),
+                "offspring_ratio": offspring_ratio(saved),
+                "changes_per_child": changes_per_child(saved),
+            }
+    report = {
+        "schema_version": 1,
+        "intake": judge_intake(
+            *([summary[n][s]["final_median_intake"] for s in seeds] for n in runs)
+        ),
+        **summary,
+    }
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=False)
+    cppn_runner._write_json(out / "comparison.json", report)
+    _plot_comparison(runs, summary, seeds, out / "comparison.png")
+    return report
+
+
+def _plot_comparison(runs, summary, seeds, path: Path) -> None:
+    columns = min(3, len(seeds))
+    lines = -(-len(seeds) // columns)
+    fig, axes = plt.subplots(
+        lines, columns, figsize=(5 * columns, 3.4 * lines), squeeze=False, layout="constrained"
+    )
+    for ax, seed in zip(axes.flat, seeds):
+        for name, color in (("standard", "#8d99ae"), ("gentle", "#1d3557")):
+            saved = runs[name][0][(HABITAT, seed)]
+            generations = range(max(r["generation"] for r in saved) + 1)
+            eaten = [[r["intake"] for r in saved if r["generation"] == g] for g in generations]
+            ax.plot([np.median(e) for e in eaten], color=color, lw=1.8, label=f"{name} median")
+            ax.plot([max(e) for e in eaten], color=color, lw=0.8, ls="--", label=f"{name} best")
+            led = summary[name][seed]["generations_led_by_swimmer"]
+            ax.scatter(led, [max(eaten[g]) for g in led], color="#d62828", marker="*", s=70, zorder=3)
+        ax.set(title=f"seed {seed}", xlabel="generation", ylabel="food eaten")
+    axes.flat[0].legend(fontsize=7)
+    fig.suptitle("mutation probabilities: standard and one quarter; stars: led by a swimmer")
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("smoke", "run", "analyze"):
+    for name in ("smoke", "run", "analyze", "leaders", "compare"):
         command = commands.add_parser(name)
         command.add_argument("--out", type=Path, required=True)
-        if name == "analyze":
+        if name in ("analyze", "leaders"):
             command.add_argument("--run", type=Path, required=True)
-        else:
+        if name == "compare":
+            for side in ("before", "before-leaders", "after", "after-leaders"):
+                command.add_argument(f"--{side}", type=Path, required=True)
+        if name in ("smoke", "run"):
+            command.add_argument("--mutation", choices=tuple(MUTATIONS), default="standard")
+        if name in ("smoke", "run", "leaders"):
             command.add_argument("--workers", type=int, default=6)
     args = parser.parse_args(argv)
     if args.command == "smoke":
         # Seed 0 was used for calibration, so this cannot leak a production result.
         run_experiment(
             args.out,
-            template=replace(niche_config(seed=0), generations=2),
+            template=replace(niche_config(seed=0, mutation=args.mutation), generations=2),
             seeds=(0,),
             max_workers=args.workers,
         )
     elif args.command == "run":
-        run_experiment(args.out, max_workers=args.workers)
+        run_experiment(args.out, mutation=args.mutation, max_workers=args.workers)
+    elif args.command == "leaders":
+        measure_leaders(args.run, args.out, max_workers=args.workers)
+    elif args.command == "compare":
+        report = compare(
+            args.before, args.before_leaders, args.after, args.after_leaders, args.out
+        )
+        print(json.dumps(report, indent=1))
     else:
         report = analyze(args.run, args.out)
         print(json.dumps({k: report[k] for k in ("verdict", "per_seed")}, indent=1))

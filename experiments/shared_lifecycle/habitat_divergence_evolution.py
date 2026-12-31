@@ -98,23 +98,52 @@ class MeasurementConfig:
     trial_timeout_seconds: float
     habitats: Mapping[str, float] = field(default_factory=lambda: dict(HABITATS))
     late_start: int = LATE_START
+    leaders: bool = False
+
+
+def planned_bodies(
+    evolution: Mapping[tuple[str, int], Sequence[Mapping]], *, leaders: bool = False
+) -> dict[tuple[str, int, int], dict[str, Mapping]]:
+    """Return {(origin, seed, slot): {habitat: evolution record}} for every body to measure.
+
+    These are the final population and generation 0, or with ``leaders`` the best-fed
+    eligible body of every generation, whose origin is then the generation's name.
+    """
+    planned: dict[tuple[str, int, int], dict[str, Mapping]] = {}
+    for (habitat, seed), saved in evolution.items():
+        last = max(r["generation"] for r in saved)
+        if leaders:
+            chosen = []
+            for generation in range(last + 1):
+                eligible = [
+                    r for r in saved if r["generation"] == generation and r["status"] == "eligible"
+                ]
+                best = max(eligible, key=lambda r: (r["intake"], -r["slot"]))
+                chosen.append((f"g{generation}", best))
+        else:
+            chosen = [(habitat, r) for r in saved if r["generation"] == last]
+            chosen += [("generation0", r) for r in saved if r["generation"] == 0]
+        for origin, r in chosen:
+            planned.setdefault((origin, seed, r["slot"]), {})[habitat] = r
+    return planned
 
 
 def measure_population(config: MeasurementConfig, out_dir: str | Path) -> Path:
-    """Measure one final population and its habitat's share of the seed's ancestors."""
+    """Measure one trial's planned bodies, sharing generation 0 between habitats."""
     deadline = time.perf_counter() + config.trial_timeout_seconds
     trial = Path(config.evolution_dir) / config.habitat / f"seed_{config.seed}"
     base = fg._config_from(trial)
     share = list(config.habitats).index(config.habitat)
     with (trial / "candidates.jsonl").open(encoding="utf-8") as stream:
         saved = [json.loads(line) for line in stream]
-    chosen = [r for r in saved if r["generation"] == base.generations] + [
-        r for r in saved if r["generation"] == 0 and r["slot"] % len(config.habitats) == share
-    ]
+    planned = planned_bodies({(config.habitat, config.seed): saved}, leaders=config.leaders)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     with (out / "measurements.jsonl").open("w", encoding="utf-8") as stream:
-        for row in chosen:
+        for (origin, seed, slot), records in planned.items():
+            if origin == "generation0" and slot % len(config.habitats) != share:
+                continue
+            row = records[config.habitat]
             for garden, regrowth in config.habitats.items():
                 for stop in (False, True):
                     budget = min(base.rollout_timeout_seconds, cppn_runner._remaining(deadline))
@@ -126,10 +155,10 @@ def measure_population(config: MeasurementConfig, out_dir: str | Path) -> Path:
                         probe=fg.LateProbe(start=config.late_start, stop_motion=stop),
                     )
                     key = {
-                        "origin": config.habitat if row["generation"] else "generation0",
-                        "seed": config.seed,
+                        "origin": origin,
+                        "seed": seed,
                         "candidate_id": row["candidate_id"],
-                        "slot": row["slot"],
+                        "slot": slot,
                         "garden": garden,
                         "stop_motion": stop,
                     }
@@ -333,32 +362,20 @@ def verify_measurements(
     *,
     gardens: Sequence[str] = tuple(HABITATS),
     late_start: int = LATE_START,
+    leaders: bool = False,
 ) -> None:
     """Require every planned run once, and home runs equal to the evolution record."""
-    last = max(r["generation"] for r in next(iter(evolution.values())))
-    origins = {
-        (origin, seed, r["slot"]): r["candidate_id"]
-        for (habitat, seed), saved in evolution.items()
-        for r in saved
-        for origin in ([habitat] if r["generation"] == last else [])
-        + (["generation0"] if r["generation"] == 0 else [])
-    }
-    planned = Counter((*o, g, stop) for o in origins for g in gardens for stop in (False, True))
-    if Counter(map(_key, rows)) != planned:
+    planned = planned_bodies(evolution, leaders=leaders)
+    expected = Counter((*o, g, stop) for o in planned for g in gardens for stop in (False, True))
+    if Counter(map(_key, rows)) != expected:
         raise ValueError("measurement records are missing or duplicate")
     for row in rows:
-        planned_id = origins[(row["origin"], row["seed"], row["slot"])]
+        records = planned[(row["origin"], row["seed"], row["slot"])]
+        planned_id = next(iter(records.values()))["candidate_id"]
         measured = (row["candidate_id"], row["late"]["start"], row["late"]["stop_motion"])
         if measured != (planned_id, late_start, row["stop_motion"]):
             raise ValueError(f"{_key(row)} was not measured as planned")
-    recorded = {
-        ("generation0" if r["generation"] == 0 else habitat, seed, r["slot"], habitat): r
-        for (habitat, seed), saved in evolution.items()
-        for r in saved
-        if r["generation"] in (0, last)
-    }
-    for row in rows:
-        source = recorded.get((row["origin"], row["seed"], row["slot"], row["garden"]))
+        source = records.get(row["garden"])
         if source is not None and not row["stop_motion"]:
             if any(row[k] != source[k] for k in _REPRODUCED):
                 raise ValueError(f"{_key(row)} differs from the evolution record")
